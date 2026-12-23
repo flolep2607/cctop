@@ -228,9 +228,10 @@ pub(crate) fn spawn_refresher(
             reports.promote_matured();
             appeared |= watch.as_ref().is_some_and(|w| {
                 w.took_structural_change()
-                    || w.awaiting_discovery(|path| {
-                        rows.iter().any(|s| s.data_file.as_deref() == Some(path))
-                    })
+                    || walked.elapsed() >= cctop_core::watch::PENDING_WALK_INTERVAL
+                        && w.awaiting_discovery(|path| {
+                            rows.iter().any(|s| s.data_file.as_deref() == Some(path))
+                        })
             });
             // With no watcher there is nothing to tell us a session appeared,
             // so the timer is the only trigger and has to carry the whole job.

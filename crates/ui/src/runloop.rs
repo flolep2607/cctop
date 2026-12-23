@@ -31,13 +31,6 @@ const QUOTA_TICK: Duration = Duration::from_secs(10);
 /// new sessions are normally found. `r` still forces one immediately.
 const FULL_WALK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Gap between walks while a created file has yet to become a session.
-///
-/// Short, because this is the window in which a session the user just started is
-/// missing from the table; bounded, because the walk is the expensive one and a
-/// file may sit there for a while before the model first answers.
-const PENDING_WALK_INTERVAL: Duration = Duration::from_secs(3);
-
 /// Choose the palette for this run, on the thread that will draw, and tell the
 /// agents cctop hosts which one it is.
 ///
@@ -1195,7 +1188,7 @@ fn event_loop(
             // create earned can find nothing. Keep walking, at a cadence between
             // the fast tick and the safety net, until the file becomes a session.
             let awaiting = !watched_change
-                && last_full_walk.elapsed() >= PENDING_WALK_INTERVAL
+                && last_full_walk.elapsed() >= cctop_core::watch::PENDING_WALK_INTERVAL
                 && watch.is_some_and(|w| {
                     w.awaiting_discovery(|path| {
                         app.sessions

@@ -36,6 +36,13 @@ use std::time::{Duration, Instant};
 /// a walk finds nothing, so the create alone cannot be the last word.
 const PENDING_FOR: Duration = Duration::from_secs(120);
 
+/// Gap between walks while a created file has yet to become a session.
+///
+/// Short, because this is the window in which a session the user just started is
+/// missing from the table; bounded, because the walk is the expensive one and a
+/// file may sit there for a while before the model first answers.
+pub const PENDING_WALK_INTERVAL: Duration = Duration::from_secs(3);
+
 /// Cap on remembered creates, so a provider rewriting a directory in bulk cannot
 /// grow this without bound.
 const MAX_PENDING: usize = 256;
@@ -56,23 +63,11 @@ impl Watch {
     pub fn start() -> Option<Self> {
         let structural = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        let flag = Arc::clone(&structural);
-        let noted = Arc::clone(&pending);
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            // Appends are deliberately ignored; see the module note.
-            if let Ok(event) = res
-                && matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_))
-                && !event.paths.iter().all(|p| is_noise(p))
-            {
-                flag.store(true, Ordering::Relaxed);
-                note(&noted, &event);
-            }
-        })
-        .ok()?;
+        let mut watcher = watcher(Arc::clone(&structural), Arc::clone(&pending)).ok()?;
 
         let mut watching = 0usize;
-        for root in roots() {
-            if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
+        for (root, mode) in roots() {
+            if watcher.watch(&root, mode).is_ok() {
                 watching += 1;
             }
         }
@@ -106,6 +101,31 @@ impl Watch {
         pending.retain(|path, at| at.elapsed() < PENDING_FOR && path.exists() && !discovered(path));
         !pending.is_empty()
     }
+}
+
+/// The watcher behind [`Watch`], raising `flag` and filling `noted`.
+///
+/// Only creates and removes are asked of the kernel: appends are deliberately
+/// ignored (see the module note), and by default every open is an event too,
+/// so cctop's own reading of the transcripts woke this thread, in this process
+/// and in every other cctop, thousands of times a second.
+fn watcher(
+    flag: Arc<AtomicBool>,
+    noted: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    notify::RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res
+                && matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_))
+                && !event.paths.iter().all(|p| is_noise(p))
+            {
+                flag.store(true, Ordering::Relaxed);
+                note(&noted, &event);
+            }
+        },
+        notify::Config::default()
+            .with_event_kinds(notify::EventKindMask::CREATE | notify::EventKindMask::REMOVE),
+    )
 }
 
 /// Remember created files and forget removed ones.
@@ -145,7 +165,55 @@ fn note(pending: &Mutex<HashMap<PathBuf, Instant>>, event: &notify::Event) {
 /// has. Its own discovery and the fingerprint both skip that directory for the
 /// same reason, so the watch does too rather than paying for it.
 fn is_noise(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "tool-outputs") || is_vibe_noise(path)
+    path.components().any(|c| c.as_os_str() == "tool-outputs")
+        || is_sqlite_sidecar(path)
+        || is_claude_noise(path)
+        || is_antigravity_noise(path)
+        || is_vibe_noise(path)
+}
+
+/// What SQLite makes and unmakes beside a database, which is never a session.
+fn is_sqlite_sidecar(path: &Path) -> bool {
+    let name = path.as_os_str().as_encoded_bytes();
+    [&b"-wal"[..], b"-shm", b"-journal"]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+/// Anything under a Claude projects root but a project's directory and the
+/// transcripts directly in it, `<slug>/<id>.jsonl`.
+///
+/// A working session fills `<slug>/<id>/` with subagents, workflow runs and
+/// spilled tool results. None is ever a row's file, so each held a re-walk
+/// open for [`PENDING_FOR`], and agents at work meant walks without end. A
+/// subagent's figures still arrive with its parent's row, which is live.
+///
+/// Not Claude for Mac's roots, whose transcripts nest deeper.
+fn is_claude_noise(path: &Path) -> bool {
+    static ROOTS: std::sync::LazyLock<Vec<PathBuf>> =
+        std::sync::LazyLock::new(crate::config::claude_projects_roots);
+    ROOTS.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_ok_and(|rest| match rest.components().count() {
+                0 | 1 => false,
+                2 => rest.extension().is_none_or(|e| e != "jsonl"),
+                _ => true,
+            })
+    })
+}
+
+/// Anything inside an Antigravity conversation but its transcript.
+///
+/// `brain/<id>/` takes a directory for every step of a turn, beside the plans
+/// and media it writes; the transcript alone is ever a row's file.
+fn is_antigravity_noise(path: &Path) -> bool {
+    static ROOTS: std::sync::LazyLock<Vec<PathBuf>> =
+        std::sync::LazyLock::new(crate::config::antigravity_brains);
+    ROOTS.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|rest| {
+            rest.components().count() > 1 && !rest.ends_with("logs/transcript.jsonl")
+        })
+    })
 }
 
 /// Anything inside a Vibe session but its `meta.json`.
@@ -174,10 +242,27 @@ fn is_vibe_noise(path: &Path) -> bool {
 /// Built from [`Provider::ALL`] through [`provider_roots`], whose match has no
 /// wildcard arm, so a new provider has to say what is watched for it — even if
 /// the answer, as for Windsurf, is nothing.
-fn roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Provider::ALL.into_iter().flat_map(provider_roots).collect();
-    roots.retain(|r| r.is_dir());
+fn roots() -> Vec<(PathBuf, RecursiveMode)> {
+    let mut roots: Vec<_> = Provider::ALL
+        .into_iter()
+        .flat_map(|p| provider_roots(p).into_iter().map(move |r| (r, mode(p))))
+        .collect();
+    roots.retain(|(r, _)| r.is_dir());
     roots
+}
+
+/// OpenCode's root alone, and everybody else's tree.
+///
+/// Its databases are files in the root, while the directories beside them are
+/// git snapshots and whole checkouts: thousands of watches, and a walk for
+/// every file an agent wrote in one. A session it starts is a row in a
+/// database that already exists, so its hook or the periodic walk is what
+/// lists it, and until then its process has a row of its own.
+fn mode(provider: Provider) -> RecursiveMode {
+    match provider {
+        Provider::OpenCode => RecursiveMode::NonRecursive,
+        _ => RecursiveMode::Recursive,
+    }
 }
 
 /// The directories in which a new `provider` session arrives as a create, in
@@ -260,6 +345,61 @@ mod tests {
         assert!(!is_noise(Path::new("/elsewhere/chunks/f00.json")));
     }
 
+    /// A new Claude session is let through as its project and its transcript;
+    /// what a working one files under its own directory is not, and neither is
+    /// what SQLite keeps beside a database.
+    #[test]
+    fn only_a_claude_transcript_is_news_among_a_sessions_files() {
+        let root = &crate::config::claude_projects_roots()[0];
+        for news in ["slug", "slug/abc.jsonl"] {
+            assert!(!is_noise(&root.join(news)), "{news} should be news");
+        }
+        for noise in [
+            "slug/abc",
+            "slug/abc/subagents/agent-x.jsonl",
+            "slug/abc/subagents/workflows/run/agent-x.jsonl",
+            "slug/abc/tool-results/x.txt",
+            "slug/memory/x.md",
+        ] {
+            assert!(is_noise(&root.join(noise)), "{noise} should be noise");
+        }
+        assert!(is_noise(Path::new("/elsewhere/opencode.db-wal")));
+        assert!(!is_noise(Path::new("/elsewhere/opencode.db")));
+    }
+
+    /// A new Antigravity conversation is let through as its directory and its
+    /// transcript, and the steps of a running one are not.
+    #[test]
+    fn only_an_antigravity_transcript_is_news_among_a_conversations_files() {
+        let root = &crate::config::antigravity_brains()[0];
+        for news in ["id", "id/.system_generated/logs/transcript.jsonl"] {
+            assert!(!is_noise(&root.join(news)), "{news} should be news");
+        }
+        for noise in ["id/.system_generated/steps/4", "id/plan.md"] {
+            assert!(is_noise(&root.join(noise)), "{noise} should be noise");
+        }
+    }
+
+    /// Only creates are asked of the kernel, so a directory made after the
+    /// watch began has to be picked up by its own create, or a new project's
+    /// first session would be missed.
+    #[test]
+    fn a_file_in_a_directory_made_later_still_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = watch_dir(dir.path());
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        assert!(waits_for(|| watch.took_structural_change()));
+        let arrived = waits_for(|| {
+            // Again each time: the watch on the new directory follows its
+            // create by a moment, and a file made before it is not seen.
+            let _ = std::fs::remove_file(project.join("new.jsonl"));
+            std::fs::write(project.join("new.jsonl"), b"{}\n").unwrap();
+            watch.awaiting_discovery(|_| false)
+        });
+        assert!(arrived, "a create in a new directory was not seen");
+    }
+
     /// Devin is watched where a new session is a create — its `transcripts/`
     /// directories — and never at the CLI directory itself, whose `sessions.db`
     /// would fire a journal create and remove on every commit.
@@ -277,18 +417,7 @@ mod tests {
     fn watch_dir(dir: &Path) -> Watch {
         let structural = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        let flag = Arc::clone(&structural);
-        let noted = Arc::clone(&pending);
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res
-                && matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_))
-                && !event.paths.iter().all(|p| is_noise(p))
-            {
-                flag.store(true, Ordering::Relaxed);
-                note(&noted, &event);
-            }
-        })
-        .unwrap();
+        let mut watcher = watcher(Arc::clone(&structural), Arc::clone(&pending)).unwrap();
         watcher.watch(dir, RecursiveMode::Recursive).unwrap();
         Watch {
             _watcher: watcher,

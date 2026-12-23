@@ -147,7 +147,7 @@ httparse = "1.10.1"
 brotli = { version = "9.0.0", default-features = false, features = ["std", "ffi-api"] }
 # The decoder on its own, for the tests that check what the build compressed.
 brotli-decompressor = "6.0.1"
-notify = { version = "8.2.0", default-features = false }
+notify = { version = "9.0.1", default-features = false }
 # The conversation view reads an assistant's replies as the markdown they are
 # written in (`ui::markdown`). Only the parser: its defaults are an HTML writer
 # and a command-line option parser, neither of which a TUI has use for. What is
