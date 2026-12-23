@@ -41,6 +41,9 @@ use super::*;
 /// `isolation: "worktree"`, and every backgrounded session Claude Code isolates
 /// in one. It is the one event on offer that could take a session down, which
 /// is the thing this module exists not to do.
+///
+/// What an install writes is [`claude_events`], which leaves `Interrupt` out
+/// for a Claude Code too old to know it — hence its place at the end.
 pub(super) const CLAUDE_EVENTS: &[&str] = &[
     "Setup",
     "SessionStart",
@@ -72,7 +75,60 @@ pub(super) const CLAUDE_EVENTS: &[&str] = &[
     "SessionEnd",
     "Elicitation",
     "ElicitationResult",
+    "Interrupt",
 ];
+
+/// The [`CLAUDE_EVENTS`] the installed Claude Code knows.
+///
+/// `Interrupt` arrived in 2.1.335, and an earlier Claude Code meets an event
+/// name it does not know with a warning dialog at every start. Asked of the
+/// binary once per process, as [`crate::opencode::api`] is and for the same
+/// reasons; no answer reads as an old one, since a missing event costs less
+/// than the dialog.
+pub(super) fn claude_events() -> &'static [&'static str] {
+    static EVENTS: std::sync::LazyLock<&[&str]> = std::sync::LazyLock::new(|| {
+        // A test must not depend on which Claude Code its machine has.
+        let known = crate::under_test()
+            || [
+                PathBuf::from("claude"),
+                // Where the native installer puts it, for a cctop started
+                // without the shell's PATH: two cctops that disagreed about
+                // the version would rewrite the settings file at each other.
+                crate::config::HOME.join(".local/bin/claude"),
+            ]
+            .iter()
+            .filter_map(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .ok()
+            })
+            .find(|out| out.status.success())
+            .is_some_and(|out| knows_interrupt(&String::from_utf8_lossy(&out.stdout)));
+        claude_events_for(known)
+    });
+    *EVENTS
+}
+
+fn claude_events_for(interrupt: bool) -> &'static [&'static str] {
+    match interrupt {
+        true => CLAUDE_EVENTS,
+        false => &CLAUDE_EVENTS[..CLAUDE_EVENTS.len() - 1],
+    }
+}
+
+/// Whether `claude --version`'s answer — `2.1.357 (Claude Code)` — is a
+/// version that has the `Interrupt` event.
+fn knows_interrupt(version: &str) -> bool {
+    let numbers: Vec<u32> = version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map_while(|n| n.parse().ok())
+        .collect();
+    numbers.len() == 3 && numbers >= vec![2, 1, 335]
+}
 
 /// The same list in Gemini CLI's vocabulary.
 ///
@@ -427,7 +483,7 @@ impl Harness {
                 let settings = Config::Json {
                     path: hooks.clone(),
                     shape: Shape::Nested,
-                    events: CLAUDE_EVENTS,
+                    events: claude_events(),
                     deciding: CLAUDE_DECIDING,
                 };
                 match project {
@@ -1442,7 +1498,7 @@ fn skill_health(path: &Path, commands: &Path, hooks: &Path) -> Health {
     }
     match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match json_health(hooks, Shape::Nested, CLAUDE_EVENTS, CLAUDE_DECIDING) {
+            match json_health(hooks, Shape::Nested, claude_events(), CLAUDE_DECIDING) {
                 Health::Absent | Health::Unreadable(_) => Health::Absent,
                 _ => Health::Partial(vec![SKILL_LABEL]),
             }
@@ -1461,6 +1517,20 @@ fn skill_health(path: &Path, commands: &Path, hooks: &Path) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Claude Code that does not know `Interrupt` greets it with a warning
+    /// dialog at every start, so only one that does is asked for it.
+    #[test]
+    fn an_older_claude_is_not_asked_for_interrupt() {
+        assert!(knows_interrupt("2.1.335 (Claude Code)\n"));
+        assert!(knows_interrupt("2.2.0 (Claude Code)"));
+        for old in ["2.1.334 (Claude Code)", "1.9.999", "", "claude"] {
+            assert!(!knows_interrupt(old), "{old:?}");
+        }
+        assert!(claude_events_for(true).contains(&"Interrupt"));
+        assert!(!claude_events_for(false).contains(&"Interrupt"));
+        assert_eq!(claude_events_for(false).len() + 1, CLAUDE_EVENTS.len());
+    }
 
     /// One event Claude Code offers is never asked for, because installing it
     /// would break the session.

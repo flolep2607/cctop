@@ -103,6 +103,12 @@ to persist. A fabricated `$0.00` would look exactly like a free plan.
 
 ## Cost
 
+Three things besides the model decide a request's rate. `usage.speed` of `fast`
+doubles it; a prompt over 100K tokens takes LiteLLM's `*_above_100k_tokens` rates
+where a model has them (Haiku 5.5); and `usage.iterations` may hold
+`advisor_message` entries, another model's work that the top-level counts leave
+out, billed under that model.
+
 Estimated: tokens times published rates, `pricing::resolve_claude` with a
 LiteLLM fallback. The general policy, and why the number will not match your
 invoice, is in [What the cost figures mean](../costs.md).

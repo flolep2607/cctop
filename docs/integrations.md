@@ -212,9 +212,9 @@ A state cctop was told about is believed until the agent says otherwise, with
 one exception: "I am working" has a shelf life of fifteen minutes. An agent
 mid-turn says something again well inside that — the next tool starts, the tool
 comes back, the turn ends — so silence that long means the event that would
-have closed it never came, which is what a killed session, a closed terminal
-and an interrupted turn all look like (Codex alone reports the last, with
-`Interrupt`). "I am waiting on you" never expires,
+have closed it never came, which is what a killed session and a closed terminal
+look like, and an interrupted turn in an agent that does not report one (Claude
+Code does, from 2.1.335, and so does Codex). "I am waiting on you" never expires,
 because nothing else was going to say it again and you may be away for the
 afternoon.
 

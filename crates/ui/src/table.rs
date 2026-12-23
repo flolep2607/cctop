@@ -1442,7 +1442,13 @@ mod tests {
             theme::colors().dimmer,
             "no hooks reported: quieter still"
         );
-        for quiet in [Permission::Plan, Permission::Ask, Permission::AcceptEdits] {
+        for quiet in [
+            Permission::Plan,
+            Permission::Ask,
+            Permission::AcceptEdits,
+            Permission::Auto,
+            Permission::DontAsk,
+        ] {
             s.permission = Some(quiet);
             assert_eq!(
                 cell_color(ColumnId::Permission, &s, None),

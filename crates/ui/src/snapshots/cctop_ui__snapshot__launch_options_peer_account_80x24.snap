@@ -12,7 +12,7 @@ expression: screen
 ╭ Session╭ claude options ────────────────────────────────────────────╮────────╮
 │   LAST▲│   model        default                                     │JECT    │
 │●    now│ › account      ‹ work ›                                    │ the ch…┃
-│●     7m│   permissions  ask first                                   │        │
+│●     7m│   permissions  agent's default                             │        │
 ╰────────│   worktree     —  made on this machine only                │────────╯
 ╭ Info  P│                                                            │ Context╮
 │Root /us│ in computer40:/srv/api  (c to change)                      │        │

@@ -40,8 +40,17 @@ pub struct Entry<'a> {
     /// `thinking_level_change`: how hard the model is now asked to think.
     #[serde(rename = "thinkingLevel", borrow)]
     pub thinking_level: Str<'a>,
+    /// `session`: the file this one was forked or cloned from.
+    #[serde(rename = "parentSession", borrow)]
+    pub parent_session: Str<'a>,
     #[serde(borrow)]
     pub message: Object<Message<'a>>,
+    /// `usage`, `compaction` and `branch_summary`: model work that is no
+    /// turn of the conversation and was paid for all the same. Only `usage`
+    /// names its model.
+    pub usage: Object<Usage>,
+    #[serde(borrow)]
+    pub model: Str<'a>,
 }
 
 /// A `message` entry's message: a person's turn, a model's, or a tool's
@@ -56,7 +65,12 @@ pub struct Message<'a> {
     /// Milliseconds, stamped as the message was sealed. See
     /// cctop-core's `session::pi::message_ts`.
     pub timestamp: Lenient<i64>,
+    /// On a `toolResult`, the model work the tool did.
     pub usage: Object<Usage>,
+    /// `toolResult`: the calls this tool made to others, which is where an MCP
+    /// tool called from a `codemode` script is named.
+    #[serde(rename = "nestedCalls", borrow)]
+    pub nested_calls: Object<NestedCalls<'a>>,
     /// The blocks of a model's turn. A person's is a bare string, which reads
     /// as [`Shape::Text`] and is never looked at.
     #[serde(borrow)]
@@ -81,6 +95,20 @@ pub struct Block<'a> {
     pub name: Str<'a>,
     #[serde(borrow)]
     pub arguments: Raw<'a>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct NestedCalls<'a> {
+    #[serde(borrow)]
+    pub calls: Lenient<Vec<Object<NestedCall<'a>>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct NestedCall<'a> {
+    #[serde(borrow)]
+    pub name: Str<'a>,
 }
 
 /// One request's tokens, and what Pi priced them at.

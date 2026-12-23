@@ -391,9 +391,9 @@ mod tests {
             app.options_for("claude").options.permissions,
             Permissions::Bypass
         );
-        app.on_key(key(KeyCode::Right));
-        app.on_key(key(KeyCode::Right));
-        app.on_key(key(KeyCode::Right));
+        for _ in 0..4 {
+            app.on_key(key(KeyCode::Right));
+        }
         assert_eq!(
             app.options_for("claude").options.permissions,
             Permissions::Plan
@@ -498,6 +498,7 @@ mod tests {
                 Some("opus".into()),
                 Some("sonnet".into()),
                 Some("haiku".into()),
+                Some("fable".into()),
                 Some("claude-opus-4-1-20250805".into()),
             ]
         );
