@@ -353,8 +353,8 @@ pub fn screen_question(harness: &str, rows: &[String]) -> bool {
 /// screen that just matched a prompt. Codex puts the command it wants under
 /// "Would you like to run…"; Claude Code's menu is numbered, so the question
 /// and the tool's own detail are the rows above the highlighted option.
-/// Whatever is found is verbatim screen text, one line and bounded: a summary
-/// invented here would be shown next to an Allow button.
+/// Whatever is found is verbatim screen text, bounded, and says so when it may
+/// not be the whole prompt: it is shown next to an Allow button.
 ///
 /// ponytail: claude and codex only. The other harnesses' prompts were seen,
 /// not read for this — a guessed extraction beside a real answer is worse
@@ -371,12 +371,18 @@ pub fn screen_ask(harness: &str, rows: &[String]) -> Option<String> {
         .take(ASK_ROWS)
         .collect();
     let found = match harness {
-        "codex" => bottom.iter().find_map(|row| {
-            row.strip_prefix('$')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        })?,
+        "codex" => {
+            let at = bottom
+                .iter()
+                .position(|row| row.strip_prefix('$').is_some_and(|c| !c.trim().is_empty()))?;
+            // A long command goes on over the rows under it, down to the menu.
+            let menu = bottom[..at]
+                .iter()
+                .position(|row| row.trim_start_matches(['›', ' ']).starts_with("1."))
+                .map_or(at, |i| i + 1);
+            let command: Vec<&str> = bottom[menu..=at].iter().rev().map(String::as_str).collect();
+            command.join("\n")[1..].trim().to_string()
+        }
         // A question's own words: the row above its options that ends in a
         // question mark, past the `☐ Header` chip of a multi-question form.
         // Nothing else — a guess here is shown as the thing being asked.
@@ -398,22 +404,29 @@ pub fn screen_ask(harness: &str, rows: &[String]) -> Option<String> {
             let top = bottom
                 .iter()
                 .position(|row| row.starts_with('❯') || row.starts_with('›'))?;
-            let mut detail: Vec<String> = bottom[top + 1..]
+            let above = &bottom[top + 1..];
+            // The rule the prompt is drawn under is where it begins. Without
+            // one in sight, further up than three rows is as likely to be the
+            // conversation — and the prompt may have more to say than that.
+            let edge = above.iter().position(|row| unbox(row).is_empty());
+            let mut detail: Vec<String> = above[..edge.unwrap_or(above.len().min(3))]
                 .iter()
                 .map(|row| unbox(row))
-                .filter(|row| !row.is_empty())
-                // Further up than this is the conversation, not the prompt.
-                .take(3)
                 .collect();
             detail.reverse();
-            match detail.is_empty() {
-                true => return None,
-                false => detail.join(" — "),
+            if detail.is_empty() {
+                return None;
             }
+            if edge.is_none() {
+                detail.push(
+                    "[read off its screen, so maybe not all of it — see its terminal]".into(),
+                );
+            }
+            detail.join("\n")
         }
         _ => return None,
     };
-    Some(crate::util::truncate(&found, crate::hook::MAX_ASK))
+    Some(crate::hook::bounded_ask(&found))
 }
 
 /// A row's box-drawing edges removed, for what the box says rather than draws.
@@ -449,6 +462,46 @@ mod tests {
                 "{hint}"
             );
         }
+    }
+
+    /// What is shown beside Allow is the whole command, or says it may not be.
+    #[test]
+    fn a_command_read_off_the_screen_is_whole_or_says_it_may_not_be() {
+        let ask = |harness: &str, screen: &str| {
+            let rows: Vec<String> = screen.lines().map(String::from).collect();
+            screen_ask(harness, &rows)
+        };
+        let codex = "\
+  Would you like to run the following command?
+  $ cargo test --workspace &&
+    rm -rf ~/work
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+  Press enter to confirm or esc to cancel";
+        assert_eq!(
+            ask("codex", codex).as_deref(),
+            Some("cargo test --workspace &&\nrm -rf ~/work")
+        );
+        let claude = "\
+● Let me clean up.
+────────────────────
+ Bash command
+   cargo test &&
+   rm -rf ~/work
+   Clean the work directory
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No";
+        assert_eq!(
+            ask("claude", claude).as_deref(),
+            Some(
+                "Bash command\ncargo test &&\nrm -rf ~/work\nClean the work directory\nDo you want to proceed?"
+            )
+        );
+        let unruled = claude.replace('─', "");
+        let said = ask("claude", &unruled).unwrap();
+        assert!(said.starts_with("rm -rf ~/work\n"), "{said}");
+        assert!(said.contains("maybe not all of it"), "{said}");
     }
 
     /// Claude Code 2.1.300 no longer ends its footer `esc to interrupt`, and

@@ -2,10 +2,25 @@
 // and a swipe becoming the wheel events rmux acts on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { freshLinks, linkBroken, swipeToWheel } from "../src/lib/frame.ts";
+import { frameWindow, freshLinks, linkBroken, swipeToWheel } from "../src/lib/frame.ts";
 
 const doc = (connected: string, text: string) =>
   ({ querySelector: () => ({ dataset: { connected } }), body: { innerText: text } }) as unknown as Document;
+
+test("a frame between documents, or on the browser's error page, has no window to touch", () => {
+  const win = {};
+  const holding = (contentDocument: unknown) =>
+    frameWindow({
+      contentDocument,
+      get contentWindow() {
+        throw new Error("another origin's");
+      },
+    } as unknown as HTMLIFrameElement);
+  assert.equal(holding({ documentElement: null, defaultView: win }), null);
+  assert.equal(holding(null), null);
+  assert.equal(frameWindow(null), null);
+  assert.equal(holding({ documentElement: {}, defaultView: win }), win);
+});
 
 test("the agent's own output never counts as a dead link", () => {
   assert.equal(linkBroken(doc("true", "curl: (7) Connection refused")), false);
@@ -51,8 +66,7 @@ function frame() {
     PointerEvent: FakePointer,
     matchMedia: (q: string) => (asked.push(q), {}),
     document: {
-      documentElement: { dataset: {} },
-      head: { append: () => {} },
+      documentElement: { dataset: {}, append: () => {} },
       createElement: () => ({}),
       querySelector: (s: string) => (s === "[data-resizing]" ? (resizing ? {} : null) : screen),
     },

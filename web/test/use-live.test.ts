@@ -13,7 +13,8 @@ registerHooks({
   resolve(name, context, next) {
     if (name === "react") return { url: `data:text/javascript,${encodeURIComponent(REACT)}`, shortCircuit: true };
     if (name.startsWith("@/")) return next(new URL(`../src/${name.slice(2)}.ts`, import.meta.url).href, context);
-    if (name.startsWith("./") && !name.endsWith(".ts")) return next(`${name}.ts`, context);
+    // The page's own files leave the extension out; a package's do not.
+    if (name.startsWith("./") && !name.endsWith(".ts") && !context.parentURL?.includes("/node_modules/")) return next(`${name}.ts`, context);
     return next(name, context);
   },
 });

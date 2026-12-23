@@ -51,33 +51,39 @@ export function PromptBar({ session, className, compact }: { session: Session; c
         if ((e.target as Element).closest("button")) e.preventDefault();
       }}
       className={cn(
-        "flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5 max-sm:flex-wrap",
+        "flex min-h-0 min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5 max-sm:flex-col max-sm:items-stretch",
         question ? "bg-warning/[0.08] border-warning/40" : "bg-destructive/[0.07] border-destructive/30",
         className,
       )}
     >
-      {question ? <MessageCircleQuestion className="text-warning size-4 shrink-0" /> : <ShieldAlert className="text-destructive size-4 shrink-0" />}
-      <span className="text-muted-foreground min-w-0 flex-1 truncate text-xs phone:overflow-y-auto phone:break-words phone:whitespace-pre-wrap max-sm:max-h-32 max-sm:basis-[calc(100%-2rem)] short:max-h-12" title={session.asking_for ?? ""}>
-        {session.asking_for ? (
-          question ? <span className="text-foreground">{session.asking_for}</span> : <code className="text-foreground font-mono">{session.asking_for}</code>
-        ) : question ? "Asking you a question" : "Waiting on a permission prompt"}
-      </span>
-      {said && <span className={cn("shrink-0 text-xs", said.ok ? "text-success" : "text-destructive")}>{said.text}</span>}
-      {answerable ? (
-        <>
-          <Button size={compact ? "xs" : "sm"} className="max-sm:h-11 max-sm:flex-1" disabled={busy} onClick={() => go("allow")} title="Press the first option — allow this once">
-            <Check />
-            Allow
-          </Button>
-          <Button size={compact ? "xs" : "sm"} variant="outline" className="max-sm:h-11 max-sm:flex-1" disabled={busy} onClick={() => go("deny")} title="Press Esc — refuse it">
-            <X />
-            Deny
-          </Button>
-          <AllowAllButton session={session} compact={compact} />
-        </>
-      ) : (
-        <span className="text-muted-foreground shrink-0 text-xs">{question ? "pick an answer in its terminal" : "answer it in its terminal"}</span>
-      )}
+      {/* The one part that gives way when the page is short, which a phone's
+          is while its keyboard is up: it scrolls, and the answers stay. */}
+      <div className="flex max-h-full min-h-0 min-w-0 items-center gap-2 sm:flex-1">
+        {question ? <MessageCircleQuestion className="text-warning size-4 shrink-0" /> : <ShieldAlert className="text-destructive size-4 shrink-0" />}
+        <span className="scroll-cue text-muted-foreground max-h-32 min-h-4 min-w-0 flex-1 self-stretch rounded-sm px-1.5 text-xs break-words whitespace-pre-wrap short:max-h-12">
+          {session.asking_for ? (
+            question ? <span className="text-foreground">{session.asking_for}</span> : <code className="text-foreground font-mono">{session.asking_for}</code>
+          ) : question ? "Asking you a question" : "Waiting on a permission prompt"}
+        </span>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {said && <span className={cn("shrink-0 text-xs", said.ok ? "text-success" : "text-destructive")}>{said.text}</span>}
+        {answerable ? (
+          <>
+            <Button size={compact ? "xs" : "sm"} className="max-sm:h-11 max-sm:flex-1" disabled={busy} onClick={() => go("allow")} title="Press the first option — allow this once">
+              <Check />
+              Allow
+            </Button>
+            <Button size={compact ? "xs" : "sm"} variant="outline" className="max-sm:h-11 max-sm:flex-1" disabled={busy} onClick={() => go("deny")} title="Press Esc — refuse it">
+              <X />
+              Deny
+            </Button>
+            <AllowAllButton session={session} compact={compact} />
+          </>
+        ) : (
+          <span className="text-muted-foreground shrink-0 text-xs">{question ? "pick an answer in its terminal" : "answer it in its terminal"}</span>
+        )}
+      </div>
     </div>
   );
 }

@@ -17,7 +17,7 @@ function Rule({ file }: { file: RuleFile }) {
         type="button"
         disabled={!file.present}
         onClick={() => setOpen(!open)}
-        className={cn("flex w-full flex-wrap items-baseline gap-2.5 px-4 py-2 text-left text-[13px]", file.present ? "hover:bg-muted/50" : "text-muted-foreground cursor-default")}
+        className={cn("flex w-full flex-wrap items-baseline gap-2.5 px-4 py-2 text-left text-[13px] pointer-coarse:min-h-11 pointer-coarse:content-center", file.present ? "hover:bg-muted/50" : "text-muted-foreground cursor-default")}
       >
         <ChevronRight className={cn("size-3.5 shrink-0 self-center transition-transform", open && "rotate-90", !file.present && "opacity-0")} />
         <span className="font-mono text-[12.5px] break-all">{file.path}</span>

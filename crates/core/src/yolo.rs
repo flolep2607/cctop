@@ -107,6 +107,9 @@ use std::time::{Duration, Instant};
 /// has the full record.
 const KEEP: usize = 20;
 
+/// How much of each one's ask is kept, in columns.
+const KEEP_ASK: usize = 300;
+
 /// How long an id may go unseen as a running session before it is dropped.
 ///
 /// Not zero, because the process that switched it on and the owner that
@@ -407,7 +410,10 @@ fn record_allowed_in(dir: &Path, session_id: &str, ask: Option<String>, patience
 }
 
 /// Add one answer to an entry's list, keeping the last [`KEEP`].
-fn push_allowed(entry: &mut Entry, answer: Allowed) {
+fn push_allowed(entry: &mut Entry, mut answer: Allowed) {
+    // Shown on a line each and already answered, and twenty of them ride every
+    // copy of the table: the whole call is in the log, `cctop yolo log`.
+    answer.ask = crate::util::truncate(&answer.ask, KEEP_ASK);
     entry.allowed.push(answer);
     let over = entry.allowed.len().saturating_sub(KEEP);
     entry.allowed.drain(..over);
