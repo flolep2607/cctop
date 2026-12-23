@@ -1108,6 +1108,9 @@ pub struct App {
     pub paste: cctop_core::paste::Debounce,
 
     prefs: UiPrefs,
+    /// `prefs` as last read or written, so a save writes only what changed here
+    /// — see [`UiPrefs::save_changes`].
+    prefs_saved: serde_json::Value,
     tx: Sender<Request>,
     pub needs_redraw: bool,
     pub should_quit: bool,
@@ -1348,6 +1351,7 @@ impl App {
             rave: rave::Rave::default(),
             drunk: drunk::Drunk::new(drunk::CODE),
             high: high::High::new(high::CODE),
+            prefs_saved: serde_json::to_value(&prefs).unwrap_or_default(),
             prefs,
             tx,
             tabs: Vec::new(),
@@ -1458,7 +1462,7 @@ impl App {
         self.prefs.codex_profile = self.chosen_profile(Provider::Codex).map(|p| p.name.clone());
         self.prefs.notify = self.notify.enabled;
         self.prefs.search_history = self.search_history.clone();
-        self.prefs.save();
+        self.prefs.save_changes(&mut self.prefs_saved);
     }
 
     /// Say something. It goes up as a toast, alongside whatever else was said
