@@ -46,7 +46,7 @@ The database, opened read-only (`SQLITE_OPEN_READ_ONLY | NO_MUTEX`):
 |---|---|
 | `sessions` | `id`, `working_directory`, `model`, `created_at`, `last_activity_at`, `title`, `hidden`, and `agent_mode` for the permission column |
 | `message_nodes` | `chat_message` (a JSON blob per node: `role`, `tool_calls`) and `metadata` (`num_tokens_preceding`), newest by `row_id` |
-| `tool_call_state` | `tool_call_json` and `tool_call_update_json` per call: the arguments, and the `status` each update reported |
+| `tool_call_state` | `tool_call_json` and `tool_call_update_json` per call: the tool, its input (an edit's is only the path), and the `status` each update reported |
 
 The transcript is one **ATIF-v1.7 JSON document** per session — not JSONL, and
 not a database. `schema_version`, `session_id`, `agent` (with `model_name` and
@@ -66,8 +66,10 @@ put a wrong number in `ERR%`.
 
 **Not every session has a transcript.** On one real machine four of eight had
 none, with hundreds of messages in the database. Such a session is listed as long
-as `message_nodes` has a row for it, and `extract_from_db` counts its tools,
-failures and changed lines from `tool_call_state`. Its token columns stay empty:
+as `message_nodes` has a row for it, and `extract_from_db` counts its tools and
+failures from `tool_call_state`. Changed lines come from the `tool_calls` in
+`message_nodes`, joined on the call id: the ledger's `rawInput` gives an edit's
+path without its text. Its token columns stay empty:
 the messages carry per-request counts, but on sessions with both stores they do
 not add up to the transcript's totals. The conversation view says there is no
 transcript to show.

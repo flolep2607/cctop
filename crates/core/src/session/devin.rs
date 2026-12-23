@@ -265,6 +265,7 @@ fn record_call(
 fn extract_from_db(session_id: &str, db: &Path) -> rusqlite::Result<SessionData> {
     let mut data = SessionData::default();
     let db = readonly(db)?;
+    let arguments = call_arguments(session_id, &db).unwrap_or_default();
     let mut stmt = db.prepare(
         "SELECT tool_call_id, tool_call_json, tool_call_update_json \
          FROM tool_call_state WHERE session_id = ?1 ORDER BY ROWID",
@@ -289,9 +290,38 @@ fn extract_from_db(session_id: &str, db: &Path) -> rusqlite::Result<SessionData>
             .unwrap_or("unknown");
         // Not "anything but completed": the ledger is written while a call runs.
         let failed = update.get("status").and_then(Value::as_str) == Some("failed");
-        record_call(&mut data, name, &call["rawInput"], "", Some(id), failed);
+        let input = arguments.get(&id).unwrap_or(&call["rawInput"]);
+        record_call(&mut data, name, input, "", Some(id), failed);
     }
     Ok(data)
+}
+
+/// Each tool call's arguments by call id, from the messages that made them.
+///
+/// The ledger's `rawInput` names an edit's file and leaves out its text, and
+/// the `oldText`/`newText` it does keep are whole files, which would count every
+/// untouched line. Nodes repeat calls, so the map also takes each one once.
+fn call_arguments(session_id: &str, db: &Connection) -> rusqlite::Result<HashMap<String, Value>> {
+    let mut stmt = db.prepare(
+        "SELECT chat_message FROM message_nodes \
+         WHERE session_id = ?1 AND instr(chat_message, '\"tool_calls\"')",
+    )?;
+    let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let mut message: Value = serde_json::from_str(&row?).unwrap_or_default();
+        let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for call in calls {
+            if let Some(id) = call.get("id").and_then(Value::as_str).map(str::to_string)
+                && let Some(arguments) = call.get_mut("arguments")
+            {
+                out.insert(id, arguments.take());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The tool a ledger entry names; its ACP `kind` ("search", "execute") is
@@ -572,8 +602,9 @@ mod tests {
         assert!(!data.metrics.tool_details["read"][0].failed);
     }
 
-    /// A session Devin wrote no transcript for is read from the call ledger, in
-    /// the shape a real one has.
+    /// A session Devin wrote no transcript for is read from the call ledger. As
+    /// in a real one, the ledger has only an edit's path, and two nodes repeat
+    /// the call that has its text.
     #[test]
     fn a_session_without_a_transcript_is_read_from_the_database() {
         let dir = TempDir::new().unwrap();
@@ -581,10 +612,16 @@ mod tests {
         db.execute_batch(
             r#"CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT,
              tool_call_json TEXT, tool_call_update_json TEXT);
+             CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT,
+             chat_message TEXT);
+             INSERT INTO message_nodes (session_id, chat_message) VALUES
+               ('s', '{"role":"user","content":"hi"}'),
+               ('s', '{"role":"assistant","tool_calls":[{"id":"b","name":"edit","arguments":{"file_path":"/a.rs","old_string":"a","new_string":"b\nc"}}]}'),
+               ('s', '{"role":"assistant","tool_calls":[{"id":"b","name":"edit","arguments":{"file_path":"/a.rs","old_string":"a","new_string":"b\nc"}}]}');
              INSERT INTO tool_call_state VALUES
                ('s', 'a', '{"kind":"execute","rawInput":{"command":"ls"}}',
                 '{"status":"failed","_meta":{"cognition.ai/inferenceToolName":"exec"}}'),
-               ('s', 'b', '{"kind":"edit","rawInput":{"file_path":"/a.rs","old_string":"a","new_string":"b\nc"}}',
+               ('s', 'b', '{"kind":"edit","rawInput":{"file_path":"/a.rs"}}',
                 '{"status":"completed","_meta":{"cognition.ai/inferenceToolName":"edit"}}'),
                ('s', 'c', '{"kind":"search"}', '{"status":"in_progress"}'),
                ('other', 'd', '{"kind":"read"}', NULL);"#,
@@ -601,6 +638,10 @@ mod tests {
         // Still running, so not failed, and named by its kind.
         assert!(!data.metrics.tool_details["search"][0].failed);
         assert_eq!(data.metrics.lines_added, 2);
+        assert_eq!(data.metrics.lines_removed, 1);
+        assert!(data.metrics.tool_details["edit"][0].delta.is_some());
+        // No message has this one, so the ledger's own input stands in.
+        assert_eq!(data.metrics.tool_details["exec"][0].d, "ls");
         assert_eq!(data.tokens.total, 0);
         // A file that is not there has no mtime for the caches to follow.
         assert!(mtime_ms(&transcript) > 0);
