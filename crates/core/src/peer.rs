@@ -273,13 +273,17 @@ impl Peer {
         body: Option<&[u8]>,
     ) -> Result<Answer, String> {
         static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-            ureq::Agent::config_builder()
+            let config = ureq::Agent::config_builder()
                 .timeout_global(Some(HTTP_TIMEOUT))
                 // Every status is an answer to pass on: the page shows the
                 // sibling's own refusal, not a transport error about it.
                 .http_status_as_error(false)
-                .build()
-                .into()
+                .build();
+            ureq::Agent::with_parts(
+                config,
+                ureq::unversioned::transport::DefaultConnector::default(),
+                Remembering::default(),
+            )
         });
         let url = match query {
             "" => format!("{}{}", self.url, encode_path(path)),
@@ -563,8 +567,6 @@ fn connect_tcp(address: &str) -> std::io::Result<TcpStream> {
 /// back. There are as many entries as there are siblings, which is a handful.
 fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs;
-    static LAST_GOOD: std::sync::LazyLock<Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>>> =
-        std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
     resolve_with(
         address,
         address.to_socket_addrs().map(Iterator::collect),
@@ -572,13 +574,54 @@ fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     )
 }
 
+/// The last good answer for each `host:port`, shared by [`resolve`] and
+/// [`Remembering`].
+static LAST_GOOD: Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>> = Mutex::new(BTreeMap::new());
+
+/// [`resolve`] for the polls and the forwarded requests, which go through ureq:
+/// its own lookup, under its own timeout, with the same fallback.
+///
+/// ureq keeps this trait under `unversioned`, outside its semver promise, so a
+/// ureq update may ask for a change here.
+#[derive(Debug, Default)]
+struct Remembering(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for Remembering {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let looked_up = self.0.resolve(uri, config, timeout);
+        let Some(address) = uri
+            .scheme()
+            .zip(uri.authority())
+            .and_then(|(scheme, authority)| DefaultResolver::host_and_port(scheme, authority))
+        else {
+            return looked_up;
+        };
+        let mut out = self.empty();
+        // What an answer holds; pushing past it panics, and [`resolve`] remembers
+        // a lookup whole.
+        for addr in resolve_with(&address, looked_up.map(|a| a.to_vec()), &LAST_GOOD)?
+            .into_iter()
+            .take(16)
+        {
+            out.push(addr);
+        }
+        Ok(out)
+    }
+}
+
 /// The cache decision behind [`resolve`], with the lookup and the store handed
 /// in so it can be exercised without the system resolver.
-fn resolve_with(
+fn resolve_with<E>(
     address: &str,
-    looked_up: std::io::Result<Vec<std::net::SocketAddr>>,
+    looked_up: Result<Vec<std::net::SocketAddr>, E>,
     cache: &Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>>,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
+) -> Result<Vec<std::net::SocketAddr>, E> {
     match looked_up {
         Ok(addrs) => {
             // An empty answer is not worth remembering, and must not shadow a
@@ -1260,7 +1303,7 @@ mod tests {
 
         // A good lookup is remembered.
         assert_eq!(
-            resolve_with("peer:443", Ok(vec![addr]), &cache).unwrap(),
+            resolve_with::<std::io::Error>("peer:443", Ok(vec![addr]), &cache).unwrap(),
             vec![addr]
         );
         // A later failure for the same host reuses it rather than failing.
@@ -1272,7 +1315,7 @@ mod tests {
         assert!(resolve_with("other:443", Err(fail()), &cache).is_err());
         // An empty answer is not cached, so it cannot shadow the good one.
         assert!(
-            resolve_with("peer:443", Ok(vec![]), &cache)
+            resolve_with::<std::io::Error>("peer:443", Ok(vec![]), &cache)
                 .unwrap()
                 .is_empty()
         );
@@ -1280,6 +1323,43 @@ mod tests {
             resolve_with("peer:443", Err(fail()), &cache).unwrap(),
             vec![addr]
         );
+    }
+
+    /// The table is megabytes a poll, so it is asked for compressed: ureq asks
+    /// only when its `gzip` feature is on.
+    #[test]
+    fn a_poll_asks_for_a_compressed_table() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        let _ = Peer::fixed("packed", &url, SECRET).poll();
+        let head = asked.join().unwrap();
+        assert!(head.contains("accept-encoding: gzip"), "{head}");
+    }
+
+    /// The poll goes through ureq, not [`connect_tcp`], and has to survive the
+    /// same hiccup. `.invalid` never resolves, so only the remembered address
+    /// can answer.
+    #[test]
+    fn a_poll_survives_a_failed_lookup() {
+        let (url, _) = fake::sibling(200, "[]");
+        let addr: std::net::SocketAddr = url["http://".len()..].parse().unwrap();
+        let host = format!("cctop-hiccup.invalid:{}", addr.port());
+        let peer = Peer::fixed("hiccup", &format!("http://{host}"), fake::SECRET);
+        assert!(matches!(peer.poll(), Snapshot::Failed(_)));
+        LAST_GOOD.lock().unwrap().insert(host, vec![addr]);
+        assert!(matches!(peer.poll(), Snapshot::Rows(_)));
     }
 
     #[test]
