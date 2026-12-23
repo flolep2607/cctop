@@ -103,9 +103,10 @@ impl Status {
     }
 
     /// Whether what it is blocked on is a question with an answer to pick,
-    /// rather than a permission to grant.
+    /// rather than a permission to grant. A sign-in screen is one too: Allow
+    /// pressed at it would pick an account, not approve a tool.
     pub fn question(&self) -> bool {
-        self.kind == Some(Kind::Question)
+        matches!(self.kind, Some(Kind::Question | Kind::Auth))
     }
 }
 
