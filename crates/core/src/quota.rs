@@ -1316,6 +1316,43 @@ fn codex_usage(token: &str) -> ProviderStatus {
         Fetched::Body(v) => v,
         Fetched::Failed(status) => return status,
     };
+    codex_quota(&data)
+}
+
+/// One of Codex's windows, or `None` where the plan has none.
+///
+/// Which length sits in which slot is the plan's business: the primary has
+/// been five hours, a week and thirty days, so each window is labelled by the
+/// length it states. Five hours is only for a response that states none.
+fn codex_window(w: &Value, label: Option<&'static str>) -> Option<Window> {
+    if !w.is_object() {
+        return None;
+    }
+    let secs = w
+        .get("limit_window_seconds")
+        .and_then(Value::as_u64)
+        .filter(|s| *s > 0)
+        .unwrap_or(5 * 3600);
+    let label = label.unwrap_or_else(|| {
+        intern(&match secs {
+            86_400.. => format!("{}d", (secs + 43_200) / 86_400),
+            _ => format!("{}h", ((secs + 1800) / 3600).max(1)),
+        })
+    });
+    Some(Window {
+        label,
+        pct: w
+            .get("used_percent")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .round() as u32,
+        duration: Some(Duration::from_secs(secs)),
+        resets_at: as_epoch_secs(w.get("reset_at")),
+    })
+}
+
+/// The windows and plan in a usage response.
+fn codex_quota(data: &Value) -> ProviderStatus {
     let Some(rl) = data.get("rate_limit") else {
         return ProviderStatus::Unavailable("no rate_limit in response".into());
     };
@@ -1332,34 +1369,16 @@ fn codex_usage(token: &str) -> ProviderStatus {
         ..Default::default()
     };
 
-    // Only the primary window is a real quota. `secondary_window.used_percent`
-    // measures short-term throttle pressure, not consumption against a cap, so
-    // showing it next to the 5h figure would read as a limit that isn't one.
-    if let Some(w) = rl.get("primary_window") {
-        q.windows.push(Window {
-            label: "5h",
-            pct: w
-                .get("used_percent")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .round() as u32,
-            duration: Some(Duration::from_secs(5 * 60 * 60)),
-            resets_at: as_epoch_secs(w.get("reset_at")),
-        });
+    for key in ["primary_window", "secondary_window"] {
+        q.windows
+            .extend(rl.get(key).and_then(|w| codex_window(w, None)));
     }
     if let Some(crl) = data.get("code_review_rate_limit")
-        && let Some(w) = crl.get("primary_window")
+        && let Some(w) = crl
+            .get("primary_window")
+            .and_then(|w| codex_window(w, Some("cr")))
     {
-        q.windows.push(Window {
-            label: "cr",
-            pct: w
-                .get("used_percent")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .round() as u32,
-            duration: Some(Duration::from_secs(5 * 60 * 60)),
-            resets_at: as_epoch_secs(w.get("reset_at")),
-        });
+        q.windows.push(w);
         if crl.get("limit_reached").and_then(Value::as_bool) == Some(true) {
             q.limit_reached = true;
         }
@@ -1990,5 +2009,38 @@ mod tests {
         };
         let got: Vec<_> = q.windows.iter().map(|w| (w.label, w.pct)).collect();
         assert_eq!(got, [("5h", 2), ("7d", 17)]);
+    }
+
+    /// Codex's plans differ in which windows they have: each is named and paced
+    /// by the length it states, and a second one is a quota of its own.
+    #[test]
+    fn codex_windows_are_labelled_by_their_own_length() {
+        let window = |secs: u64| json!({"used_percent": 12.4, "limit_window_seconds": secs, "reset_at": 1_790_000_000});
+        let read = |body: Value| {
+            let ProviderStatus::Ok(q) = codex_quota(&body) else {
+                panic!("not read");
+            };
+            q.windows
+                .iter()
+                .map(|w| (w.label, w.duration.unwrap().as_secs()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(json!({
+                "rate_limit": {"primary_window": window(18_000), "secondary_window": window(604_800)},
+                "code_review_rate_limit": {"primary_window": window(604_800)},
+            })),
+            [("5h", 18_000), ("7d", 604_800), ("cr", 604_800)]
+        );
+        assert_eq!(
+            read(
+                json!({"rate_limit": {"primary_window": window(2_592_000), "secondary_window": null}})
+            ),
+            [("30d", 2_592_000)]
+        );
+        assert_eq!(
+            read(json!({"rate_limit": {"primary_window": {"used_percent": 1}}})),
+            [("5h", 18_000)]
+        );
     }
 }
