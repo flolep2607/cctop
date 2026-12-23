@@ -30,8 +30,8 @@ pub enum Permissions {
     Plan,
     /// It may not write at all. Codex's read-only sandbox.
     ReadOnly,
-    /// It works in its workspace without asking, sandboxed. Codex's
-    /// `--full-auto`.
+    /// It works in its workspace without asking, sandboxed. What Codex's
+    /// `--full-auto` stood for until Codex removed the flag.
     Auto,
     /// Nothing is asked and nothing is sandboxed: YOLO.
     Bypass,
@@ -97,7 +97,14 @@ fn permission_flags(agent: &str, permissions: Permissions) -> &'static [&'static
         ("claude", Plan) => &["--permission-mode", "plan"],
         ("claude", Bypass) => &["--dangerously-skip-permissions"],
         ("codex", ReadOnly) => &["--sandbox", "read-only"],
-        ("codex", Auto) => &["--full-auto"],
+        // Spelled out: `--full-auto` is a usage error now, and
+        // `--approve-for-me` is automatic review, which can be switched off.
+        ("codex", Auto) => &[
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+        ],
         ("codex", Bypass) => &["--dangerously-bypass-approvals-and-sandbox"],
         _ => &[],
     }

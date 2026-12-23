@@ -85,12 +85,14 @@ pub const SPAWNABLE: [&str; 4] = ["claude", "codex", "devin", "opencode"];
 ///
 /// [`escalates`] refuses an argv carrying any of them. Nothing in [`plan`]
 /// adds one; the list is what stops a later edit from doing so quietly.
-const ESCALATING: [&str; 9] = [
+const ESCALATING: [&str; 11] = [
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
     "--permission-mode",
     "--dangerously-bypass-approvals-and-sandbox",
     "--full-auto",
+    "--approve-for-me",
+    "--not-so-yolo",
     "--yolo",
     "--sandbox",
     "--ask-for-approval",
