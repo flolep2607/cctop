@@ -287,10 +287,8 @@ fn extract_from_db(session_id: &str, db: &Path) -> rusqlite::Result<SessionData>
             .or_else(|| tool_name(&call))
             .or_else(|| call.get("kind").and_then(Value::as_str))
             .unwrap_or("unknown");
-        let failed = update
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|status| status != "completed");
+        // Not "anything but completed": the ledger is written while a call runs.
+        let failed = update.get("status").and_then(Value::as_str) == Some("failed");
         record_call(&mut data, name, &call["rawInput"], "", Some(id), failed);
     }
     Ok(data)
@@ -588,7 +586,7 @@ mod tests {
                 '{"status":"failed","_meta":{"cognition.ai/inferenceToolName":"exec"}}'),
                ('s', 'b', '{"kind":"edit","rawInput":{"file_path":"/a.rs","old_string":"a","new_string":"b\nc"}}',
                 '{"status":"completed","_meta":{"cognition.ai/inferenceToolName":"edit"}}'),
-               ('s', 'c', '{"kind":"search"}', NULL),
+               ('s', 'c', '{"kind":"search"}', '{"status":"in_progress"}'),
                ('other', 'd', '{"kind":"read"}', NULL);"#,
         )
         .unwrap();
