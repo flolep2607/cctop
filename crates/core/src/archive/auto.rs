@@ -403,7 +403,8 @@ mod tests {
     fn daily(days: i64) -> Rules {
         let clock = rules(days);
         Rules {
-            now_ms: clock.now_ms,
+            // A minute more each day, for the same clock's sake.
+            now_ms: clock.now_ms + days * 60_000,
             any_filesystem: true,
             // Whatever the disk these run on has left.
             reserve: 1,
@@ -586,7 +587,7 @@ mod tests {
         // A hole, which takes no space itself. Unreadable, so that this fails
         // and does not go on for hours if it is not left alone.
         main.set_len(1 << 43).unwrap();
-        main.set_permissions(std::fs::Permissions::from_mode(0))
+        main.set_permissions(std::fs::Permissions::from_mode(0o000))
             .unwrap();
         main.set_modified(at).unwrap();
         assert!(go(&home, &daily(28)));
@@ -609,7 +610,9 @@ mod tests {
 
         assert!(go(&home, &daily(24)));
         let last = last_of(&home);
-        assert!(last.finished && last.copied == 0 && !last.failed.is_empty());
+        assert!(last.finished && last.copied == 0);
+        // The three subagents and the conversation.
+        assert_eq!(last.failed.values().sum::<usize>(), 4, "{last:?}");
         let now = daily(24).now_ms;
         assert_eq!(last.alarm(now), Some("daily archive incomplete".into()));
         assert!(last.lines(now)[1].0.starts_with("Not archived: "));
@@ -643,7 +646,7 @@ mod tests {
             Err("no such luck".into())
         );
         let started = Instant::now();
-        assert_eq!(sh("exec sleep 600", &|| false), Ok(()));
+        assert_eq!(sh("exec sleep 90", &|| false), Ok(()));
         assert!(started.elapsed() < Duration::from_secs(60));
         let why = sh("kill -9 $$", &|| true).unwrap_err();
         assert!(why.starts_with("it ended early"), "{why}");
@@ -679,7 +682,7 @@ mod tests {
         let home = lone();
         let pid = home.main.with_file_name("pid");
         let script = format!(
-            "echo $$ > {0}.new; mv {0}.new {0}; exec sleep 600",
+            "echo $$ > {0}.new; mv {0}.new {0}; exec sleep 90",
             pid.display()
         );
         // The thread stands in for the process: to the kernel it is what counts.
