@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Mirror each tracked harness's own documentation into docs/harnesses/<name>/.
 #
-# cctop reads what seven different agents leave on disk, and every one of them
+# cctop reads what ten different agents leave on disk, and every one of them
 # changes its transcript format, its config keys and its session layout without
 # telling us. This pulls their published docs down so a change can be read
 # against a fixed copy instead of a live website.
@@ -40,7 +40,7 @@ fetch_list() { # <dir>
   local dir="$1"
   # A line without its path would pair the next URL with this one's; keep
   # only well-formed lines so one odd entry cannot shift all the rest.
-  grep -P '^\S+\t\S+$' | xargs -P 8 -n 2 bash -c '
+  grep -P '^\S+\t\S+$' | xargs -r -P 8 -n 2 bash -c '
     out="'"$dir"'/$1"
     mkdir -p "$(dirname "$out")"
     curl -sSLf --retry 2 -o "$out" "$0" || echo "  ! $0" >&2
@@ -93,11 +93,13 @@ pull_claude() {
 
 pull_cursor() {
   local dir; dir="$(reset_dir cursor)"
-  curl -sSLf https://cursor.com/docs/sitemap.xml \
-    | grep -oE '<loc>https://cursor\.com/docs/[^<]+' | sed 's|<loc>||' | sort -u \
-    | sed -E 's|(https://cursor\.com/docs/(.*))|\1.md\t\2.md|' \
+  # cursor.com/docs redirects to docs.grok.com since late 2026, where Cursor's
+  # editor is the "Agents Window" of Grok Build and its CLI the terminal UI.
+  curl -sSLf https://docs.grok.com/llms.txt \
+    | grep -oE 'https://docs\.grok\.com/build/[^) ]+\.md' | sort -u \
+    | sed -E 's|(https://docs\.grok\.com/build/(.*))|\1\t\2|' \
     | fetch_list "$dir"
-  stamp "$dir" "<https://cursor.com/docs> (the \`.md\` twin of every page in its sitemap)" \
+  stamp "$dir" "<https://docs.grok.com/build>, where <https://cursor.com/docs> now redirects (the \`.md\` twin of each \`build/\` page in its \`llms.txt\`)" \
     "Cursor. cctop reads its agent sessions, and its bundled Codex server counts as a Codex install."
 }
 
@@ -115,7 +117,14 @@ pull_windsurf() {
 pull_codex() {
   local dir; dir="$(reset_dir codex)"
   from_repo "$dir" https://github.com/openai/codex.git main docs README.md
-  stamp "$dir" "<https://github.com/openai/codex> (\`docs/\` and \`README.md\`)" \
+  # The repository's docs/ is mostly pointers to the site; the hooks, config and
+  # app-server references are only there.
+  curl -sSLf https://developers.openai.com/codex/llms.txt \
+    | grep -oE 'https://learn\.chatgpt\.com/docs/[^) ]+\.md' | sort -u \
+    | grep -vE '/docs/(enterprise|security|whats-new|sites|dots|space)/' \
+    | sed -E 's|(https://learn\.chatgpt\.com/docs/(.*))|\1\tsite/\2|' \
+    | fetch_list "$dir"
+  stamp "$dir" "<https://github.com/openai/codex> (\`docs/\` and \`README.md\`) and <https://learn.chatgpt.com/docs> (\`site/\`: the pages in <https://developers.openai.com/codex/llms.txt>, less the enterprise, security and hosted-product ones)" \
     "Codex. cctop reads its rollout files under \`\$CODEX_HOME/sessions\` and its \`auth.json\` accounts."
 }
 
@@ -128,10 +137,16 @@ pull_gemini() {
 
 pull_opencode() {
   local dir; dir="$(reset_dir opencode)"
-  from_repo "$dir" https://github.com/anomalyco/opencode.git dev packages/web/src/content/docs README.md
+  # Two generations: v2's pages at the root, v1's under v1/.
+  from_repo "$dir" https://github.com/anomalyco/opencode.git dev \
+    services/site/src/docs/content services/site/src/docs/v1 README.md
+  mv "$dir/content" "$dir/docs"
+  mv "$dir/v1/content" "$dir/docs/v1"
+  rm -rf "$dir/v1"
   # Upstream ships the same pages in twenty languages; keep the English ones.
-  find "$dir/docs" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
-  stamp "$dir" "<https://github.com/anomalyco/opencode> (\`packages/web/src/content/docs\`, English only, and \`README.md\`)" \
+  find "$dir/docs" "$dir/docs/v1" -mindepth 1 -maxdepth 1 -type d \
+    -regextype posix-extended -regex '.*/([a-z]{2}|zht|[a-z]{2}-[a-z]{2,4})' ! -name v1 -exec rm -rf {} +
+  stamp "$dir" "<https://github.com/anomalyco/opencode> (\`services/site/src/docs\`, English only, v1's pages under \`docs/v1\`, and \`README.md\`)" \
     "OpenCode. The translated copies of each page are dropped on the way in."
 }
 
@@ -142,15 +157,52 @@ pull_pi() {
     "Pi. cctop reads its sessions under \`\$PI_CODING_AGENT_DIR\`, default \`~/.pi/agent\`."
 }
 
-all=(claude codex cursor gemini-cli opencode pi windsurf)
+pull_antigravity() {
+  local dir; dir="$(reset_dir antigravity)"
+  # The index links pages by their HTML address; the markdown twin is the same
+  # path with `.md` for the trailing slash. The SDK and tutorials are left out:
+  # neither says anything about the CLI cctop reads.
+  curl -sSLf https://antigravity.google/llms.txt \
+    | grep -oE 'https://antigravity\.google/docs/[^)" ]+/' | sort -u \
+    | grep -vE '/docs/(sdk|learn)/' \
+    | sed -E 's|(https://antigravity\.google/docs/(.*))/$|\1.md\t\2.md|' \
+    | fetch_list "$dir"
+  curl -sSLf -o "$dir/CHANGELOG.md" \
+    https://raw.githubusercontent.com/google-antigravity/antigravity-cli/main/CHANGELOG.md
+  stamp "$dir" "<https://antigravity.google/docs> (the \`.md\` twin of each page in its \`llms.txt\`, less the SDK and tutorials) and the changelog in <https://github.com/google-antigravity/antigravity-cli>" \
+    "Antigravity CLI (\`agy\`). cctop reads its conversations under \`~/.gemini/antigravity-cli\`."
+}
+
+pull_devin() {
+  local dir; dir="$(reset_dir devin)"
+  # The CLI's pages only: cctop does not meet the hosted product.
+  curl -sSLf https://docs.devin.ai/llms.txt \
+    | grep -oE 'https://docs\.devin\.ai/cli/[^) ]+\.md' | sort -u \
+    | sed -E 's|(https://docs\.devin\.ai/(.*))|\1\t\2|' \
+    | fetch_list "$dir"
+  stamp "$dir" "<https://docs.devin.ai> (the \`.md\` twin of each \`cli/\` page in its \`llms.txt\`)" \
+    "Devin CLI. cctop reads its \`sessions.db\` and the transcripts beside it."
+}
+
+pull_vibe() {
+  local dir; dir="$(reset_dir vibe)"
+  from_repo "$dir" https://github.com/mistralai/mistral-vibe.git main docs README.md CHANGELOG.md
+  stamp "$dir" "<https://github.com/mistralai/mistral-vibe> (\`docs/\`, \`README.md\` and \`CHANGELOG.md\`)" \
+    "Mistral Vibe."
+}
+
+all=(antigravity claude codex cursor devin gemini-cli opencode pi vibe windsurf)
 for name in "${@:-${all[@]}}"; do
   case "$name" in
+    antigravity|agy) f=pull_antigravity; name=antigravity ;;
     claude) f=pull_claude ;;
     codex) f=pull_codex ;;
     cursor) f=pull_cursor ;;
+    devin) f=pull_devin ;;
     gemini-cli|gemini) f=pull_gemini; name=gemini-cli ;;
     opencode) f=pull_opencode ;;
     pi) f=pull_pi ;;
+    vibe) f=pull_vibe ;;
     windsurf) f=pull_windsurf ;;
     *) echo "unknown harness: $name" >&2; exit 2 ;;
   esac
