@@ -921,9 +921,32 @@ pub fn cursor_global_dbs() -> Vec<PathBuf> {
 }
 
 pub fn pi_sessions_roots() -> Vec<PathBuf> {
-    roots_across_homes(&PI_SESSIONS_ROOT, |h| {
+    let mut roots = roots_across_homes(&PI_SESSIONS_ROOT, |h| {
         h.join(".pi").join("agent").join("sessions")
-    })
+    });
+    // The variable outranks the setting. Without it, beside the standard root
+    // rather than instead of it: what was written before the setting changed
+    // is still there.
+    if env_dir("PI_CODING_AGENT_SESSION_DIR").is_none() {
+        roots.extend(pi_session_dir(&PI_AGENT_DIR.join("settings.json")));
+    }
+    roots
+}
+
+/// The `sessionDir` Pi's settings name, when it says one place.
+///
+/// ponytail: a relative one is a different directory in every project, and a
+/// project's own settings, `--session-dir` and `--agent-dir` are not looked at
+/// either. `$PI_CODING_AGENT_SESSION_DIR` and `$PI_CODING_AGENT_DIR` are how
+/// to point cctop at any of those.
+fn pi_session_dir(settings: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(settings).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = Path::new(value.get("sessionDir")?.as_str()?);
+    match dir.strip_prefix("~") {
+        Ok(rest) => Some(HOME.join(rest)),
+        Err(_) => dir.is_absolute().then(|| dir.to_path_buf()),
+    }
 }
 
 pub fn gemini_chats_roots() -> Vec<PathBuf> {
@@ -1142,6 +1165,24 @@ pub fn mtime_ms_of(meta: &std::fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pis_session_dir_setting_is_read_when_it_names_one_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = dir.path().join("settings.json");
+        let read = |text: &str| {
+            std::fs::write(&settings, text).expect("write");
+            pi_session_dir(&settings)
+        };
+        assert_eq!(
+            read(r#"{"sessionDir":"/data/pi"}"#),
+            Some("/data/pi".into())
+        );
+        assert_eq!(read(r#"{"sessionDir":"~/pi"}"#), Some(HOME.join("pi")));
+        assert_eq!(read(r#"{"sessionDir":".pi/sessions"}"#), None);
+        assert_eq!(read("{}"), None);
+        assert_eq!(pi_session_dir(&dir.path().join("none.json")), None);
+    }
 
     /// The bug this closes: the popup logged `~/.claude-work` in while cctop
     /// ran, and its sessions stayed unlabelled until a restart because the

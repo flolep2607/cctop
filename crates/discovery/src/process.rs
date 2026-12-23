@@ -419,6 +419,29 @@ fn session_value(tokens: &[String]) -> Option<&str> {
     None
 }
 
+/// The session `pi --session <value>` opened: `value` is an id, the path of a
+/// session file, or enough of an id to be the only one.
+fn pi_session_named<'a>(
+    sessions: &[&'a Discovered],
+    value: &str,
+    owner: Option<&str>,
+) -> Option<&'a Discovered> {
+    let mine = || {
+        sessions
+            .iter()
+            .copied()
+            .filter(|s| s.provider == crate::Provider::Pi && s.owner.as_deref() == owner)
+    };
+    mine()
+        .find(|s| {
+            s.session_id == value || s.data_file.as_deref() == Some(std::path::Path::new(value))
+        })
+        .or_else(|| {
+            let mut starts = mine().filter(|s| s.session_id.starts_with(value));
+            starts.next().filter(|_| starts.next().is_none())
+        })
+}
+
 fn flag_value<'a>(tokens: &'a [String], flag: &str) -> Option<&'a str> {
     for (i, token) in tokens.iter().enumerate() {
         if let Some(value) = token.strip_prefix(&format!("{flag}=")) {
@@ -751,10 +774,16 @@ impl Collector {
                 continue;
             }
 
-            if matches!(provider, crate::Provider::OpenCode | crate::Provider::Pi)
-                && let Some(id) = session_value(&snap.tokens)
-            {
-                let key = format!("{}:{id}", provider.as_str());
+            // Pi also takes a path or the start of an id, so what it was given
+            // is looked up; a value that names no known session leaves the
+            // match to the working directory below.
+            let named = session_value(&snap.tokens).and_then(|value| match provider {
+                crate::Provider::OpenCode => Some((format!("opencode:{value}"), value)),
+                crate::Provider::Pi => pi_session_named(sessions, value, snap.owner.as_deref())
+                    .map(|s| (s.key(), value)),
+                _ => None,
+            });
+            if let Some((key, id)) = named {
                 found.push(Attribution {
                     pid,
                     key: key.clone(),
@@ -1793,6 +1822,25 @@ mod tests {
         );
         assert_eq!(session_value(&toks("opencode -s=ses_123")), Some("ses_123"));
         assert_eq!(session_value(&toks("pi --session=abc123")), Some("abc123"));
+    }
+
+    #[test]
+    fn a_pi_session_is_found_by_id_path_or_the_start_of_an_id() {
+        let pi = |id: &str| {
+            let mut s = Discovered::new(crate::Provider::Pi, id.into());
+            s.data_file = Some(format!("/s/{id}.jsonl").into());
+            s
+        };
+        let (a, b) = (pi("abc-1"), pi("abd-2"));
+        let named = |value| {
+            pi_session_named(&[&a, &b], value, None).map(|s| s.session_id.as_str().to_string())
+        };
+        assert_eq!(named("abc-1").as_deref(), Some("abc-1"));
+        assert_eq!(named("/s/abd-2.jsonl").as_deref(), Some("abd-2"));
+        assert_eq!(named("abc").as_deref(), Some("abc-1"));
+        assert_eq!(named("ab"), None, "two sessions start so");
+        assert_eq!(named("/elsewhere/x.jsonl"), None);
+        assert!(pi_session_named(&[&a], "abc-1", Some("other")).is_none());
     }
 
     #[test]
