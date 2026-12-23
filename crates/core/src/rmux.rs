@@ -21,7 +21,7 @@
 //! Every question here goes to that one daemon, over its protocol. Nothing in
 //! this module runs an `rmux` binary, and nothing reaches the user's own rmux.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Prefix on every rmux session cctop creates.
@@ -52,12 +52,15 @@ const DAEMON_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// `connect`: what is asked here is a share of a session, which needs the
 /// daemon holding it, and the SDK's own start path would look for an `rmux`
 /// on PATH to run.
-fn on_daemon<T, F, Fut>(work: F) -> Result<T, String>
+///
+/// `socket` is the daemon's holding the session asked about, from
+/// [`crate::mux::route`].
+fn on_daemon<T, F, Fut>(socket: PathBuf, work: F) -> Result<T, String>
 where
     F: FnOnce(rmux_sdk::Rmux) -> Fut,
     Fut: std::future::Future<Output = rmux_sdk::Result<T>>,
 {
-    let endpoint = rmux_sdk::RmuxEndpoint::UnixSocket(crate::mux::socket()?);
+    let endpoint = rmux_sdk::RmuxEndpoint::UnixSocket(socket);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -193,9 +196,9 @@ fn web_share(name: &str, frontend: Option<&str>, public: Option<&str>) -> Result
     share_with(name, false, frontend, public)
 }
 
-/// cctop's quick tunnel to the daemon's share listener, and the port it
+/// cctop's quick tunnel to each daemon's share listener, by the port it
 /// carries — a daemon that restarted listens somewhere else, and the tunnel to
-/// the old port is replaced rather than handed out.
+/// the old port is dropped rather than handed out.
 ///
 /// Not the tunnel `cctop serve --tunnel` holds, though both come from the same
 /// client. That one lands on cctop's own server, where every route — the
@@ -209,10 +212,28 @@ fn web_share(name: &str, frontend: Option<&str>, public: Option<&str>) -> Result
 /// app and its socket relays it, and this quick tunnel otherwise, straight to
 /// the listener.
 ///
-/// One for the process, however many sessions are shared: the listener is one
+/// One for each daemon, however many sessions are shared: the listener is one
 /// per daemon and tells shares apart by the token in the fragment. Held until
 /// cctop exits, which is when the shares it handed out stop answering.
-static PUBLIC: std::sync::Mutex<Option<(u16, crate::tunnel::Tunnel)>> = std::sync::Mutex::new(None);
+static PUBLIC: std::sync::Mutex<BTreeMap<u16, crate::tunnel::Tunnel>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Let go of a quick share tunnel once the edge has refused it for good, so
+/// the next share opens another, and forget the shares minted on it: they
+/// would be handed out again with a hostname that no longer answers.
+///
+/// A tunnel being registered right now holds the lock and is no dead one, so
+/// this does not wait for it.
+fn drop_dead_road() {
+    let Ok(mut held) = PUBLIC.try_lock() else {
+        return;
+    };
+    let before = held.len();
+    held.retain(|_, tunnel| tunnel.alive());
+    if held.len() != before {
+        crate::tunnel::shares_lost();
+    }
+}
 
 /// The way a share minted for the world reaches the daemon.
 struct Road {
@@ -236,8 +257,9 @@ struct Road {
 ///
 /// `address` is an agent's own hostname on the account's domain, used in
 /// place of the default share hostname when the account tunnel is held.
-fn public_origin(address: Option<&str>) -> Result<Road, String> {
-    let port = on_daemon(|rmux| async move { rmux.web_config().await })?.port;
+fn public_origin(name: &str, address: Option<&str>) -> Result<Road, String> {
+    let (socket, _) = crate::mux::route(name)?;
+    let port = on_daemon(socket, |rmux| async move { rmux.web_config().await })?.port;
     // Before the quick tunnel, even one already up: links it carried keep
     // working until cctop exits, and new ones take the stable hostname.
     let held = match address {
@@ -255,24 +277,16 @@ fn public_origin(address: Option<&str>) -> Result<Road, String> {
         frontend: None,
     };
     let mut held = PUBLIC.lock().map_err(|_| "the share tunnel is poisoned")?;
-    if let Some((at, tunnel)) = held.as_ref()
-        && *at == port
-    {
+    if let Some(tunnel) = held.get(&port) {
         return Ok(quick(&tunnel.url));
     }
+    // Another daemon's links stay up; those of one that has gone cannot.
+    held.retain(|at, _| crate::tunnel::answers(*at));
     // A quick one even when an account is connected: the account's hostname
-    // is the page's, and this listener is not the page. The first line of the
-    // error only: the rest is advice about `--tunnel`, a flag this caller
-    // never had.
-    let tunnel = crate::tunnel::start(port, crate::tunnel::Want::Quick, None).map_err(|e| {
-        format!("{e}")
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string()
-    })?;
+    // is the page's, and this listener is not the page.
+    let tunnel = crate::tunnel::start(port, crate::tunnel::Want::Quick, None).map_err(|e| e.why)?;
     let road = quick(&tunnel.url);
-    *held = Some((port, tunnel));
+    held.insert(port, tunnel);
     Ok(road)
 }
 
@@ -304,8 +318,8 @@ pub fn share_link(
 
 /// How long a minted share is kept and handed out again. Well inside the
 /// share's own lifetime ([`SHARE_TTL`]), so a link is never served after the
-/// daemon has expired it; and short enough that a link minted while the way out
-/// was down — a loopback fallback — is retried for a tunnel before long.
+/// daemon has expired it. A loopback link handed out because the way out was
+/// down is not kept at all: see [`worth_keeping`].
 const SHARE_REUSE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// How long rmux keeps a share cctop minted, stated rather than left to the
@@ -342,6 +356,14 @@ pub fn share_link_at(
     share_link_on(name, false, None, address, fresh)
 }
 
+/// Whether a minted share is the one to hand out again: it leaves this
+/// machine, or the page asking (`page`, its origin) is on this machine and
+/// wanted no more. Any other loopback share stands in for a tunnel that would
+/// not open, and the next ask should try that again.
+fn worth_keeping(tunnelled: bool, page: Option<&str>) -> bool {
+    tunnelled || page.is_some_and(is_loopback_url)
+}
+
 fn share_link_on(
     name: &str,
     embedded: bool,
@@ -365,6 +387,7 @@ fn share_link_on(
         frontend.map(str::to_string),
         address.map(str::to_string),
     );
+    drop_dead_road();
     if !fresh
         && let Ok(cache) = CACHE.lock()
         && let Some((share, tunnelled, at, generation)) = cache.as_ref().and_then(|c| c.get(&key))
@@ -426,13 +449,15 @@ fn share_link_on(
                     ),
                     // An endpoint not shaped as expected: straight to rmux's
                     // listener instead of through the page's relay.
-                    None => tunnelled(mint, address)?,
+                    None => tunnelled(name, mint, address)?,
                 },
             }
         }
-        None => tunnelled(mint, address)?,
+        None => tunnelled(name, mint, address)?,
     };
-    if let Ok(mut cache) = CACHE.lock() {
+    if worth_keeping(made.1, frontend.filter(|_| embedded))
+        && let Ok(mut cache) = CACHE.lock()
+    {
         cache.get_or_insert_with(HashMap::new).insert(
             key,
             (
@@ -452,10 +477,11 @@ fn share_link_on(
 /// The tunnel's error is kept for when loopback fails too, since then it is
 /// the more likely of the two to say what is wrong.
 fn tunnelled(
+    name: &str,
     mint: impl Fn(Option<&str>, Option<&str>) -> Result<Share, String>,
     address: Option<&str>,
 ) -> Result<(Share, bool), String> {
-    match public_origin(address) {
+    match public_origin(name, address) {
         Ok(road) => {
             let share = mint(Some(&road.origin), road.frontend.as_deref())?;
             Ok((
@@ -587,10 +613,10 @@ fn share_with(
     frontend: Option<&str>,
     public: Option<&str>,
 ) -> Result<Share, String> {
-    let name = name.to_string();
+    let (socket, name) = crate::mux::route(name)?;
     let frontend = frontend.map(str::to_string);
     let public = public.map(str::to_string);
-    on_daemon(move |rmux| async move {
+    on_daemon(socket, move |rmux| async move {
         let session = rmux
             .session(rmux_sdk::SessionName::new(name.clone())?)
             .await?;
@@ -1185,14 +1211,8 @@ pub fn scroll_key(name: &str, code: crossterm::event::KeyCode) -> bool {
     // slow rather than wedged costs a quarter of a second and not fifteen.
     // The key goes to the agent when the answer does not come: scrolling the
     // agent's own history is what the key would have done anyway.
-    let Ok(socket) = crate::mux::socket() else {
-        return false;
-    };
-    let name = name.to_string();
-    crate::mux::within(crate::mux::ANSWER_DEADLINE, move || {
-        scroll_key_now(&socket, &name, code)
-    })
-    .unwrap_or(false)
+    crate::mux::routed_within(name, move |socket, name| scroll_key_now(socket, name, code))
+        .unwrap_or(false)
 }
 
 /// [`scroll_key`], without the deadline: the answer asked for in full.
@@ -1648,12 +1668,8 @@ pub fn mouse_wanted(name: &str) -> bool {
     // fifteen to read — a right-click on a wedged daemon would freeze the
     // screen that long. A daemon that has not answered by then is treated as
     // one that does not want the mouse.
-    let Ok(socket) = crate::mux::socket() else {
-        return false;
-    };
-    let name = name.to_string();
-    crate::mux::within(crate::mux::ANSWER_DEADLINE, move || {
-        let listing = crate::mux::list_all_panes_at(&socket, FORMAT).unwrap_or_default();
+    crate::mux::routed_within(name, |socket, name| {
+        let listing = crate::mux::list_all_panes_at(socket, FORMAT).unwrap_or_default();
         let want = format!("{name} 1");
         listing.lines().any(|line| line == want)
     })
@@ -1793,7 +1809,20 @@ pub fn agent_pid(name: &str) -> Option<u32> {
 /// told the far side of a remote open that the agent was in a terminal cctop
 /// did not start.
 pub fn holding(pid: u32) -> Option<String> {
-    holding_in(&running(), pid, crate::hook::ancestors_of)
+    holding_in(&running(), pid, crate::hook::ancestors_of).or_else(|| {
+        // A daemon in neither usual place is still above its own agent, and
+        // its command line says where it listens.
+        let above = crate::hook::ancestors_of(pid);
+        let daemon = above.iter().find_map(|&p| crate::mux::daemon_at_pid(p))?;
+        let listing = daemon.panes("#{pane_pid} #{session_name}")?;
+        listing.lines().find_map(|line| {
+            let (pane, name) = line.split_once(' ')?;
+            let pane: u32 = pane.parse().ok()?;
+            // `panes` names the daemon already where the name is also ours.
+            let name = crate::mux::split_daemon(name).0;
+            (pane == pid || above.contains(&pane)).then(|| format!("{name}@{}", daemon.pid))
+        })
+    })
 }
 
 /// [`holding`] over a given pane list and process tree.
@@ -1878,6 +1907,40 @@ fn capture_bytes(raw: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused quick tunnel is dropped and the shares on it forgotten,
+    /// rather than handed out until cctop exits.
+    #[test]
+    fn a_dead_share_tunnel_is_not_handed_out_again() {
+        struct Dead;
+        impl cctop_tunnel::Live for Dead {
+            fn alive(&self) -> bool {
+                false
+            }
+            fn shutdown(self: Box<Self>) -> cctop_tunnel::BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        let dead = crate::tunnel::Tunnel::fake(
+            "https://gone.example.test",
+            crate::tunnel::Kind::Quick,
+            Box::new(Dead),
+        );
+        PUBLIC.lock().unwrap().insert(1, dead);
+        let before = crate::tunnel::share_generation();
+        drop_dead_road();
+        assert!(!PUBLIC.lock().unwrap().contains_key(&1));
+        assert_ne!(crate::tunnel::share_generation(), before);
+    }
+
+    /// One failed tunnel must not leave `W` on a this-machine-only link.
+    #[test]
+    fn a_loopback_link_standing_in_for_a_tunnel_is_not_kept() {
+        assert!(!worth_keeping(false, None));
+        assert!(!worth_keeping(false, Some("https://box.example.test")));
+        assert!(worth_keeping(true, None));
+        assert!(worth_keeping(false, Some("http://127.0.0.1:7777")));
+    }
 
     /// A parent link is a cctop session name and nothing else.
     #[test]
@@ -2426,7 +2489,10 @@ mod tests {
         let name = format!("cctop-retire-{}", std::process::id());
         start_session(&name, None, &["sleep", "30"]);
         let live = || {
-            on_daemon(|rmux| async move { rmux.list_web_shares().await }).map(|shares| shares.len())
+            on_daemon(crate::mux::socket()?, |rmux| async move {
+                rmux.list_web_shares().await
+            })
+            .map(|shares| shares.len())
         };
 
         let counted = (|| {

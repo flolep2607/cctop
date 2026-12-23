@@ -3,7 +3,7 @@ import { Zap } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { ANSWERABLE, setYolo } from "@/lib/api";
-import { CAN_ACT } from "@/lib/config";
+import { canAct } from "@/lib/config";
 import { ago } from "@/lib/format";
 import { useTick } from "@/hooks/use-live";
 import { Badge } from "@/components/ui/badge";
@@ -22,7 +22,7 @@ import type { Session } from "@/lib/types";
 const TITLE = "cctop is allowing every permission prompt this session raises";
 
 /** Whether this page may switch YOLO for `s` — the same harnesses Allow is offered for. */
-const switchable = (s: Session) => CAN_ACT && s.running && ANSWERABLE.has(s.provider);
+const switchable = (s: Session) => canAct(s) && s.running && ANSWERABLE.has(s.provider);
 
 export function YoloBadge({ className }: { className?: string }) {
   return (

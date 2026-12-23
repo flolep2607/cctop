@@ -66,7 +66,7 @@ sysinfo.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokenizers.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
 ts-rs = { workspace = true, optional = true }
 toml_edit.workspace = true
 tracing.workspace = true

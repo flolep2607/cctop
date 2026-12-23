@@ -20,15 +20,19 @@
 //! tab may be in rmux and outlast cctop — so a master is taken down by whoever
 //! lets go of it last rather than by whoever started it. Each user writes a
 //! lease file named by its pid next to the socket; letting go removes it, and
-//! the one that finds no live lease left asks the master to exit. A cctop that
+//! the one that finds no live lease left asks the master to stop: to take no new
+//! session and exit once the ones it carries are done. Not to exit outright —
+//! a tab's `ssh -t` rides the master without a lease, and in rmux it is meant to
+//! outlive the cctop that opened it. A cctop that
 //! is killed outright never lets go, which is what `ControlPersist`'s idle
 //! timeout is for: a master nobody is using exits on its own.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 /// The longest a Unix socket path may be, less a margin.
@@ -94,18 +98,42 @@ pub fn private_dir(dir: &Path) -> bool {
     true
 }
 
-/// Whether a master is answering on `socket`.
-pub fn is_up(socket: &Path, host: &str) -> bool {
-    Command::new("ssh")
-        .arg("-S")
+/// `host` as ssh takes it for a destination: an IPv6 address without the
+/// brackets `[addr]:path` needs. sshfs and `CCTOP_SANDBOX` keep them, since
+/// they still have a path to be told apart from.
+///
+/// What is inside has to pass [`host_ok`](crate::remote_launch::host_ok) on
+/// its own, or `[-oProxyCommand=…]` would become an option by losing them.
+pub fn ssh_dest(host: &str) -> String {
+    let (user, address) = match host.rfind('@') {
+        Some(at) => host.split_at(at + 1),
+        None => ("", host),
+    };
+    address
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .filter(|addr| crate::remote_launch::host_ok(addr))
+        .map_or_else(|| host.to_string(), |addr| format!("{user}{addr}"))
+}
+
+/// How long a master may take over a control command. It answers from this
+/// machine, so longer than this is a master that is stuck, not a slow link.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `ssh -O <op>`, asked of the master on `socket`.
+fn control(op: &str, socket: &Path, host: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-S")
         .arg(socket)
-        .args(["-O", "check"])
-        .arg(host)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .args(["-O", op])
+        .arg(ssh_dest(host));
+    cmd
+}
+
+/// Whether a master is answering on `socket`. One that is there and says
+/// nothing is not.
+pub fn is_up(socket: &Path, host: &str) -> bool {
+    run_bounded(control("check", socket, host), CONTROL_TIMEOUT).is_ok()
 }
 
 /// The ssh options every call over a master uses.
@@ -179,9 +207,7 @@ pub fn connect(host: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("cannot create {}", dir.display()));
     }
-    if !is_up(&socket, host) {
-        start(host, &socket)?;
-    }
+    start_once(&socket, || is_up(&socket, host), || start(host, &socket))?;
     take_lease(&socket, std::process::id());
     if let Ok(mut held) = HELD.lock()
         && !held.iter().any(|(h, _)| h == host)
@@ -189,6 +215,30 @@ pub fn connect(host: &str) -> Result<PathBuf, String> {
         held.push((host.to_string(), socket.clone()));
     }
     Ok(socket)
+}
+
+/// Run `start` unless a master is already `up` on `socket`, one cctop at a
+/// time.
+///
+/// `ssh -M` finding the socket's file there — left by a master that was killed,
+/// or just made by another cctop — does not replace it and does not fail: it
+/// logs in, goes to the background without a socket and stays there, where
+/// nothing can reach it to stop it. So a file nobody answers on is removed
+/// first, and the lock is what keeps that from being another cctop's new one.
+fn start_once(
+    socket: &Path,
+    up: impl FnOnce() -> bool,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Close-on-exec, as std opens everything, so the backgrounded master does
+    // not inherit the lock and keep it.
+    let lock = std::fs::File::create(socket.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    if up() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(socket);
+    start()
 }
 
 /// `ssh -f -N -M`: authenticate, then fork into the background as the master.
@@ -216,7 +266,7 @@ fn start(host: &str, socket: &Path) -> Result<(), String> {
             "-o",
             "ServerAliveCountMax=3",
         ])
-        .arg(host)
+        .arg(ssh_dest(host))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         // A file, not a pipe: the backgrounded master keeps whatever stderr it
@@ -283,30 +333,29 @@ fn live_leases(socket: &Path) -> Vec<u32> {
 
 /// Let go of `pid`'s lease, and take the master down if nobody else holds one.
 ///
-/// Returns whether the master was asked to exit.
+/// Returns whether the master was asked to stop.
 pub fn release(host: &str, socket: &Path, pid: u32) -> bool {
     release_with(socket, pid, || {
-        let _ = Command::new("ssh")
-            .arg("-S")
-            .arg(socket)
-            .args(["-O", "exit"])
-            .arg(host)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_bounded(stop_command(socket, host), CONTROL_TIMEOUT);
     })
 }
 
-/// [`release`] with the exit itself passed in, so the counting can be tested
+/// `stop`, never `exit`: exit ends every session on the master at once, and a
+/// tab's agent holds no lease to say it is there. An idle master goes just as
+/// promptly on either.
+fn stop_command(socket: &Path, host: &str) -> Command {
+    control("stop", socket, host)
+}
+
+/// [`release`] with the stop itself passed in, so the counting can be tested
 /// without an ssh.
-fn release_with(socket: &Path, pid: u32, exit: impl FnOnce()) -> bool {
+fn release_with(socket: &Path, pid: u32, stop: impl FnOnce()) -> bool {
     let dir = lease_dir(socket);
     let _ = std::fs::remove_file(dir.join(pid.to_string()));
     if !live_leases(socket).is_empty() {
         return false;
     }
-    exit();
+    stop();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(socket);
     true
@@ -336,30 +385,47 @@ impl Runner for Ssh {
     fn run(&self, host: &str, command: &str, timeout: Duration) -> Result<String, String> {
         let socket = socket_for(host).ok_or("no ssh socket")?;
         let mut cmd = Command::new("ssh");
-        cmd.args(mux_args(&socket)).arg(host).arg("--").arg(command);
+        cmd.args(mux_args(&socket))
+            .arg(ssh_dest(host))
+            .arg("--")
+            .arg(command);
         run_bounded(cmd, timeout)
     }
 }
 
 /// Run `cmd`, give up on it after `timeout`, and return its stdout.
+pub fn run_bounded(cmd: Command, timeout: Duration) -> Result<String, String> {
+    let out = output_within(cmd, timeout)?;
+    if !out.status.success() {
+        return Err(failure_reason(&String::from_utf8_lossy(&out.stderr), false));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "output was not UTF-8".to_string())
+}
+
+/// `Command::output`, killed after `timeout`.
 ///
-/// Read on a thread of its own, so a far side that stops answering is a
-/// timeout here rather than a read that never returns.
-pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+/// The pipes are read on threads of their own, and waited for under the same
+/// deadline as the process: something `cmd` left in the background may hold
+/// one open long after `cmd` itself has gone.
+pub(crate) fn output_within(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not run ssh: {e}"))?;
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(out) = out.as_mut() {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -373,15 +439,21 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<String, String
             Err(e) => return Err(e.to_string()),
         }
     };
-    let stdout = reader.join().unwrap_or_default();
-    if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
-        return Err(failure_reason(&err, false));
-    }
-    String::from_utf8(stdout).map_err(|_| "output was not UTF-8".to_string())
+    // At least a moment, for a process that finished right at its deadline.
+    let left = timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(1));
+    let stdout = out.recv_timeout(left).map_err(|_| "timed out")?;
+    // Only a failure is explained by it, so only a failure waits for it.
+    let stderr = match status.success() {
+        true => Vec::new(),
+        false => err.recv_timeout(left).unwrap_or_default(),
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]
@@ -444,6 +516,50 @@ mod tests {
         assert!(!lease_dir(&socket).exists());
     }
 
+    /// `exit` would end the tabs riding the master, which hold no lease.
+    #[test]
+    fn letting_go_stops_the_master_without_ending_its_sessions() {
+        let cmd = stop_command(Path::new("/run/m.sock"), "[::1]");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-S", "/run/m.sock", "-O", "stop", "::1"]);
+    }
+
+    /// A socket nobody answers on is out of the way before a master is
+    /// started, and two cctops arriving together start one between them.
+    #[test]
+    fn one_master_is_started_and_a_dead_ones_socket_is_cleared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("m-test.sock");
+        std::fs::write(&socket, "stale").expect("stale socket");
+        let started = AtomicUsize::new(0);
+        let is_live = || std::fs::read(&socket).is_ok_and(|s| s == b"live");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start_once(&socket, is_live, || {
+                        assert!(!socket.exists(), "ssh -M would not have replaced it");
+                        started.fetch_add(1, Ordering::SeqCst);
+                        // Long enough for the others to have looked meanwhile.
+                        std::thread::sleep(Duration::from_millis(50));
+                        std::fs::write(&socket, "live").map_err(|e| e.to_string())
+                    })
+                    .expect("started")
+                });
+            }
+        });
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_ipv6_host_loses_its_brackets_and_an_option_does_not() {
+        assert_eq!(ssh_dest("[2001:db8::5]"), "2001:db8::5");
+        assert_eq!(ssh_dest("[fe80::1%eth0]"), "fe80::1%eth0");
+        assert_eq!(ssh_dest("me@[2001:db8::5]"), "me@2001:db8::5");
+        assert_eq!(ssh_dest("me@box"), "me@box");
+        assert_eq!(ssh_dest("[-oProxyCommand=x]"), "[-oProxyCommand=x]");
+    }
+
     #[test]
     fn a_command_that_overruns_is_cut_off() {
         // A minute, against a bound of a fifth of a second: coming back at
@@ -461,5 +577,12 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo hi"]);
         assert_eq!(run_bounded(cmd, Duration::from_secs(5)), Ok("hi\n".into()));
+        // One that exits but leaves something holding its stdout is bounded
+        // too: waiting for the pipe to close would be waiting for that.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 20 & echo hi"]);
+        let started = Instant::now();
+        assert!(run_bounded(cmd, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 }

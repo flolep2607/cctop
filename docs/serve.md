@@ -404,6 +404,11 @@ cctop on this machine already serving it (two would become replicas, and
 Cloudflare would send half the requests to each) — a quick tunnel stands in, and
 cctop says why rather than hand out a different link without a word.
 
+With no network at all, the page still comes up on this machine and cctop goes
+on dialling: the public link is printed, or shown in the panel, when the tunnel
+opens. A quick tunnel Cloudflare has dropped for good is replaced the same way,
+at a new address; your own, once refused, says to run `cctop tunnel setup` again.
+
 **A tunnel token works too.** If you made a tunnel in the Cloudflare dashboard,
 paste its token (the long string under its install command, starting `eyJhIjoi`)
 instead of an API token. Nothing is created: cctop stores the token, and learns

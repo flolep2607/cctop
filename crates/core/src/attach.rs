@@ -1060,7 +1060,7 @@ pub fn attach(pid: u32) -> Option<Attach> {
 
 /// Open an attach connection to the shim owning `pid`.
 fn connect(pid: u32) -> Option<std::os::unix::net::UnixStream> {
-    let path = crate::shim::socket_path(pid)?;
+    let path = crate::shim::serving(pid)?;
     let mut stream = std::os::unix::net::UnixStream::connect(path).ok()?;
     stream.write_all(crate::shim::ATTACH_MAGIC).ok()?;
     Some(stream)
@@ -1114,7 +1114,7 @@ pub fn run_terminal(args: &[String]) -> anyhow::Result<i32> {
             .map_err(|_| anyhow::anyhow!("expected a pid; `cctop attach` lists what is running"))?,
         _ => anyhow::bail!("usage: cctop attach [pid]"),
     };
-    if !sessions.contains(&pid) {
+    if crate::shim::serving(pid).is_none() {
         anyhow::bail!(
             "no cctop-launched agent is running as {pid}; `cctop attach` lists what is running"
         );

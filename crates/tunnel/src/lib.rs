@@ -92,6 +92,10 @@ pub trait Provider: Send + Sync {
 
 /// What a provider keeps running behind a [`Tunnel`].
 pub trait Live: Send {
+    /// Whether the tunnel can still carry a request, now or once a lost
+    /// connection is back. False only when it has given up for good.
+    fn alive(&self) -> bool;
+
     /// Stop carrying requests and tell the edge, waiting for it no longer than
     /// the provider thinks reasonable.
     ///
@@ -135,6 +139,12 @@ impl Tunnel {
         &self.routes
     }
 
+    /// Whether the tunnel is still up or trying to be: false once the edge
+    /// has refused it for good, and its URL will not answer again.
+    pub fn alive(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.alive())
+    }
+
     /// Unregister and wait for it.
     pub async fn shutdown(mut self) {
         if let Some(live) = self.live.take() {
@@ -145,9 +155,10 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        // Dropping without `shutdown` still unregisters: the provider's tasks
-        // see their signal and wind down on their own runtime, which is the
-        // one thing a synchronous drop cannot wait for.
+        // Dropping without `shutdown` signals the provider's tasks, which
+        // unregister on their own runtime — if it lives long enough to run
+        // them. A caller about to drop that runtime has to `shutdown` first,
+        // or the edge goes on routing here until it times the connection out.
         if let Some(live) = self.live.take() {
             drop(live.shutdown());
         }

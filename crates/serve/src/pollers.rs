@@ -47,6 +47,15 @@ pub(crate) fn remember(remotes: &Mutex<Remotes>, host: &str, snapshot: fleet::Sn
     }
 }
 
+/// Drop a machine that has left the account: there is nothing to keep its rows
+/// for, and a renamed one would be listed and billed under both names.
+pub(crate) fn forget(remotes: &Mutex<Remotes>, host: &str) {
+    if let Ok(mut remotes) = remotes.lock() {
+        remotes.rows.remove(host);
+        remotes.errors.remove(host);
+    }
+}
+
 /// Poll each provider's usage endpoint on the slow cadence they demand,
 /// storing the rendered `/api/quota` document each time one answers.
 ///
@@ -318,6 +327,11 @@ pub(crate) fn publish(
         }
         Err(_) => (local.to_vec(), Vec::new()),
     };
+    fleet::dedupe(
+        &mut sessions,
+        |host| host_errors.iter().any(|(down, _)| down == host),
+        |host| shared.hosts.contains_key(host),
+    );
     // Newest first, so the page never has to decide what order means. Remote
     // rows arrive on their own schedule and would otherwise land wherever the
     // merge happened to put them.

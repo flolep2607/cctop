@@ -56,8 +56,13 @@
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+pub use cctop_tunnel::cloudflare::retry_delay;
 use cctop_tunnel::cloudflare::{Credentials, Named, Protocol, Quick};
+#[cfg(any(test, feature = "test-support"))]
+pub use cctop_tunnel::{BoxFuture, Live};
 use cctop_tunnel::{Provider, Routes};
 
 use crate::config;
@@ -88,10 +93,9 @@ pub struct Tunnel {
     pub kind: Kind,
     /// Why a quick tunnel is standing in for the account's, when one is.
     pub fallback: Option<String>,
-    /// Declared before the runtime so it drops first: dropping it signals the
-    /// edge reactors to wind down, which needs the runtime they are still
-    /// running on.
-    _handle: cctop_tunnel::Tunnel,
+    /// Taken by the drop, which shuts it down on the runtime below while that
+    /// still turns. `None` only then.
+    handle: Option<cctop_tunnel::Tunnel>,
     /// Held for as long as this process is the tunnel's connector.
     _lock: Option<File>,
     /// This tunnel's entry in [`SHARES`], when it is the account's and has a
@@ -101,10 +105,59 @@ pub struct Tunnel {
     /// Not a handle to park — this *is* the tunnel. The tasks it drives accept
     /// the edge's streams and proxy them; if it stops turning, the public URL
     /// stops answering.
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 
+/// Unregisters, and waits for it: the edge otherwise goes on sending requests
+/// down connections nobody answers until it times them out, which is what a
+/// restart on the account's hostname looks like from a browser. The lock is a
+/// field, so it is let go only after this, and a successor registers against
+/// an edge that has forgotten us.
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self
+                .runtime
+                .block_on(async { tokio::time::timeout(GOODBYE, handle.shutdown()).await });
+        }
+    }
+}
+
+/// How long a tunnel being dropped waits for the edge to acknowledge it: a
+/// round trip when there is a network, and all of it when there is not — on
+/// the dashboard's own thread, hence short.
+const GOODBYE: Duration = Duration::from_secs(2);
+
 impl Tunnel {
+    /// Whether it is up or trying to be. False once the edge has refused it
+    /// for good: its URL will not answer again, and only a new one will.
+    pub fn alive(&self) -> bool {
+        self.handle.as_ref().is_some_and(|handle| handle.alive())
+    }
+
+    /// A tunnel to nowhere, for tests of what holds one: alive for as long as
+    /// `live` says it is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake(url: &str, kind: Kind, live: Box<dyn cctop_tunnel::Live>) -> Tunnel {
+        Tunnel {
+            url: url.to_string(),
+            kind,
+            fallback: None,
+            handle: Some(cctop_tunnel::Tunnel::new(
+                url.to_string(),
+                Routes::new(1),
+                live,
+            )),
+            _lock: None,
+            _shares: None,
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("a runtime"),
+        }
+    }
+
     /// What to call it in a sentence.
     pub fn describe(&self) -> &'static str {
         match self.kind {
@@ -133,89 +186,201 @@ impl Tunnel {
 /// Whoever called says so on the surface they own: the command line prints it,
 /// and the dashboard spins. A fallback is reported the same way, through
 /// [`Tunnel::fallback`].
-pub fn start(port: u16, want: Want, share_front: Option<u16>) -> anyhow::Result<Tunnel> {
+pub fn start(port: u16, want: Want, share_front: Option<u16>) -> Result<Tunnel, Failed> {
+    start_while(&AtomicBool::new(true), port, want, share_front)
+}
+
+/// [`start`], given up on soon after `running` goes false — for a caller that
+/// dials in the background, and must not hold the account's tunnel against
+/// whoever asked for the next one.
+pub fn start_while(
+    running: &AtomicBool,
+    port: u16,
+    want: Want,
+    share_front: Option<u16>,
+) -> Result<Tunnel, Failed> {
     // Two workers, because the proxying happens here rather than in somebody
     // else's process: one accepts streams while the other is still writing a
     // response.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|e| Failed::for_good(format!("no runtime for the tunnel: {e}")))?;
 
     let account = match want {
         Want::Auto => account(),
         Want::Quick => None,
     };
     let protocol = protocol();
-    let mut fallback = None;
+    let mut failed = None;
     if let Some(account) = account {
-        match open_account(&runtime, port, &account, protocol) {
+        let mut tries = 1;
+        let opened = loop {
+            match open_account(&runtime, running, port, &account, protocol) {
+                // A quick tunnel lasts for the whole run, at an address nobody
+                // has: a moment's trouble is not worth trading the account's
+                // hostname for one.
+                Err(e) if e.transient && tries < ACCOUNT_TRIES => {
+                    let pause = retry_delay(tries);
+                    unless_stopped(&runtime, running, async { tokio::time::sleep(pause).await })?;
+                    tries += 1;
+                }
+                done => break done,
+            }
+        };
+        match opened {
             Ok((handle, lock)) => {
                 // Share hostnames only with a front to send them to: one
                 // routed anywhere else would be a road nobody vetted.
                 let share = account.share_hostname.as_deref().zip(share_front);
-                let shares = Some(SHARES.lend(handle.routes().clone(), handle.hostname(), share));
+                let shares = SHARES.lend(handle.routes().clone(), handle.hostname(), share);
                 sync_link();
-                watch_link(SHARES.generation());
+                watch_link(shares.generation);
                 return Ok(Tunnel {
                     url: handle.url().to_string(),
                     kind: Kind::Account,
                     fallback: None,
-                    _shares: shares,
-                    _handle: handle,
+                    _shares: Some(shares),
+                    handle: Some(handle),
                     _lock: Some(lock),
-                    _runtime: runtime,
+                    runtime,
                 });
             }
-            Err(why) => fallback = Some(why),
+            Err(e) => failed = Some(e),
         }
     }
 
     // ponytail: the crate's default HA connection count, untuned. It trades a
     // second QUIC connection for masking a single-POP reconnect, and the page
     // reports a gap of its own anyway.
-    let handle = runtime
-        .block_on(Quick::new().with_protocol(protocol).open(Routes::new(port)))
-        .map_err(|e| match &fallback {
-            Some(why) => anyhow::anyhow!("{why}, and a quick tunnel failed too: {e}"),
-            None => anyhow::anyhow!("{e}\nDrop --tunnel to serve on this machine only."),
-        })?;
+    let quick = Quick::new().with_protocol(protocol);
+    let opened = unless_stopped(&runtime, running, quick.open(Routes::new(port)))
+        .and_then(|r| r.map_err(|e| no_quick_either(&e, failed.as_ref())));
+    let handle = match opened {
+        Ok(handle) => handle,
+        Err(e) => {
+            // The request for a name runs on a blocking thread, which an
+            // ordinary drop would wait out.
+            runtime.shutdown_background();
+            return Err(e);
+        }
+    };
     Ok(Tunnel {
         url: handle.url().to_string(),
         kind: Kind::Quick,
-        fallback,
+        fallback: failed.map(|e| e.why),
         _shares: None,
-        _handle: handle,
+        handle: Some(handle),
         _lock: None,
-        _runtime: runtime,
+        runtime,
+    })
+}
+
+/// Why there is no tunnel at all: the quick one's failure, after the account's
+/// when there is one.
+///
+/// Worth another try if either is. And whatever the quick tunnel's API
+/// answered is: a rate limit passes, and a page of HTML or a bad certificate
+/// is a captive portal's as often as Cloudflare's. That is judged here and not
+/// in `is_transient`, which the request's own quick retries go by — those
+/// would hammer a rate limit, where a later dial does not.
+fn no_quick_either(quick: &cctop_tunnel::Error, account: Option<&Failed>) -> Failed {
+    use cctop_tunnel::Error::{Api, ApiBusiness, ApiNonJson};
+    Failed {
+        transient: quick.is_transient()
+            || matches!(quick, Api(_) | ApiBusiness(_) | ApiNonJson { .. })
+            || account.is_some_and(|e| e.transient),
+        why: match account {
+            Some(e) => format!("{e}, and a quick tunnel failed too: {quick}"),
+            None => quick.to_string(),
+        },
+    }
+}
+
+/// How often the account's tunnel is tried before a quick one stands in.
+const ACCOUNT_TRIES: u32 = 3;
+
+/// Why there is no tunnel, and whether trying again could change that.
+#[derive(Debug)]
+pub struct Failed {
+    pub why: String,
+    /// The network, or the edge, rather than an answer from it: worth another
+    /// try later with nothing changed here.
+    pub transient: bool,
+}
+
+impl Failed {
+    pub fn for_good(why: String) -> Failed {
+        Failed {
+            why,
+            transient: false,
+        }
+    }
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// Run `work` to its end, or stop waiting for it when `running` goes false.
+fn unless_stopped<T>(
+    runtime: &tokio::runtime::Runtime,
+    running: &AtomicBool,
+    work: impl Future<Output = T>,
+) -> Result<T, Failed> {
+    let stopped = async {
+        while running.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            done = work => Ok(done),
+            () = stopped => Err(Failed::for_good("stopped".into())),
+        }
     })
 }
 
 /// Bring up the account's tunnel, or the sentence saying why not.
 fn open_account(
     runtime: &tokio::runtime::Runtime,
+    running: &AtomicBool,
     port: u16,
     account: &Account,
     protocol: Protocol,
-) -> Result<(cctop_tunnel::Tunnel, File), String> {
-    let credentials = Credentials::from_token(&account.token)
-        .map_err(|e| format!("the Cloudflare tunnel token cctop has is not usable ({e})"))?;
+) -> Result<(cctop_tunnel::Tunnel, File), Failed> {
+    let credentials = Credentials::from_token(&account.token).map_err(|e| {
+        Failed::for_good(format!(
+            "the Cloudflare tunnel token cctop has is not usable ({e})"
+        ))
+    })?;
     let lock = claim(&credentials).ok_or_else(|| {
-        "another cctop on this machine is already serving your Cloudflare tunnel".to_string()
+        Failed::for_good(
+            "another cctop on this machine is already serving your Cloudflare tunnel".into(),
+        )
     })?;
     let named = Named::new(credentials, account.hostname.clone()).with_protocol(protocol);
-    let handle = runtime
-        .block_on(named.open(Routes::new(port)))
-        .map_err(|e| why_not(&e))?;
+    let handle =
+        unless_stopped(runtime, running, named.open(Routes::new(port)))?.map_err(|e| Failed {
+            transient: e.is_transient(),
+            why: why_not(&e),
+        })?;
     Ok((handle, lock))
 }
+
+/// What the edge's refusal of the account's tunnel comes down to.
+pub const REFUSED: &str =
+    "your Cloudflare tunnel was deleted or its token revoked; run `cctop tunnel setup` again";
 
 /// The account tunnel's failure, in the words the user acts on.
 fn why_not(error: &cctop_tunnel::Error) -> String {
     match error {
-        cctop_tunnel::Error::Refused(_) => "your Cloudflare tunnel was deleted or its token \
-             revoked; run `cctop tunnel setup` again"
-            .to_string(),
+        cctop_tunnel::Error::Refused(_) => REFUSED.to_string(),
         cctop_tunnel::Error::NoHostname => "your Cloudflare tunnel has no hostname yet; run \
              `cctop tunnel setup`, or set CCTOP_TUNNEL_HOSTNAME"
             .to_string(),
@@ -281,6 +446,11 @@ static SHARES: Shares = Shares::new();
 ///
 /// A daemon restarted on a new port asks again and the upstream moves; old
 /// links to the old port are refused by rmux's own token, which is correct.
+///
+/// ponytail: one upstream, so while the daemon routed first still listens the
+/// answer for a second one is `None` and its shares take a quick tunnel, even
+/// under an agent's own name. An upstream per hostname would lift that for
+/// named agents.
 pub fn share_origin(port: u16) -> Option<String> {
     SHARES.route(port, None)
 }
@@ -369,15 +539,35 @@ fn watch_link(generation: u64) {
                     .map(|m| (m.modified().ok(), m.len()))
             };
             let mut seen = stamp();
-            while SHARES.generation() == generation {
+            while SHARES.holds(generation) {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let now = stamp();
-                if now != seen && SHARES.generation() == generation {
+                if now != seen && SHARES.holds(generation) {
                     seen = now;
                     sync_link();
                 }
             }
         });
+}
+
+/// The links a server hands out, as they stand: sent by the one that holds
+/// the tunnel when it comes up late, is replaced, or is lost, to whoever shows
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Links {
+    /// The public one, while there is a tunnel.
+    pub public: Option<String>,
+    /// [`Tunnel::fallback`], for the tunnel `public` is on.
+    pub fallback: Option<String>,
+    /// The same page, read-only. Empty when there is no such link.
+    pub readonly: String,
+    /// Why there is no tunnel, when one was asked for.
+    pub error: Option<String>,
+}
+
+/// Count every share minted so far as gone with the tunnel it went out on.
+pub(crate) fn shares_lost() {
+    SHARES.bump();
 }
 
 /// Changes whenever the lent tunnel comes or goes, so a share minted on it
@@ -395,6 +585,13 @@ struct Lease {
     share: Option<(String, u16)>,
     /// The token hostname, while it is routed to the page.
     link: Option<String>,
+}
+
+/// Whether something listens on loopback `port`: a daemon's share listener,
+/// for as long as the daemon runs.
+pub(crate) fn answers(port: u16) -> bool {
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_millis(250)).is_ok()
 }
 
 struct Shares {
@@ -450,6 +647,11 @@ impl Shares {
         // Nor the token hostname, nor anything else that reaches the page:
         // a share hostname is never one, whichever way round it is asked.
         if lease.routes.port_for(host) == Some(lease.routes.primary()) {
+            return None;
+        }
+        // Another daemon's links go through the front: moving it would cut them.
+        let upstream = self.upstream.load(std::sync::atomic::Ordering::SeqCst);
+        if upstream != port && upstream != 0 && answers(upstream) {
             return None;
         }
         lease.routes.insert(host, *front);
@@ -568,6 +770,14 @@ impl Shares {
             lease.routes.remove(old);
         }
         *default = new.to_string();
+    }
+
+    /// Whether the loan made as `generation` still stands. Not the same as
+    /// the counter still being there, which a lost quick tunnel moves too.
+    fn holds(&self, generation: u64) -> bool {
+        self.locked()
+            .as_ref()
+            .is_some_and(|lease| lease.generation == generation)
     }
 
     fn generation(&self) -> u64 {
@@ -799,7 +1009,9 @@ fn kept_protocol(doc: &toml_edit::DocumentMut) -> Option<toml_edit::Item> {
 /// service running on `CCTOP_TUNNEL_TOKEN` can still put its page behind
 /// Access by hand. `None` when there are none, or none that are complete.
 pub fn access_settings() -> Option<crate::cloudflare::access::Settings> {
-    access_settings_in(&std::fs::read_to_string(&*config::CONFIG_FILE).ok()?)
+    // The store's config, as in [`account`]: a test must not see this user's.
+    let store = crate::secrets::Store::current();
+    access_settings_in(&std::fs::read_to_string(&store.config).ok()?)
 }
 
 pub fn access_settings_in(text: &str) -> Option<crate::cloudflare::access::Settings> {
@@ -1107,6 +1319,84 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// An account that failed on the network is worth dialling again whatever
+    /// became of the quick tunnel, and so is an API that is rate limiting.
+    #[test]
+    fn no_tunnel_at_all_is_retried_when_either_could_come_up() {
+        use cctop_tunnel::Error;
+        let account = |transient| Failed {
+            why: "account".into(),
+            transient,
+        };
+        let dead = Error::Refused("no".into());
+        assert!(no_quick_either(&dead, Some(&account(true))).transient);
+        assert!(!no_quick_either(&dead, Some(&account(false))).transient);
+        assert!(!no_quick_either(&dead, None).transient);
+
+        let limited = Error::ApiNonJson {
+            status: 429,
+            body_snippet: "slow down".into(),
+        };
+        assert!(
+            !limited.is_transient(),
+            "the request itself would hammer it"
+        );
+        assert!(no_quick_either(&limited, None).transient);
+    }
+
+    /// A quick share tunnel lost beside the account's must not end what
+    /// follows the account's loan.
+    #[test]
+    fn a_loan_outlives_the_shares_lost_beside_it() {
+        static SHARES: Shares = Shares::new();
+        let lent = SHARES.lend(Routes::new(7777), "cctop.example.com", None);
+        let generation = lent.generation;
+        SHARES.bump();
+        assert!(SHARES.holds(generation));
+        drop(lent);
+        assert!(!SHARES.holds(generation));
+    }
+
+    /// A live end whose goodbye takes the runtime a few turns to say.
+    struct Slow(std::sync::Arc<AtomicBool>);
+
+    impl cctop_tunnel::Live for Slow {
+        fn alive(&self) -> bool {
+            true
+        }
+
+        fn shutdown(self: Box<Self>) -> cctop_tunnel::BoxFuture<'static, ()> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.0.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[test]
+    fn dropping_a_tunnel_waits_for_it_to_unregister() {
+        let said = std::sync::Arc::new(AtomicBool::new(false));
+        let live = Box::new(Slow(said.clone()));
+        drop(Tunnel::fake("https://a.example.test", Kind::Quick, live));
+        assert!(
+            said.load(Ordering::SeqCst),
+            "the runtime went before the tunnel had said goodbye"
+        );
+    }
+
+    /// A dial into a dead network is let go when its caller stops, so it does
+    /// not hold the account's lock against the next one.
+    #[test]
+    fn a_dial_ends_when_its_caller_stops() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stopped = AtomicBool::new(false);
+        let ended = unless_stopped(&runtime, &stopped, std::future::pending::<()>());
+        assert!(!ended.unwrap_err().transient);
+    }
+
     /// No stored secrets, for the tests about the table's own text.
     static NONE: crate::secrets::Secrets = crate::secrets::Secrets::new();
 
@@ -1348,8 +1638,10 @@ mod tests {
     fn a_share_rides_the_held_account_tunnel_and_nothing_else() {
         static LOCAL: Shares = Shares::new();
         const FRONT: u16 = 5555;
+        // Privileged, so nothing is likely to listen on it.
+        const DOWN: u16 = 1;
         // Nothing held: the caller opens its own quick tunnel.
-        assert_eq!(LOCAL.route(4000, None), None);
+        assert_eq!(LOCAL.route(DOWN, None), None);
         assert_eq!(LOCAL.upstream(), None);
 
         let routes = Routes::new(7777);
@@ -1363,13 +1655,13 @@ mod tests {
         assert_ne!(LOCAL.generation(), before);
         assert_eq!(LOCAL.upstream(), None, "nothing shared yet");
         assert_eq!(
-            LOCAL.route(4000, None).as_deref(),
+            LOCAL.route(DOWN, None).as_deref(),
             Some("https://cctop-share.example.test")
         );
         // The share hostname goes to the front, which relays to rmux — never
         // to the page, and never to rmux's listener bare.
         assert_eq!(routes.port_for("cctop-share.example.test"), Some(FRONT));
-        assert_eq!(LOCAL.upstream(), Some(4000));
+        assert_eq!(LOCAL.upstream(), Some(DOWN));
         assert!(LOCAL.is_share_host("CCTOP-share.example.test:443"));
         // The page's hostname is left where it was, and is not a share host.
         assert_eq!(routes.port_for("cctop.example.test"), Some(7777));
@@ -1428,10 +1720,31 @@ mod tests {
 
         let held = LOCAL.generation();
         drop(lent);
-        assert_eq!(LOCAL.route(4000, None), None, "the tunnel is gone");
+        assert_eq!(LOCAL.route(DOWN, None), None, "the tunnel is gone");
         assert_eq!(LOCAL.upstream(), None);
         assert!(!LOCAL.is_share_host("cctop-share.example.test"));
         assert_ne!(LOCAL.generation(), held, "shares minted on it are stale");
+    }
+
+    /// The front has one upstream: a second daemon's share must not take it
+    /// from links already given out for the first.
+    #[test]
+    fn a_second_daemons_share_leaves_the_first_ones_link_up() {
+        static LOCAL: Shares = Shares::new();
+        let _lent = LOCAL.lend(
+            Routes::new(7777),
+            "cctop.example.test",
+            Some(("cctop-share.example.test", 5555)),
+        );
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = first.local_addr().unwrap().port();
+        assert!(LOCAL.route(port, None).is_some());
+        assert_eq!(LOCAL.route(1, None), None);
+        assert_eq!(LOCAL.upstream(), Some(port));
+        assert!(LOCAL.route(port, None).is_some());
+        drop(first);
+        assert!(LOCAL.route(1, None).is_some(), "the first has gone");
+        assert_eq!(LOCAL.upstream(), Some(1));
     }
 
     #[test]

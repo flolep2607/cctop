@@ -304,6 +304,25 @@ pub fn socket_path(pid: u32) -> Option<PathBuf> {
     Some(base_dir()?.join(format!("{pid}.sock")))
 }
 
+/// The socket a shim is serving the agent running as `pid` on, if one is.
+///
+/// Looked for under this process's own runtime directory, then the ones the
+/// agent's cctop may have used: a `cctop serve` started outside a login does
+/// not share it.
+pub fn serving(pid: u32) -> Option<PathBuf> {
+    let listens = |path: &PathBuf| crate::hook::reach(path).is_some();
+    if let Some(own) = socket_path(pid).filter(listens) {
+        return Some(own);
+    }
+    if crate::under_test() {
+        return None;
+    }
+    crate::config::runtimes_of(pid)
+        .into_iter()
+        .map(|dir| dir.join("cctop").join(format!("{pid}.sock")))
+        .find(listens)
+}
+
 /// Runtime dir when there is one (cleaned on logout, already user-private),
 /// otherwise the cache dir.
 fn base_dir() -> Option<PathBuf> {

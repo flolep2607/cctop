@@ -10,6 +10,10 @@ use super::*;
 use cctop_core::loader::Stats;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
+/// How long a machine may fail before its rows stop counting as live. Several
+/// polls, so one that was missed does not make the totals jump.
+const UNREAD_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl App {
     /// The footer's warning that two live agents have written the same file.
     ///
@@ -53,21 +57,45 @@ impl App {
     /// A no-op with no hosts configured, so the ordinary single-machine run
     /// pays nothing for this.
     pub fn merge_remotes(&mut self) {
-        if self.remotes.is_empty() {
+        if self.remotes.is_empty() && self.sessions.iter().all(|s| s.remote.is_none()) {
             return;
         }
         self.sessions.retain(|s| s.remote.is_none());
         for (host, rows) in &self.remotes {
             let skew = self.skew_of(host);
+            let unread_secs = self.unread_secs(host);
             self.sessions.extend(rows.iter().cloned().map(|mut s| {
                 if let Some(r) = s.remote.as_mut() {
                     r.skew = skew.clone();
+                    r.unread_secs = unread_secs;
                 }
                 s
             }));
         }
+        self.dedupe();
         self.stats = cctop_core::loader::compute_stats(&self.sessions);
         self.refilter();
+    }
+
+    /// How long ago `host` was last read, once it has failed for
+    /// [`UNREAD_AFTER`].
+    fn unread_secs(&self, host: &str) -> Option<u64> {
+        self.remote_errors.get(host)?;
+        let since = self.remote_read_at.get(host)?.elapsed();
+        (since >= UNREAD_AFTER).then_some(since.as_secs())
+    }
+
+    /// Drop everything held about a machine that is no longer on the account.
+    pub(super) fn forget_machine(&mut self, host: &str) {
+        for session in self.remotes.remove(host).unwrap_or_default() {
+            self.notify.forget(&session.key());
+        }
+        self.remote_errors.remove(host);
+        self.remote_read_at.remove(host);
+        self.remote_versions.remove(host);
+        self.remote_down_told.remove(host);
+        self.remote_skew_told.remove(host);
+        self.merge_remotes();
     }
 
     /// Take a walk's rows as this machine's, keeping the other machines' rows
@@ -83,7 +111,20 @@ impl App {
         if !self.remotes.is_empty() {
             self.sessions
                 .extend(old.into_iter().filter(|s| s.remote.is_some()));
+            self.dedupe();
         }
+    }
+
+    /// Leave one row for a session another machine reports too. After every
+    /// merge and not only when a snapshot lands: the worker hands this
+    /// machine's rows back each time, the dropped ones included.
+    fn dedupe(&mut self) {
+        let (down, ssh) = (&self.remote_errors, &self.remote_hosts);
+        cctop_core::fleet::dedupe(
+            &mut self.sessions,
+            |host| down.contains_key(host),
+            |host| ssh.iter().any(|h| h.target == host),
+        );
     }
 
     /// Take the worker's totals, unless remote rows mean they are not the whole
@@ -91,7 +132,10 @@ impl App {
     pub(super) fn adopt_stats(&mut self, stats: Stats) {
         self.stats = match self.remotes.is_empty() {
             true => stats,
-            false => cctop_core::loader::compute_stats(&self.sessions),
+            false => {
+                self.dedupe();
+                cctop_core::loader::compute_stats(&self.sessions)
+            }
         };
     }
 
@@ -280,6 +324,12 @@ impl App {
     /// panel — which stay true for as long as it does.
     pub fn got_remote_version(&mut self, host: String, probe: cctop_core::fleet::Probe) {
         use cctop_core::fleet::Skew;
+        // One probe that failed is not news about a version already known.
+        if matches!(probe, cctop_core::fleet::Probe::Unreadable(_))
+            && self.remote_versions.contains_key(&host)
+        {
+            return;
+        }
         self.remote_versions.insert(host.clone(), probe);
         let Some(skew) = self.skew_of(&host) else {
             return;
@@ -452,7 +502,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{session, test_app};
+    use crate::tests::{key, session, test_app};
     use std::sync::mpsc::channel;
     /// Two live agents in one checkout, both having written the same file —
     /// the arrangement the whole warning exists for.
@@ -551,6 +601,147 @@ mod tests {
         app.remote_errors
             .insert("box".into(), "Permission denied".into());
         assert_eq!(app.remote_presence(), [("box".to_string(), false)]);
+    }
+
+    /// The session this machine and another both report is one row, and
+    /// stays one when a walk hands this machine's copy back.
+    #[test]
+    fn a_session_reported_by_two_machines_is_counted_once() {
+        let mut app = test_app();
+        app.sessions = vec![session("same", false, "/here")];
+        let mut away = session("same", true, "/here");
+        away.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            ..Default::default()
+        });
+        app.remotes.insert("box".into(), vec![away]);
+        app.merge_remotes();
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].remote.is_some(), "the running one");
+        app.adopt_local(vec![session("same", false, "/here")]);
+        assert_eq!(app.sessions.len(), 1);
+
+        // Once that machine stops answering, the copy here is the one to read.
+        app.remote_errors.insert("box".into(), "offline".into());
+        app.adopt_local(vec![session("same", false, "/here")]);
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].remote.is_none(), "the readable one");
+    }
+
+    /// A machine that is down keeps its rows and what they spent, but after a
+    /// couple of minutes not its place in what is live now — without the rows
+    /// reading as stopped, which would ring for each. One that has left the
+    /// account takes everything with it, silently.
+    #[test]
+    fn a_machine_that_is_gone_or_down_stops_counting_as_live() {
+        let mut app = test_app();
+        let mut away = session("away", true, "/srv/work");
+        away.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            ..Default::default()
+        });
+        away.total_cost = Some(3.0);
+        away.cost_per_min = 5.0;
+        app.sessions = Vec::new();
+        app.remotes.insert("box".into(), vec![away]);
+        let ago =
+            |secs| std::time::Instant::now().checked_sub(std::time::Duration::from_secs(secs));
+        let (Some(just_now), Some(a_while)) = (ago(15), ago(600)) else {
+            return; // a machine up for less than ten minutes
+        };
+
+        app.remote_errors.insert("box".into(), "timed out".into());
+        app.remote_read_at.insert("box".into(), just_now);
+        app.merge_remotes();
+        assert_eq!((app.stats.running, app.stats.spend_per_min), (1, 5.0));
+
+        app.remote_read_at.insert("box".into(), a_while);
+        app.merge_remotes();
+        assert_eq!((app.stats.running, app.stats.spend_per_min), (0, 0.0));
+        assert_eq!(app.stats.spend_claude, 3.0);
+        assert!(app.sessions[0].is_running());
+
+        app.notify.enabled = true;
+        app.notify.observe(&app.sessions);
+        app.forget_machine("box");
+        app.notify.observe(&app.sessions);
+        assert!(app.sessions.is_empty(), "the last machine's rows stayed");
+        assert!(app.remote_presence().is_empty());
+        assert!(
+            app.notify.unanswered(None).is_none(),
+            "leaving is not stopping"
+        );
+    }
+
+    /// The same id here and on `box`, with the cursor on the row `on` names and
+    /// one walk since it was put there. A pid, because a session's own id on
+    /// two machines is folded into one row (`fleet::dedupe`).
+    fn one_id_on_two_machines(on: Option<&str>) -> (App, std::sync::mpsc::Receiver<Request>) {
+        let (tx, rx) = channel();
+        let mut app = App::new(Plan::Retail, tx);
+        let mut away = session("_pid_42", false, "/far/work");
+        away.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            ..Default::default()
+        });
+        app.remotes.insert("box".into(), vec![away]);
+        let here = || vec![session("_pid_42", false, "/here/work")];
+        app.sessions = here();
+        app.merge_remotes();
+        assert_eq!(app.visible.len(), 2);
+        app.selected = app
+            .visible
+            .iter()
+            .position(|r| {
+                let s = &app.sessions[r.session().expect("a session row")];
+                s.remote.as_ref().map(|r| r.host.as_str()) == on
+            })
+            .expect("the row");
+        app.adopt_local(here());
+        app.refilter();
+        app.merge_remotes();
+        (app, rx)
+    }
+
+    fn deletes(rx: &std::sync::mpsc::Receiver<Request>) -> Vec<Session> {
+        rx.try_iter()
+            .filter_map(|r| match r {
+                Request::Delete(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The cursor used to move to this machine's copy at the next refresh,
+    /// and `d` then `y` deleted a transcript nobody had chosen.
+    #[test]
+    fn a_delete_key_on_a_remote_row_never_takes_the_local_copy() {
+        let (mut app, rx) = one_id_on_two_machines(Some("box"));
+        assert!(app.selected_is_remote(), "the cursor changed machine");
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::List, "it asked to delete a remote row");
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(deletes(&rx).is_empty());
+
+        // A mark is on the one row too, and so is the panels' data.
+        app.toggle_mark();
+        assert_eq!(app.marked_sessions().len(), 1);
+        assert_ne!(app.sessions[0].key(), app.sessions[1].key());
+    }
+
+    /// `y` answers for the session the dialog named, wherever the cursor has
+    /// been moved to since.
+    #[test]
+    fn a_confirmed_delete_takes_the_session_it_asked_about() {
+        let (mut app, rx) = one_id_on_two_machines(None);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::DeleteConfirm);
+        app.selected = 1 - app.selected;
+        app.on_key(key(KeyCode::Char('y')));
+        let sent = deletes(&rx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].label_source, "/here/work");
+        assert!(sent[0].remote.is_none());
     }
 
     /// A machine on the account that names a cctop and cannot be read is a

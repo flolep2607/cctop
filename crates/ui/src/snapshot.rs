@@ -595,6 +595,7 @@ fn settings_page() {
         readonly: String::new(),
         actions: true,
         publish: Box::new(|_, _, _| {}),
+        news: std::sync::mpsc::channel().1,
     });
     app.cf.qr = Some(super::connect::QrOf::Dashboard);
     snap("settings_tunnel_qr", &mut app);
@@ -1257,7 +1258,7 @@ fn delete_confirm() {
     app.panel_key = app.sessions[2].key();
     app.panel_data = Some(SessionData::default());
     app.bottom_tab = tab("Context");
-    app.mode = Mode::DeleteConfirm;
+    app.confirm_on_selected(Mode::DeleteConfirm);
     snap("delete_confirm", &mut app);
 }
 

@@ -846,6 +846,12 @@ pub struct App {
     /// The machines whose being down has already been said, so the reason is
     /// said once and not on every refresh.
     pub remote_down_told: std::collections::HashSet<String>,
+    /// When each machine last answered, to say how old its rows are once it no
+    /// longer does.
+    pub remote_read_at: HashMap<String, std::time::Instant>,
+    /// The [`Session::key`] a delete or a stop is being confirmed for, held
+    /// for the same reason as [`Self::remote_update`].
+    pub confirming: Option<String>,
     /// The host an update is being confirmed for, in `RemoteUpdateConfirm`.
     /// Held by name rather than read off the selection, which the table's
     /// next refresh is free to move.
@@ -1338,6 +1344,8 @@ impl App {
             remote_versions: HashMap::new(),
             remote_skew_told: std::collections::HashSet::new(),
             remote_down_told: std::collections::HashSet::new(),
+            remote_read_at: HashMap::new(),
+            confirming: None,
             remote_update: None,
             remote_updating: std::collections::HashSet::new(),
             update_available: None,

@@ -348,6 +348,20 @@ pub fn info(
             Span::raw("  "),
             dim(format!("read {via}; R opens it there in a tab")),
         ]));
+        if let Some(secs) = r.unread_secs {
+            lines.push(Line::from(vec![
+                label(&format!("{:<9}", "Read")),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "{} ago — {} has not answered since",
+                        util::compact_duration(secs as i64 * 1000),
+                        r.host
+                    ),
+                    Style::default().fg(theme::colors().cost_mid),
+                ),
+            ]));
+        }
         // Only when the two differ: a matching version is the expected state
         // and a line saying so on every remote row would be read past, which
         // is the one thing this line cannot afford.

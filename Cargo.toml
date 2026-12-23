@@ -299,7 +299,9 @@ unicode-width = "0.2"
 # and brought `color-eyre`, `backtrace` and `tracing-subscriber` as normal
 # dependencies though only its example used them.
 qrcode = { version = "0.14", default-features = false }
-ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
+# `gzip` for the sibling poll: a session table is megabytes of JSON every
+# fifteen seconds, and a seventh of that compressed.
+ureq = { version = "3.3.0", default-features = false, features = ["gzip", "rustls"] }
 # Session ids of the shape every harness writes (`util::new_uuid`). Already in
 # the tree under the tunnel crate, as is getrandom behind `v4`.
 uuid = { version = "1", features = ["v4"] }

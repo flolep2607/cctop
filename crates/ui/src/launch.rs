@@ -142,7 +142,12 @@ impl App {
         }
         // What is offered depends on the machine: a row on another one offers
         // what that machine has, which may be an agent this one lacks, and
-        // starts the ones both have there.
+        // starts the ones both have there. A `--host` may never have been
+        // asked, so it is now; the offer is rebuilt when it says.
+        if let Some(target) = self.launch_remote.as_ref().filter(|t| !t.peer) {
+            let host = target.host.clone();
+            self.preconnect(&host, true);
+        }
         self.launch_offer.clear();
         self.refresh_launch_offer(true);
         if self.launch_offer.is_empty() {
@@ -211,7 +216,8 @@ impl App {
     /// is another machine, and an agent beside it is the likelier want — and
     /// one keystroke in the directory field puts it back here.
     ///
-    /// An ssh `--host` launches under `cctop sandbox` here; a sibling on the
+    /// An ssh `--host` starts its own agent when it has said it has one, and
+    /// `cctop sandbox` here otherwise; a sibling on the
     /// Cloudflare account starts the agent itself, over its tunnel, with no
     /// ssh route needed. Taken unchecked either way, as an offline host is,
     /// and checked in the tab — by the sandbox, or by the sibling.

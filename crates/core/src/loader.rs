@@ -176,6 +176,19 @@ impl Loader {
         self.load_progressive(plan, true, |_| {}, |_| {})
     }
 
+    /// One session and the process running it, without reading any transcript
+    /// through.
+    ///
+    /// For a caller with somebody waiting on a single row: [`Self::load`] reads
+    /// and prices every transcript of every agent on the machine, which on a
+    /// cold cache is minutes. This lists one provider's, and costs, context and
+    /// last tool are left unread.
+    pub fn find(&mut self, provider: Provider, id: &str) -> Option<Session> {
+        let mut sessions = session::list_for(provider);
+        self.attach_processes(&mut sessions);
+        sessions.into_iter().find(|s| s.session_id == id)
+    }
+
     /// Discover sessions first, then report each fully annotated row as soon as
     /// its transcript finishes loading. Callbacks run on the loader worker and
     /// Rayon threads respectively, so they must stay cheap and non-blocking.
@@ -1001,14 +1014,19 @@ pub fn compute_stats(sessions: &[Session]) -> Stats {
                 st.active_7d += 1;
             }
         }
-        if s.is_running() {
+        // A machine that has not been read for a while: what it was doing then
+        // is no part of what is live now. What it had spent still is.
+        let unread = s.remote.as_ref().and_then(|r| r.unread_secs);
+        if s.counts_as_live() {
             st.running += 1;
         }
 
         st.total_input += s.input_tokens;
         st.total_output += s.output_tokens;
         st.total_tools += s.tool_count;
-        if let Some(p) = &s.process {
+        if let Some(p) = &s.process
+            && unread.is_none()
+        {
             st.total_cpu += p.cpu;
             st.total_memory += p.memory;
         }
@@ -1025,10 +1043,15 @@ pub fn compute_stats(sessions: &[Session]) -> Stats {
                 Provider::Windsurf => st.spend_windsurf += cost,
                 Provider::Antigravity => st.spend_antigravity += cost,
             }
-            st.spend_per_min += s.cost_per_min;
+            if unread.is_none() {
+                st.spend_per_min += s.cost_per_min;
+            }
             // The rows' rolling hour rather than the clock-hour bucket, so the
-            // overview and the `$/1H` column agree about what an hour is.
-            st.spend_hour += s.cost_hour;
+            // overview and the `$/1H` column agree about what an hour is — and
+            // a reading older than an hour is of another one.
+            if unread.is_none_or(|secs| secs < 3600) {
+                st.spend_hour += s.cost_hour;
+            }
 
             // A missing total means this provider is included in the selected
             // billing plan. Its retail-equivalent buckets must not leak back

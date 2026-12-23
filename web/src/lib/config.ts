@@ -1,9 +1,13 @@
+import { readOnlyRow } from "./remote";
+
 // What the server knows and the page cannot: fetched from `/api/config` by the
 // script at the top of index.html, which starts it before this one is parsed.
 export interface Config {
   token: string;
   /** Whether this run serves the routes that act on a session. */
   actions: boolean;
+  /** The `--host` machines, whose rows are read over ssh and cannot be acted on. */
+  sshHosts: string[];
   /** The operator's home directory, so paths read `~/…`. */
   home: string;
   version: string;
@@ -16,7 +20,7 @@ declare global {
 }
 
 async function read(): Promise<Config> {
-  const fallback: Config = { token: "", actions: false, home: "", version: "dev" };
+  const fallback: Config = { token: "", actions: false, sshHosts: [], home: "", version: "dev" };
   try {
     return { ...fallback, ...(await window.cctopConfig) };
   } catch {
@@ -56,6 +60,9 @@ export const config = await read();
 export const TOKEN = config.token;
 export const QUERY = TOKEN ? "?t=" + encodeURIComponent(TOKEN) : "";
 export const CAN_ACT = config.actions;
+
+/** Whether this page may act on `row`: not one that is only read over ssh. */
+export const canAct = (row: { host?: string | null } | null | undefined) => CAN_ACT && !readOnlyRow(row, config.sshHosts);
 
 /** A URL with the token appended — every request, link and frame needs it. */
 export function withToken(path: string, extra?: Record<string, string | number | null | undefined>): string {

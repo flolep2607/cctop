@@ -25,7 +25,7 @@ impl App {
             return;
         }
         match self.selected_session() {
-            Some(s) if s.root_pid().is_some() => self.mode = Mode::KillConfirm,
+            Some(s) if s.root_pid().is_some() => self.confirm_on_selected(Mode::KillConfirm),
             Some(s) if s.is_running() => self.mode = Mode::KillBlocked,
             Some(_) => self.set_status("Selected session is not running"),
             None => {}

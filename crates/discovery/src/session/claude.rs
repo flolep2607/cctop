@@ -29,6 +29,15 @@ struct StaticParts {
     launch_id: String,
 }
 
+/// How many lines are read in search of the first answer before a transcript is
+/// taken for one that never reached the model.
+///
+/// Not a head of fifty, as it was: Claude Code writes metadata ahead of the
+/// first turn — attachments, routes, titles — and more of it each release.
+/// 2.1.357 puts the first answer around line 55, so live sessions vanished
+/// from the table and their processes showed as empty rows.
+const ANSWER_WITHIN: usize = 2000;
+
 static STATIC_CACHE: LazyLock<Mutex<HashMap<PathBuf, StaticParts>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -42,10 +51,12 @@ fn collect_static(transcript: &Path) -> StaticParts {
     let mut parts = StaticParts::default();
     let mut earliest: Option<chrono::DateTime<chrono::Utc>> = None;
 
+    let mut seen = 0;
     scan_first_lines(transcript, 50, |bytes| {
         let Some(item) = Line::parse(bytes) else {
             return false;
         };
+        seen += 1;
         if let Some(ts) = item.timestamp.get()
             && let Some(parsed) = parse_ts(ts)
             && earliest.is_none_or(|e| parsed < e)
@@ -86,7 +97,8 @@ fn collect_static(transcript: &Path) -> StaticParts {
         {
             parts.ai_title = Some(t.to_string());
         }
-        true
+        // The fifty are counted from the first answer on.
+        !parts.model.is_empty() || seen > ANSWER_WITHIN
     });
 
     parts.started_at = earliest.map(|d| d.to_rfc3339()).unwrap_or_default();
@@ -366,5 +378,40 @@ fn scan_mac_root(root: &Path, forced_surface: Option<Surface>, out: &mut Vec<Dis
                 out.push(s);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transcript(name: &str, metadata: usize, answered: bool) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("{name}-{}.jsonl", std::process::id()));
+        let mut text = r#"{"type":"mode","mode":"default","sessionId":"s"}"#.to_string() + "\n";
+        text = text.repeat(metadata);
+        text += "{\"type\":\"user\",\"cwd\":\"/w\",\"timestamp\":\"2026-12-23T08:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+        if answered {
+            text += "{\"type\":\"assistant\",\"cwd\":\"/w\",\"timestamp\":\"2026-12-23T08:00:01Z\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[]}}\n";
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_first_answer_behind_a_lot_of_metadata_is_still_found() {
+        let path = transcript("claude-late-answer", 300, true);
+        let row = summarize(&path);
+        let _ = std::fs::remove_file(&path);
+        let row = row.expect("the session is listed");
+        assert_eq!(row.model, "claude-opus-5-6");
+        assert_eq!(row.label_source, "/w");
+    }
+
+    #[test]
+    fn a_session_the_model_never_answered_is_not_listed() {
+        let path = transcript("claude-no-answer", 300, false);
+        let row = summarize(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(row.is_none());
     }
 }

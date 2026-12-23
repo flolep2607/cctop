@@ -249,7 +249,7 @@ impl Reach {
     /// asked of a sibling's serve — the same document either way.
     fn ask(&self, args: &[&str], path: &str, query: &str) -> Result<String, String> {
         match self {
-            Reach::Ssh(host) => host.run(args),
+            Reach::Ssh(host) => host.run_within(args, peer::HTTP_TIMEOUT),
             Reach::Peer(peer) => {
                 let answer = peer.send("GET", path, query, None)?;
                 if answer.status != 200 {
