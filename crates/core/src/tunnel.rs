@@ -281,6 +281,11 @@ static SHARES: Shares = Shares::new();
 ///
 /// A daemon restarted on a new port asks again and the upstream moves; old
 /// links to the old port are refused by rmux's own token, which is correct.
+///
+/// ponytail: one upstream, so while the daemon routed first still listens the
+/// answer for a second one is `None` and its shares take a quick tunnel, even
+/// under an agent's own name. An upstream per hostname would lift that for
+/// named agents.
 pub fn share_origin(port: u16) -> Option<String> {
     SHARES.route(port, None)
 }
@@ -397,6 +402,13 @@ struct Lease {
     link: Option<String>,
 }
 
+/// Whether something listens on loopback `port`: a daemon's share listener,
+/// for as long as the daemon runs.
+pub(crate) fn answers(port: u16) -> bool {
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_millis(250)).is_ok()
+}
+
 struct Shares {
     lent: std::sync::Mutex<Option<Lease>>,
     generation: std::sync::atomic::AtomicU64,
@@ -450,6 +462,11 @@ impl Shares {
         // Nor the token hostname, nor anything else that reaches the page:
         // a share hostname is never one, whichever way round it is asked.
         if lease.routes.port_for(host) == Some(lease.routes.primary()) {
+            return None;
+        }
+        // Another daemon's links go through the front: moving it would cut them.
+        let upstream = self.upstream.load(std::sync::atomic::Ordering::SeqCst);
+        if upstream != port && upstream != 0 && answers(upstream) {
             return None;
         }
         lease.routes.insert(host, *front);
@@ -1348,8 +1365,10 @@ mod tests {
     fn a_share_rides_the_held_account_tunnel_and_nothing_else() {
         static LOCAL: Shares = Shares::new();
         const FRONT: u16 = 5555;
+        // Privileged, so nothing is likely to listen on it.
+        const DOWN: u16 = 1;
         // Nothing held: the caller opens its own quick tunnel.
-        assert_eq!(LOCAL.route(4000, None), None);
+        assert_eq!(LOCAL.route(DOWN, None), None);
         assert_eq!(LOCAL.upstream(), None);
 
         let routes = Routes::new(7777);
@@ -1363,13 +1382,13 @@ mod tests {
         assert_ne!(LOCAL.generation(), before);
         assert_eq!(LOCAL.upstream(), None, "nothing shared yet");
         assert_eq!(
-            LOCAL.route(4000, None).as_deref(),
+            LOCAL.route(DOWN, None).as_deref(),
             Some("https://cctop-share.example.test")
         );
         // The share hostname goes to the front, which relays to rmux — never
         // to the page, and never to rmux's listener bare.
         assert_eq!(routes.port_for("cctop-share.example.test"), Some(FRONT));
-        assert_eq!(LOCAL.upstream(), Some(4000));
+        assert_eq!(LOCAL.upstream(), Some(DOWN));
         assert!(LOCAL.is_share_host("CCTOP-share.example.test:443"));
         // The page's hostname is left where it was, and is not a share host.
         assert_eq!(routes.port_for("cctop.example.test"), Some(7777));
@@ -1428,10 +1447,31 @@ mod tests {
 
         let held = LOCAL.generation();
         drop(lent);
-        assert_eq!(LOCAL.route(4000, None), None, "the tunnel is gone");
+        assert_eq!(LOCAL.route(DOWN, None), None, "the tunnel is gone");
         assert_eq!(LOCAL.upstream(), None);
         assert!(!LOCAL.is_share_host("cctop-share.example.test"));
         assert_ne!(LOCAL.generation(), held, "shares minted on it are stale");
+    }
+
+    /// The front has one upstream: a second daemon's share must not take it
+    /// from links already given out for the first.
+    #[test]
+    fn a_second_daemons_share_leaves_the_first_ones_link_up() {
+        static LOCAL: Shares = Shares::new();
+        let _lent = LOCAL.lend(
+            Routes::new(7777),
+            "cctop.example.test",
+            Some(("cctop-share.example.test", 5555)),
+        );
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = first.local_addr().unwrap().port();
+        assert!(LOCAL.route(port, None).is_some());
+        assert_eq!(LOCAL.route(1, None), None);
+        assert_eq!(LOCAL.upstream(), Some(port));
+        assert!(LOCAL.route(port, None).is_some());
+        drop(first);
+        assert!(LOCAL.route(1, None).is_some(), "the first has gone");
+        assert_eq!(LOCAL.upstream(), Some(1));
     }
 
     #[test]

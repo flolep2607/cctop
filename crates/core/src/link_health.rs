@@ -113,7 +113,11 @@ pub fn now_ms() -> u64 {
 /// letters, digits, `-` and `_` — so nothing read from the environment can
 /// point the write outside the directory.
 pub fn path(session: &str) -> Option<PathBuf> {
-    path_in(&crate::config::runtime_base(), session)
+    // The tab wrote it under the name its own daemon knows it by.
+    path_in(
+        &crate::config::runtime_base(),
+        crate::mux::split_daemon(session).0,
+    )
 }
 
 fn path_in(base: &Path, session: &str) -> Option<PathBuf> {
