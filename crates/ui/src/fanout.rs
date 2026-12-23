@@ -223,7 +223,7 @@ mod tests {
     fn marked_app(sessions: Vec<Session>) -> (App, Receiver<Request>) {
         let mut app = test_app();
         let (tx, rx) = channel();
-        app.tx = tx;
+        app.tx = tx.into();
         app.marked = sessions.iter().map(|s| s.key()).collect();
         app.sessions = sessions;
         app.refilter();

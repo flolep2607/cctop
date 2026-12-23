@@ -1114,7 +1114,7 @@ pub struct App {
     /// `prefs` as last read or written, so a save writes only what changed here
     /// — see [`UiPrefs::save_changes`].
     prefs_saved: serde_json::Value,
-    tx: Sender<Request>,
+    tx: worker::ToWorker,
     pub needs_redraw: bool,
     pub should_quit: bool,
 }
@@ -1356,7 +1356,7 @@ impl App {
             high: high::High::new(high::CODE),
             prefs_saved: serde_json::to_value(&prefs).unwrap_or_default(),
             prefs,
-            tx,
+            tx: tx.into(),
             tabs: Vec::new(),
             recent_tabs: Vec::new(),
             preview: preview::Capture::default(),

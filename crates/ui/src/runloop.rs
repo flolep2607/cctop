@@ -341,6 +341,8 @@ pub fn run(
         );
     }
 
+    // Before the wait, which Ctrl+C may end.
+    app.save_prefs();
     let _ = req_tx.send(Request::Shutdown);
     // The worker persists newly extracted transcript data while shutting down.
     // Joining it matters: returning from main immediately would otherwise kill
@@ -350,19 +352,53 @@ pub fn run(
     // Within reason: the save is a cache, and behind a slow request — a cold
     // first walk of a big history, say — the shell's prompt would wait for all
     // of it with nothing on screen to say why.
-    let quitting = Instant::now();
-    while !worker.is_finished() && quitting.elapsed() < WORKER_GRACE {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_worker(&worker, &res_rx, &app.tx, WORKER_GRACE);
     // The ssh masters the directory field started, unless a launch tab is
     // still working over one — that one lets go of it when it ends.
     cctop_core::ssh_master::release_all();
-    app.save_prefs();
     result
 }
 
 /// How long quitting waits for the worker to finish and save.
 const WORKER_GRACE: Duration = Duration::from_secs(3);
+
+/// Wait for the worker to end: up to `grace`, and past it for as long as a
+/// delete, a stop or a send the person confirmed is still behind other work.
+/// Only the cache save may be given up on.
+fn wait_for_worker(
+    worker: &std::thread::JoinHandle<()>,
+    answers: &Receiver<Response>,
+    asked: &super::worker::ToWorker,
+    grace: Duration,
+) {
+    let quitting = Instant::now();
+    let mut said = false;
+    while !worker.is_finished() {
+        if let Ok(answer) = answers.recv_timeout(Duration::from_millis(5)) {
+            asked.answered(&answer);
+        }
+        if quitting.elapsed() < grace {
+            continue;
+        }
+        let left = asked.unanswered();
+        if left == 0 {
+            break;
+        }
+        if !std::mem::replace(&mut said, true) {
+            use std::io::Write;
+            // The loop that read the flag has ended, so without this Ctrl+C
+            // would do nothing here.
+            // SAFETY: restores the default action.
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+            // Not `eprintln!`, which panics if the terminal has gone.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Finishing {} you asked for (delete, stop or send) before quitting; Ctrl+C gives up on it.",
+                cctop_core::util::plural(left, "action"),
+            );
+        }
+    }
+}
 
 /// Undo every terminal mode the TUI may have changed.
 ///
@@ -670,7 +706,11 @@ fn event_loop(
         // rebuild its map five times a second over rows that hadn't moved.
         let mut rows_changed = false;
         loop {
-            match res_rx.try_recv() {
+            let answer = res_rx.try_recv();
+            if let Ok(answer) = &answer {
+                app.tx.answered(answer);
+            }
+            match answer {
                 Ok(Response::Discovered(sessions)) => {
                     app.adopt_local(sessions);
                     app.loaded = true;
@@ -1254,8 +1294,40 @@ fn event_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::terminal_waits;
+    use super::super::worker::{Request, Response, ToWorker};
+    use super::{terminal_waits, wait_for_worker};
     use std::time::{Duration, Instant};
+
+    /// Regression: quitting while the worker was busy dropped a stop or a
+    /// delete that was still in its queue.
+    #[test]
+    fn quitting_waits_past_the_grace_for_a_stop_but_not_for_the_cache() {
+        let (tx, requests) = std::sync::mpsc::channel();
+        let (responses, answers) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let asked = ToWorker::from(tx);
+        asked
+            .send(Request::Terminate {
+                session_key: "a".into(),
+                pid: 0,
+            })
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            // Busy well past the grace, then the stop, then a save without end.
+            std::thread::sleep(Duration::from_millis(100));
+            drop(requests);
+            let _ = responses.send(Response::Terminated {
+                session_key: "a".into(),
+                result: Err("a test".into()),
+            });
+            let _ = finished.recv();
+        });
+        wait_for_worker(&worker, &answers, &asked, Duration::ZERO);
+        assert_eq!(asked.unanswered(), 0);
+        assert!(!worker.is_finished(), "waited for the save as well");
+        drop(finish);
+        worker.join().unwrap();
+    }
 
     /// A pty whose other end closes reads as gone, at once and with no signal
     /// sent — the closed pane — and one still open is waited on.

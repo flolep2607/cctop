@@ -21,6 +21,52 @@ pub(super) struct Far {
     pub agent: Option<String>,
 }
 
+/// The app's end of the worker's queue, counting what quitting must wait for.
+///
+/// Counted here rather than where each is asked for, so a new key that deletes
+/// or stops something cannot forget to.
+pub(super) struct ToWorker {
+    tx: Sender<Request>,
+    unanswered: std::cell::Cell<usize>,
+}
+
+impl From<Sender<Request>> for ToWorker {
+    fn from(tx: Sender<Request>) -> Self {
+        ToWorker {
+            tx,
+            unanswered: Default::default(),
+        }
+    }
+}
+
+impl ToWorker {
+    pub fn send(&self, request: Request) -> Result<(), ()> {
+        let acts = matches!(
+            request,
+            Request::Delete(_) | Request::Terminate { .. } | Request::SendKeys { .. }
+        );
+        self.tx.send(request).map_err(drop)?;
+        self.unanswered
+            .set(self.unanswered.get() + usize::from(acts));
+        Ok(())
+    }
+
+    /// Told of every answer, to notice the ones to a delete, a stop or a send.
+    pub fn answered(&self, answer: &Response) {
+        if matches!(
+            answer,
+            Response::Deleted { .. } | Response::Terminated { .. } | Response::KeysSent { .. }
+        ) {
+            self.unanswered.set(self.unanswered.get().saturating_sub(1));
+        }
+    }
+
+    /// Deletes, stops and sends asked for and not yet done.
+    pub fn unanswered(&self) -> usize {
+        self.unanswered.get()
+    }
+}
+
 pub(super) enum Request {
     Refresh,
     /// One changed file read whole for the diff view, against `base`.
