@@ -8,6 +8,7 @@
 //! shoulder and survives into a screenshot.
 
 use super::*;
+use cctop_core::tunnel::Links;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// A tunnel registration in flight, and when it started.
@@ -42,6 +43,9 @@ pub struct Served {
     pub actions: bool,
     /// Show the page these rows, this usage reading and these status pages.
     pub publish: Publish,
+    /// The links again, each time the tunnel comes up late, is replaced or is
+    /// lost.
+    pub news: Receiver<Links>,
 }
 
 /// How [`Served`] feeds its page, holding the server it feeds.
@@ -395,8 +399,13 @@ impl App {
     /// Returns whether the screen has changed — which, while one is in flight,
     /// is every tick: the spinner is the thing saying cctop has not hung.
     pub(super) fn tick_share(&mut self) -> bool {
+        let news = self.serving.as_ref().and_then(|s| s.news.try_iter().last());
+        let moved = news.is_some();
+        if let Some(links) = news {
+            self.follow_links(links);
+        }
         let Some(opening) = &self.share_opening else {
-            return false;
+            return moved;
         };
         let done = match opening.rx.try_recv() {
             Err(TryRecvError::Empty) => return true,
@@ -411,15 +420,14 @@ impl App {
                 // Something to look at immediately: the page's first request
                 // would otherwise find the empty snapshot it was built with.
                 serving.publish_table(&self.sessions, &self.quota, &self.outage.status);
-                match &serving.tunnel_fallback {
-                    // Said in the status line because the link in the panel is
-                    // not the bookmarked one, and nothing else on screen says so.
-                    Some(why) => self.set_status(format!("On a quick tunnel instead: {why}")),
-                    None => self.set_status("On the internet — click the link, or B to copy it"),
-                }
-                self.remember_serving(match serving.public.is_some() {
-                    true => "worldwide",
-                    false => "local",
+                // What was asked for, whether or not the tunnel is up yet: a
+                // launch with no network must not make the next one local.
+                self.remember_serving("worldwide");
+                self.follow_links(Links {
+                    public: serving.public.clone(),
+                    fallback: serving.tunnel_fallback.clone(),
+                    readonly: serving.readonly.clone(),
+                    error: None,
                 });
                 self.serving = Some(serving);
             }
@@ -429,6 +437,25 @@ impl App {
             }
         }
         true
+    }
+
+    /// Hand out `links` from now on, and say what became of the tunnel.
+    fn follow_links(&mut self, links: Links) {
+        match (&links.error, &links.fallback, &links.public) {
+            (Some(why), ..) => self.set_status(why.clone()),
+            // Said in the status line because the link in the panel is
+            // not the bookmarked one, and nothing else on screen says so.
+            (_, Some(why), _) => self.set_status(format!("On a quick tunnel instead: {why}")),
+            (_, _, Some(_)) => self.set_status("On the internet — click the link, or B to copy it"),
+            // Not up yet: the reason is the news that follows.
+            _ => {}
+        }
+        self.serve_error = links.error;
+        if let Some(serving) = &mut self.serving {
+            serving.public = links.public;
+            serving.tunnel_fallback = links.fallback;
+            serving.readonly = links.readonly;
+        }
     }
 
     /// Stop serving. The links stop answering; over the account's tunnel
@@ -479,6 +506,7 @@ mod tests {
             readonly: "http://127.0.0.1:7777/?t=0b1e5d7a9c3f6e284d17a5c09b3f8e61".into(),
             actions: true,
             publish: Box::new(|_, _, _| {}),
+            news: channel().1,
         };
         (served, token)
     }
@@ -539,6 +567,52 @@ mod tests {
         );
         assert!(app.serving.is_some(), "nothing is serving after the resume");
         assert_eq!(app.prefs.serve.as_deref(), Some("worldwide"));
+    }
+
+    /// A launch with no network serves this machine and takes the public link
+    /// when the tunnel comes up — still remembered as on the internet, and a
+    /// tunnel lost later takes its link off the screen.
+    #[test]
+    fn a_tunnel_that_comes_up_late_is_shown_when_it_does() {
+        let mut app = test_app();
+        let (tell, news) = channel();
+        let (mut offline, _) = served();
+        offline.news = news;
+        let (tx, rx) = channel();
+        app.share_opening = Some(Opening {
+            rx,
+            since: Instant::now(),
+        });
+        tell.send(Links {
+            error: Some("No tunnel yet".into()),
+            ..Links::default()
+        })
+        .unwrap();
+        tx.send(Ok(offline)).unwrap();
+        assert!(app.tick_share());
+        assert_eq!(app.prefs.serve.as_deref(), Some("worldwide"));
+        assert!(app.tick_share());
+        assert_eq!(app.serve_error.as_deref(), Some("No tunnel yet"));
+
+        let public = Some("https://cctop.example.test/?t=abc".to_string());
+        tell.send(Links {
+            public: public.clone(),
+            ..Links::default()
+        })
+        .unwrap();
+        assert!(app.tick_share());
+        assert_eq!(app.serving.as_ref().unwrap().public, public);
+        assert_eq!(app.serve_error, None);
+
+        tell.send(Links {
+            error: Some("refused".into()),
+            ..Links::default()
+        })
+        .unwrap();
+        assert!(app.tick_share());
+        assert_eq!(app.serving.as_ref().unwrap().public, None);
+        assert_eq!(app.serve_error.as_deref(), Some("refused"));
+        assert!(!app.tick_share(), "nothing left to say");
     }
 
     /// Whether the serve being replaced was still alive when its successor

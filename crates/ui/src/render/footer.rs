@@ -861,6 +861,7 @@ mod tests {
             readonly: String::new(),
             actions: true,
             publish: Box::new(|_, _, _| {}),
+            news: std::sync::mpsc::channel().1,
         });
         let (cols, rows) = (80u16, 24u16);
         let mut terminal = Terminal::new(TestBackend::new(cols, rows)).expect("backend");
@@ -904,6 +905,7 @@ mod tests {
             readonly: String::new(),
             actions: true,
             publish: Box::new(|_, _, _| {}),
+            news: std::sync::mpsc::channel().1,
         });
         let (cols, rows) = (80u16, 24u16);
         let mut terminal = Terminal::new(TestBackend::new(cols, rows)).expect("backend");

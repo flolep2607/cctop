@@ -635,7 +635,7 @@ fn serve_for_dashboard(request: ui::ServeRequest) -> anyhow::Result<ui::Served> 
         }
         false => None,
     };
-    let serving = serve::start(serve::Options {
+    let mut serving = serve::start(serve::Options {
         tunnel: request.tunnel,
         tokens,
         plan: request.plan,
@@ -653,6 +653,7 @@ fn serve_for_dashboard(request: ui::ServeRequest) -> anyhow::Result<ui::Served> 
         tunnel_fallback: serving.tunnel_fallback.clone(),
         readonly: serving.readonly.clone(),
         actions: serving.actions,
+        news: std::mem::replace(&mut serving.news, std::sync::mpsc::channel().1),
         // The server moves in with the closure, so dropping what the dashboard
         // holds stops it.
         publish: Box::new(move |sessions, quota, provider_status| {

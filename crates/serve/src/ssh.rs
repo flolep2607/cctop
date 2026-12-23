@@ -326,12 +326,12 @@ pub fn launch_problem(reach: &Reach, host: &str, path: &str) -> Option<String> {
 }
 
 /// Give back every master this process took a lease on when a standalone
-/// `cctop serve` is stopped, then exit as the signal would have.
+/// `cctop serve` is stopped, after `first`, then exit as the signal would have.
 ///
 /// A self-pipe, because the handler itself may do nothing but write: letting
 /// go runs `ssh -O exit`, which is a process and a lock. The dashboard does
 /// not need this — its own exit calls `release_all`.
-pub fn release_on_signal() {
+pub fn release_on_signal(first: impl FnOnce() + Send + 'static) {
     static PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
     extern "C" fn on_signal(signal: libc::c_int) {
         let fd = PIPE.load(std::sync::atomic::Ordering::Relaxed);
@@ -363,6 +363,7 @@ pub fn release_on_signal() {
             let mut byte = [0u8; 1];
             // SAFETY: the read end is ours alone and outlives the thread.
             if unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) } == 1 {
+                first();
                 ssh_master::release_all();
                 std::process::exit(128 + i32::from(byte[0]));
             }

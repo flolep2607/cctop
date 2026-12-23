@@ -882,7 +882,7 @@ mod tests {
         use std::net::TcpListener;
         const SECRET: &str = "eyJhIjoi-made-up-tunnel-token";
         let s = Arc::new(crate::Shared {
-            peer_secret: SECRET.to_string(),
+            peer_secret: SECRET.to_string().into(),
             ..shared("full", "ro")
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -945,7 +945,7 @@ mod tests {
         use std::net::TcpListener;
         const SECRET: &str = "eyJhIjoi-made-up-tunnel-token";
         let s = Arc::new(crate::Shared {
-            peer_secret: SECRET.to_string(),
+            peer_secret: SECRET.to_string().into(),
             ..shared("full", "ro")
         });
         *s.latest.lock().unwrap() = Arc::new(Snapshot {
@@ -1037,7 +1037,7 @@ mod tests {
     fn serving(ids: &[&str], n: usize) -> (u16, Arc<crate::Shared>) {
         use std::net::TcpListener;
         let s = Arc::new(crate::Shared {
-            peer_secret: SECRET.to_string(),
+            peer_secret: SECRET.to_string().into(),
             ..shared("full", "ro")
         });
         *s.latest.lock().unwrap() = Arc::new(Snapshot {

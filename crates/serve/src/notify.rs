@@ -16,6 +16,7 @@
 
 use cctop_core::notify;
 use cctop_core::session::Session;
+use std::sync::Mutex;
 
 /// Where `--notify` points, plus the link a payload's `url` is built on.
 pub struct Webhook {
@@ -26,12 +27,28 @@ pub struct Webhook {
     /// [`cctop_core::notify::session_payload`], as the dashboard's webhook
     /// builds its own, so the two send one document; see `session_link` there
     /// for why the handed-out link and not an origin and token of its own.
-    link_base: String,
+    ///
+    /// Behind a lock because the tunnel can come up, or be replaced, after the
+    /// server did.
+    link_base: Mutex<String>,
 }
 
 impl Webhook {
     pub fn new(target: String, link_base: String) -> Webhook {
-        Webhook { target, link_base }
+        Webhook {
+            target,
+            link_base: Mutex::new(link_base),
+        }
+    }
+
+    /// Link the sessions on `link_base` from now on.
+    pub fn relink(&self, link_base: String) {
+        *self.link_base.lock().unwrap_or_else(|e| e.into_inner()) = link_base;
+    }
+
+    fn link(&self) -> String {
+        let held = self.link_base.lock().unwrap_or_else(|e| e.into_inner());
+        held.clone()
     }
 
     /// [`crossed`], for the tests that hold a webhook.
@@ -49,7 +66,7 @@ impl Webhook {
     /// The caller is the publish path, which the refresh runs on: nothing
     /// here may block it, so the send — and its deadline — happen off it.
     pub fn post(&self, event: &'static str, session: &Session) {
-        notify::post_session(self.target.clone(), event, session, Some(&self.link_base));
+        notify::post_session(self.target.clone(), event, session, Some(&self.link()));
     }
 }
 
@@ -144,7 +161,7 @@ mod tests {
     #[test]
     fn the_payload_links_the_session_on_the_handed_out_link() {
         let s = session("s1", true, ActivityState::WaitingForInput);
-        let body = notify::session_payload("waiting", &s, Some(&hook().link_base));
+        let body = notify::session_payload("waiting", &s, Some(&hook().link()));
         assert_eq!(body["url"], "http://127.0.0.1:7777/session/s1?t=abc123");
         assert_eq!(body["event"], "waiting");
         assert_eq!(body["session_id"], "s1");
