@@ -51,8 +51,8 @@ Codex writes a subagent as a rollout of its own, in the same tree as every
 session. Its first `session_meta` names the parent (`parent_thread_id`) and the
 agent (`agent_nickname`, `agent_path`); the second is the parent's own. None of
 it is documented by Codex, so all of it is optional. A subagent whose parent is
-on disk has no row: `extract` adds its tokens and cost to the parent and lists
-it there, and the cache, search, conversation view and delete all reach it
+on disk has no row: `extract` adds its tokens, cost and tool calls to the parent and
+lists it there, and the cache, search, conversation view and delete all reach it
 through `transcript_files`. One whose parent is gone keeps its own row.
 
 ## Traps

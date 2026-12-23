@@ -386,7 +386,7 @@ pub fn extract(path: &Path) -> SessionData {
 }
 
 /// Add the subagent whose rollout is `file` to its session's figures and list.
-/// Its tool calls stay its own, as they do for OpenCode.
+/// Its tool calls carry its id as their origin, as they do for Claude.
 ///
 /// One that will not read costs its own figures, not the session's.
 fn fold_subagent(data: &mut SessionData, file: &Path) {
@@ -465,6 +465,8 @@ fn fold_subagent(data: &mut SessionData, file: &Path) {
         // Nothing is written when it stops, so the clock has to ask again.
         data.recheck_at_ms = Some(data.recheck_at_ms.map_or(quiet_at, |at| at.min(quiet_at)));
     }
+    let tool_count = child.metrics.tool_count;
+    add_calls(&mut data.metrics, child.metrics, &head.session_id);
     data.subagents.push(Subagent {
         agent_id: head.session_id,
         agent_type: head.agent_nickname,
@@ -483,10 +485,48 @@ fn fold_subagent(data: &mut SessionData, file: &Path) {
             false => SubagentStatus::Done,
         },
         cost: child.costs.total,
-        tool_count: child.metrics.tool_count,
+        tool_count,
         tokens: child.tokens.all_input() + child.tokens.output,
         ..Default::default()
     });
+}
+
+/// Add a subagent's calls to its session's. Without them no row would say which
+/// files it wrote, and a collision over one would go unseen.
+fn add_calls(ours: &mut Metrics, theirs: Metrics, agent_id: &str) {
+    ours.tool_count += theirs.tool_count;
+    ours.tool_errors += theirs.tool_errors;
+    ours.lines_added += theirs.lines_added;
+    ours.lines_removed += theirs.lines_removed;
+    ours.mcp_tool_count += theirs.mcp_tool_count;
+    for (name, count) in theirs.tools {
+        *ours.tools.entry(name).or_default() += count;
+    }
+    for name in theirs.mcp_tools {
+        if !ours.mcp_tools.contains(&name) {
+            ours.mcp_tools.push(name);
+        }
+    }
+    let mut seen = ours.web_searches.iter().cloned().collect();
+    for query in &theirs.web_searches {
+        extract::note_web(
+            &mut ours.web_searches,
+            &mut ours.web_search_count,
+            &mut seen,
+            query,
+        );
+    }
+    for (name, mut calls) in theirs.tool_details {
+        for call in &mut calls {
+            call.origin = Some(agent_id.to_string());
+        }
+        let list = ours.tool_details.entry(name).or_default();
+        list.append(&mut calls);
+        // By time before the cap, which keeps the tail as the newest.
+        list.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let excess = list.len().saturating_sub(crate::config::MAX_TOOL_DETAILS);
+        list.drain(..excess);
+    }
 }
 
 fn add_usage(tokens: &mut Tokens, costs: &mut Costs, t: &Tokens, c: &Costs) {
@@ -965,6 +1005,17 @@ mod tests {
                     "type": "token_count",
                     "info": {"last_token_usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}},
                 }}),
+                json!({"timestamp": "2026-08-20T03:18:20Z", "type": "response_item", "payload": {
+                    "type": "custom_tool_call", "name": "apply_patch", "call_id": "c",
+                    "input": format!("*** Begin Patch\n*** Update File: {id}.rs\n+x\n*** End Patch"),
+                }}),
+                json!({"timestamp": "2026-08-20T03:18:21Z", "type": "response_item", "payload": {
+                    "type": "custom_tool_call_output", "call_id": "c",
+                    "output": json!({"output": "", "metadata": {"exit_code": 1}}).to_string(),
+                }}),
+                json!({"timestamp": "2026-08-20T03:18:22Z", "type": "response_item", "payload": {
+                    "type": "web_search_call", "action": {"query": id},
+                }}),
             ];
             std::fs::write(&path, lines.map(|l| format!("{l}\n")).concat()).expect("rollout");
             path
@@ -994,7 +1045,7 @@ mod tests {
             crate::session::effective_mtime_ms(&session),
             crate::config::file_mtime_ms(&sub)
         );
-        let data = extract(&main);
+        let mut data = extract(&main);
         assert_eq!(data.tokens.total, 2 * alone.tokens.total);
         assert!(alone.costs.total > 0.0);
         assert!((data.costs.total - 2.0 * alone.costs.total).abs() < 1e-9);
@@ -1015,6 +1066,26 @@ mod tests {
         // Written just now, so it is running until it goes quiet.
         assert_eq!(agent.status, SubagentStatus::Running);
         assert!(data.recheck_at_ms.is_some());
+
+        // What it did counts too, each call credited to whoever made it.
+        let (all, own) = (&data.metrics, &alone.metrics);
+        assert_eq!((own.tool_errors, own.lines_added), (1, 1));
+        assert_eq!(all.tool_count, 2 * own.tool_count);
+        assert_eq!(all.tool_errors, 2 * own.tool_errors);
+        assert_eq!(all.lines_added, 2 * own.lines_added);
+        assert_eq!(all.web_searches, [parent, child]);
+        let origins: Vec<_> = all.tool_details["apply_patch"]
+            .iter()
+            .map(|d| d.origin.as_deref())
+            .collect();
+        assert_eq!(origins, [None, Some(child)]);
+        data.finalize();
+        let theirs = format!("{child}.rs");
+        assert!(
+            data.recent_writes.contains(&theirs),
+            "{:?}",
+            data.recent_writes
+        );
 
         session.subagents = data.subagents.clone();
         assert_eq!(
