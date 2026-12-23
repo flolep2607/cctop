@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://code.claude.com/docs/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://code.claude.com/docs/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -12,7 +20,9 @@ Claude Code supports customizable keyboard shortcuts. Run `/keybindings` to crea
 
 The keybindings configuration file is an object with a `bindings` array. Each block specifies a context and a map of keystrokes to actions.
 
-<Note>Changes to the keybindings file are automatically detected and applied without restarting Claude Code.</Note>
+> [!NOTE]
+>
+> Changes to the keybindings file are automatically detected and applied without restarting Claude Code.
 
 | Field | Description |
 | :- | :- |
@@ -50,6 +60,7 @@ Each binding block specifies a **context** where the bindings apply:
 | `Settings` | Settings menu |
 | `Confirmation` | Permission and confirmation dialogs |
 | `Tabs` | Tab navigation components |
+| `PermissionPrompt` | Permission prompt you can [report as unwanted](#permission-actions), or a [`Blocked by auto mode` prompt](https://code.claude.com/docs/en/auto-mode-config#review-denials) |
 | `Help` | Help menu is visible |
 | `Transcript` | Transcript viewer |
 | `HistorySearch` | History search mode (Ctrl+R) |
@@ -59,7 +70,7 @@ Each binding block specifies a **context** where the bindings apply:
 | `Footer` | Footer indicator navigation (tasks, teams, diff, artifacts) |
 | `MessageSelector` | Rewind and summarize dialog message selection |
 | `DiffDialog` | [Diff viewer](#diff-actions) navigation |
-| `DiffPanel` | The [diff panel](/docs/en/interactive-mode#diff-panel) is open |
+| `DiffPanel` | The [diff panel](https://code.claude.com/docs/en/interactive-mode.md#diff-panel) is open |
 | `ModelPicker` | Model picker effort level |
 | `EffortSlider` | Effort slider opened by `/effort` |
 | `Select` | Generic select/list components |
@@ -67,9 +78,9 @@ Each binding block specifies a **context** where the bindings apply:
 | `AbovePrompt` | The [band above the prompt](#above-prompt-actions), or a button in it, has keyboard focus |
 | `AbovePromptInput` | An input field in the band above the prompt or in a mod's pane has keyboard focus |
 | `AbovePromptSelect` | A select in the band above the prompt or in a mod's pane has keyboard focus |
-| `Pane` | A pane drawn by a [mod](/docs/en/plugins/mods/interface#know-which-keys-your-mod-can-receive) has keyboard focus |
+| `Pane` | A pane drawn by a [mod](https://code.claude.com/docs/en/plugins/mods/interface.md#know-which-keys-your-mod-can-receive) has keyboard focus |
 | `PaneField` | An input field or select in a mod's pane has keyboard focus |
-| `Agents` | [Agent view](/docs/en/agent-view) (`claude agents`) |
+| `Agents` | [Agent view](https://code.claude.com/docs/en/agent-view.md) (`claude agents`) |
 | `Scroll` | Conversation scrolling and text selection in fullscreen mode |
 
 Before v2.1.205, a `Doctor` context and a `doctor:fix` action existed for the `/doctor` diagnostics screen.
@@ -87,8 +98,9 @@ Actions available in the `Global` context:
 | `app:interrupt` | Ctrl+C | Cancel current operation |
 | `app:exit` | Ctrl+D | Exit Claude Code. Press twice within 800ms to confirm |
 | `app:redraw` | (unbound) | Force terminal redraw |
-| `app:toggleTodos` | Ctrl+T | Toggle visibility of Claude's to-do checklist. This is not the [`/tasks`](/docs/en/commands) background-task view |
+| `app:toggleTodos` | Ctrl+T | Toggle visibility of Claude's to-do checklist. This is not the [`/tasks`](https://code.claude.com/docs/en/commands) background-task view |
 | `app:toggleTranscript` | Ctrl+O | Toggle verbose transcript |
+| `app:openArtifact` | Ctrl+] | Reopen the session's most recent [artifact](https://code.claude.com/docs/en/artifacts.md#create-an-artifact) |
 
 ### History actions
 
@@ -108,20 +120,24 @@ Actions available in the `Chat` context:
 | :- | :- | :- |
 | `chat:cancel` | Escape | Cancel current input |
 | `chat:clearInput` | Ctrl+L | Force a full screen redraw, preserving input and conversation |
-| `chat:clearScreen` | Cmd+K | Same as `chat:clearInput`. See [Clear the conversation](/docs/en/fullscreen#clear-the-conversation) for how Cmd+K behaves on iTerm2 and Terminal.app |
-| `chat:killAgents` | Ctrl+X Ctrl+K | Stop all running [background subagents](/docs/en/sub-agents#run-subagents-in-foreground-or-background) in this session and turn off [artifact auto-replies](/docs/en/artifacts#let-claude-reply-to-comments-on-its-own) for the rest of it. Press the shortcut twice within 3 seconds to confirm. You can press it while a background subagent's permission prompt is open |
+| `chat:clearScreen` | Cmd+K | Same as `chat:clearInput`. See [Clear the conversation](https://code.claude.com/docs/en/fullscreen.md#clear-the-conversation) for how Cmd+K behaves on iTerm2 |
+| `chat:killAgents` | Ctrl+X Ctrl+K | Stop all running [background subagents](https://code.claude.com/docs/en/sub-agents.md#run-subagents-in-foreground-or-background) in this session and turn off [artifact auto-replies](https://code.claude.com/docs/en/artifacts.md#let-claude-reply-to-comments-on-its-own) for the rest of it. Press the shortcut twice within 3 seconds to confirm. You can press it while a background subagent's permission prompt is open |
 | `chat:cycleMode` | Shift+Tab\* | Cycle permission modes |
 | `chat:modelPicker` | Meta+P | Open model picker |
+| `chat:increaseEffort` | Shift+Up, Ctrl+X =, Ctrl+X Ctrl+= | Move to the next higher effort level for the current session. See the [shortcut requirements](https://code.claude.com/docs/en/model-config.md#change-the-effort-level-with-keyboard-shortcuts) |
+| `chat:decreaseEffort` | Shift+Down, Ctrl+X -, Ctrl+X Ctrl+-, Ctrl+X Ctrl+\_ | Move to the next lower effort level for the current session. See the [shortcut requirements](https://code.claude.com/docs/en/model-config.md#change-the-effort-level-with-keyboard-shortcuts) |
 | `chat:fastMode` | Meta+O | Toggle fast mode |
 | `chat:thinkingToggle` | Meta+T | Toggle extended thinking |
+| `chat:workflowKeywordToggle` | Meta+W | Dismiss or restore the [`ultracode` keyword](https://code.claude.com/docs/en/workflows#dismiss-or-turn-off-the-keyword) in the current prompt |
 | `chat:submit` | Enter | Submit message |
-| `chat:queueSubmit` | Ctrl+X Enter | Submit the message, marked to wait its turn: while Claude is working, Claude Code [queues it](/docs/en/interactive-mode#queue-messages-while-claude-works) and never interrupts the turn. Unlike `chat:submit`, it submits the draft even while an autocomplete suggestion is highlighted. Requires v2.1.247 or later |
-| `chat:sendNow` | Ctrl+Enter, Ctrl+X Ctrl+S | Send your [queued messages](/docs/en/interactive-mode#queue-messages-while-claude-works), and your draft with them, right away. [When Claude Code sends what you queued](/docs/en/interactive-mode#when-claude-code-sends-what-you-queued) covers what happens to the turn Claude is working on. When nothing is running, the key submits the draft, and in [shell mode](/docs/en/interactive-mode#shell-mode-with-prefix) it only queues the command. Terminals that don't report extended keys deliver `Ctrl+Enter` as plain `Enter`, so `Ctrl+X Ctrl+S` is the binding that works in any terminal. Requires v2.1.275 or later |
+| `chat:queueSubmit` | Ctrl+X Enter | Submit the message, marked to wait its turn: while Claude is working, Claude Code [queues it](https://code.claude.com/docs/en/interactive-mode.md#queue-messages-while-claude-works) and never interrupts the turn. Unlike `chat:submit`, it submits the draft even while an autocomplete suggestion is highlighted. Requires v2.1.247 or later |
+| `chat:sendNow` | Ctrl+Enter, Ctrl+X Ctrl+S | Send your [queued messages](https://code.claude.com/docs/en/interactive-mode.md#queue-messages-while-claude-works), and your draft with them, right away. [When Claude Code sends what you queued](https://code.claude.com/docs/en/interactive-mode.md#when-claude-code-sends-what-you-queued) covers what happens to the turn Claude is working on. When nothing is running, the key submits the draft, and in [shell mode](https://code.claude.com/docs/en/interactive-mode.md#shell-mode-with-prefix) it only queues the command. Terminals that don't report extended keys deliver `Ctrl+Enter` as plain `Enter`, so `Ctrl+X Ctrl+S` is the binding that works in any terminal. Requires v2.1.275 or later |
 | `chat:newline` | Ctrl+J | Insert a newline without submitting |
 | `chat:undo` | Ctrl+\_, Ctrl+Shift+- | Undo last action |
-| `chat:externalEditor` | Ctrl+G, Ctrl+X Ctrl+E | Open in external editor. The [agent view dispatch input](/docs/en/agent-view#keyboard-shortcuts) follows this action's single-keystroke bindings too |
+| `chat:externalEditor` | Ctrl+G, Ctrl+X Ctrl+E | Open in external editor. The [agent view dispatch input](https://code.claude.com/docs/en/agent-view.md#keyboard-shortcuts) follows this action's single-keystroke bindings too |
 | `chat:stash` | Ctrl+S | Stash current prompt |
 | `chat:imagePaste` | Ctrl+V (Alt+V on Windows and WSL) | Paste image from clipboard. On WSL, both shortcuts are bound by default |
+| `command:<name>` | (unbound) | Run the [command](https://code.claude.com/docs/en/commands.md) `/<name>`. For example, `"meta+g": "command:compact"` in a `Chat` block makes `Meta+G` run `/compact` |
 
 \*On Windows without VT mode (Node \<24.2.0/\<22.17.0, Bun \<1.2.23), defaults to Meta+M.
 
@@ -149,7 +165,7 @@ Actions available in the `Confirmation` context:
 | `confirm:nextField` | Tab | In the `/fast` dialog, turn fast mode on or off |
 | `confirm:previousField` | (unbound) | Claude Code doesn't respond to this action, and a `keybindings.json` that names it remains valid |
 | `confirm:toggle` | Space | Toggle selection |
-| `confirm:cycleMode` | Shift+Tab\* | On a file permission prompt, closes an open [comment field](/docs/en/permissions#add-a-comment-when-you-answer-a-permission-prompt); with no field open, selects the option that allows the action for the rest of the session, when the prompt offers that option |
+| `confirm:cycleMode` | Shift+Tab\* | On a file permission prompt, closes an open [comment field](https://code.claude.com/docs/en/permissions.md#add-a-comment-when-you-answer-a-permission-prompt); with no field open, selects the option that allows the action for the rest of the session, when the prompt offers that option |
 
 \*On Windows without VT mode (Node \<24.2.0/\<22.17.0, Bun \<1.2.23), defaults to Meta+M.
 
@@ -181,11 +197,14 @@ Before v2.1.280, `y` was also bound to `confirm:yes` and `n` to `confirm:no` by 
 
 ### Permission actions
 
-Actions available in the `Confirmation` context for permission dialogs:
+Actions for permission dialogs:
 
 | Action | Default | Description |
 | :- | :- | :- |
 | `permission:toggleDebug` | (unbound) | Claude Code doesn't respond to this action, and a `keybindings.json` that names it remains valid |
+| `permissionPrompt:reportUnwanted` | Ctrl+X R, Ctrl+X Ctrl+R | Report a permission prompt as unwanted when it shows the `report unwanted prompt` hint. The prompt still waits for your answer. To rebind this action, use the `PermissionPrompt` context and only letter keys, with Ctrl or Alt on the first key. Requires v2.1.335 or later. The Ctrl+X Ctrl+R default requires v2.1.337 or later |
+| `permissionPrompt:allowBlocked` | Ctrl+X Y | Allow the command shown in a [`Blocked by auto mode` prompt](https://code.claude.com/docs/en/auto-mode-config#review-denials). When the prompt offers `always allow` or `allow for this session`, this action chooses that option. To rebind this action, use the `PermissionPrompt` context, with Ctrl or Alt on the first key. Requires v2.1.345 or later |
+| `permissionPrompt:allowBlockedOnce` | Ctrl+X O | Choose the `allow once` option for the command shown in a `Blocked by auto mode` prompt. To rebind this action, use the `PermissionPrompt` context, with Ctrl or Alt on the first key. Requires v2.1.345 or later |
 
 ### Transcript actions
 
@@ -196,7 +215,7 @@ Actions available in the `Transcript` context:
 | `transcript:toggleShowAll` | Ctrl+E | Toggle show all content |
 | `transcript:exit` | q, Ctrl+C, Escape | Exit transcript view |
 
-`transcript:toggleShowAll` applies in the classic renderer only; in [fullscreen rendering](/docs/en/fullscreen), the transcript viewer doesn't offer a show-all toggle.
+`transcript:toggleShowAll` applies in the classic renderer only; in [fullscreen rendering](https://code.claude.com/docs/en/fullscreen.md), the transcript viewer doesn't offer a show-all toggle.
 
 ### History search actions
 
@@ -210,7 +229,7 @@ Actions available in the `HistorySearch` context:
 | `historySearch:execute` | Enter | Execute selected command |
 | `historySearch:cycleScope` | Ctrl+S | Cycle scope: session, project, everywhere |
 
-The `historySearch:next`, `historySearch:accept`, `historySearch:cancel`, and `historySearch:execute` defaults apply to the inline history search in the classic renderer, which always searches prompts from all projects. `historySearch:cycleScope` takes effect only in [fullscreen rendering](/docs/en/fullscreen), where `Ctrl+R` opens a search dialog instead and `Ctrl+S` cycles its scope. The dialog's other keys are fixed and can't be rebound: `Enter` or `Tab` places the highlighted match in the prompt input and `Esc` cancels.
+`historySearch:accept`, `historySearch:cancel`, and `historySearch:execute` take effect only in the classic renderer's inline search. That search covers prompts from all projects. `historySearch:cycleScope` takes effect only in [fullscreen rendering](https://code.claude.com/docs/en/fullscreen.md), where `Ctrl+R` opens a search dialog instead and `Ctrl+S` cycles its scope. In the dialog, `Enter` or `Tab` places the highlighted match in the prompt input and `Esc` cancels.
 
 ### Task actions
 
@@ -227,6 +246,7 @@ Actions available in the `ThemePicker` context:
 | Action | Default | Description |
 | :- | :- | :- |
 | `theme:toggleSyntaxHighlighting` | Ctrl+T | Toggle syntax highlighting |
+| `theme:editCustom` | Ctrl+E | Edit the highlighted [custom theme](https://code.claude.com/docs/en/terminal-config.md#create-a-custom-theme) |
 
 ### Help actions
 
@@ -272,7 +292,7 @@ Actions available in the `Footer` context:
 | `footer:down` | Down, Ctrl+N | Navigate down in footer |
 | `footer:openSelected` | Enter | Open selected footer item |
 | `footer:clearSelection` | Escape | Clear footer selection |
-| `footer:close` | x | Stop the selected [agent](/docs/en/sub-agents#observe-and-steer-running-forks) or [workflow](/docs/en/workflows#manage-runs), or dismiss its row if it's no longer running |
+| `footer:close` | x | Stop the selected [agent](https://code.claude.com/docs/en/sub-agents.md#observe-and-steer-running-forks) or [workflow](https://code.claude.com/docs/en/workflows.md#manage-runs), or dismiss its row if it's no longer running |
 | `footer:dismiss` | (unbound) | Binding a key to this action has no effect, and a `keybindings.json` that names it remains valid. Before v2.1.281, Backspace and Delete were bound to it and dismissed the selected artifact link from the footer. |
 
 While a footer item is selected, such as a row in the agent panel below the prompt, `Enter` opens it even when you rebind `Enter` in the `Chat` context to `chat:queueSubmit` or `chat:newline`.
@@ -281,7 +301,7 @@ While a footer item is selected, such as a row in the agent panel below the prom
 
 ### Message selector actions
 
-In the message list of the [rewind menu](/docs/en/checkpointing), you move through messages and pick one with the [Select actions](#select-actions) and their default keys. Your `Select` bindings for those actions apply there too. The `MessageSelector` context has no actions or default bindings of its own. Use it to change a key for this list alone, by binding a Select action such as `select:accept` in a `MessageSelector` block.
+In the message list of the [rewind menu](https://code.claude.com/docs/en/checkpointing.md), you move through messages and pick one with the [Select actions](#select-actions) and their default keys. Your `Select` bindings for those actions apply there too. The `MessageSelector` context has no actions or default bindings of its own. Use it to change a key for this list alone, by binding a Select action such as `select:accept` in a `MessageSelector` block.
 
 This example binds `o` to pick the highlighted message in the rewind menu, without changing any other list:
 
@@ -302,7 +322,7 @@ Before v2.1.283, this list ignored `Select` bindings and had its own actions: `m
 
 ### Diff actions
 
-These actions reach only Claude Code's earlier diff viewer, which `/diff` opens outside [fullscreen rendering](/docs/en/fullscreen) after you disable the [`cc-plugin-diff` mod](/docs/en/plugins/mods/overview#mods-built-into-claude-code) in `/plugin`. While that mod is enabled, `/diff` opens the [diff dialog](/docs/en/interactive-mode#diff-dialog) instead. A `keybindings.json` that names these actions loads without errors either way.
+These actions reach only Claude Code's earlier diff viewer, which `/diff` opens outside [fullscreen rendering](https://code.claude.com/docs/en/fullscreen.md) after you disable the [`cc-plugin-diff` mod](https://code.claude.com/docs/en/plugins/mods/overview#mods-built-into-claude-code) in `/plugin`. While that mod is enabled, `/diff` opens the [diff dialog](https://code.claude.com/docs/en/interactive-mode.md#diff-dialog) instead.
 
 Actions available in the `DiffDialog` context:
 
@@ -332,9 +352,9 @@ The diff detail view also binds pager-style keys to the standard [scroll actions
 
 ### Diff panel actions
 
-Actions for the [diff panel](/docs/en/interactive-mode#diff-panel) that `/diff` opens in fullscreen rendering. `app:cycleDiffBase` is in the `DiffPanel` context, which is active while the panel is open; the others are `Global`.
+Actions for the [diff panel](https://code.claude.com/docs/en/interactive-mode.md#diff-panel) that `/diff` opens in fullscreen rendering. `app:cycleDiffBase` is in the `DiffPanel` context, which is active while the panel is open; the others are `Global`.
 
-The built-in [`cc-plugin-diff` mod](/docs/en/plugins/mods/overview#mods-built-into-claude-code) draws this panel and handles `app:cycleDiffBase`, `app:diffFileListUp`, and `app:diffFileListDown`. `app:toggleReplTab`, `app:toggleDiffNoiseFilter`, and `app:toggleDiffPreSession` reach only Claude Code's earlier panel, which `/diff` opens after you disable `cc-plugin-diff` in `/plugin`.
+The built-in [`cc-plugin-diff` mod](https://code.claude.com/docs/en/plugins/mods/overview#mods-built-into-claude-code) draws this panel and handles `app:cycleDiffBase`, `app:diffFileListUp`, and `app:diffFileListDown`. `app:toggleReplTab`, `app:toggleDiffNoiseFilter`, and `app:toggleDiffPreSession` reach only Claude Code's earlier panel, which `/diff` opens after you disable `cc-plugin-diff` in `/plugin`.
 
 | Action | Default | Description |
 | :- | :- | :- |
@@ -363,8 +383,8 @@ Actions available in the `EffortSlider` context, the slider that opens when you 
 | :- | :- | :- |
 | `effortSlider:decreaseEffort` | Left | Move the slider to the next lower effort level. Requires v2.1.284 or later |
 | `effortSlider:increaseEffort` | Right | Move the slider to the next higher effort level. Requires v2.1.284 or later |
-| `effortSlider:toggleUltracode` | Tab | Turn [ultracode](/docs/en/workflows#let-claude-decide-with-ultracode) on or off for this session, when the slider [offers it](/docs/en/model-config#when-ultracode-is-available). Requires v2.1.284 or later |
-| `effortSlider:thisSessionOnly` | s | Apply the focused [effort level](/docs/en/model-config#adjust-effort-level) to this session only. Requires v2.1.257 or later |
+| `effortSlider:toggleUltracode` | Tab | Turn [ultracode](https://code.claude.com/docs/en/workflows.md#let-claude-decide-with-ultracode) on or off for this session, when the slider [offers it](https://code.claude.com/docs/en/model-config.md#when-ultracode-is-available). Requires v2.1.284 or later |
+| `effortSlider:thisSessionOnly` | s | Apply the focused [effort level](https://code.claude.com/docs/en/model-config.md#adjust-effort-level) to this session only. Requires v2.1.257 or later |
 
 ### Select actions
 
@@ -381,7 +401,7 @@ Actions available in the `Select` context:
 | `select:accept` | Enter | Accept selection |
 | `select:cancel` | Escape | Cancel selection |
 
-In list panels such as `/skills`, `/mcp`, and `/tasks`, Claude Code applies your `select:pageUp`, `select:pageDown`, `select:first`, and `select:last` bindings. In most other lists, such as the `/model` picker, your `select:first` and `select:last` bindings apply. PageUp and PageDown page through the options in those lists regardless of your bindings.
+In list panels such as `/skills`, `/mcp`, and `/tasks`, Claude Code applies your `select:pageUp`, `select:pageDown`, `select:first`, and `select:last` bindings. In most other lists, your `select:first` and `select:last` bindings apply, and the PageUp and PageDown keys page through the options.
 
 Before v2.1.280, those other lists ignored Home, End, and your `select:first` and `select:last` bindings.
 
@@ -399,7 +419,7 @@ Actions available in the `Plugin` context:
 
 ### Above-prompt actions
 
-Actions for the band above the prompt, the shared strip where [mods](/docs/en/plugins/mods/interface#pick-where-to-draw) draw buttons, input fields, and selects. `abovePrompt:toggle` and `abovePrompt:focus` apply in the `Chat` context. The other actions apply in the [context](#contexts) of whatever has keyboard focus in the band or a pane.
+Actions for the band above the prompt, the shared strip where [mods](https://code.claude.com/docs/en/plugins/mods/interface.md#pick-where-to-draw) draw buttons, input fields, and selects. `abovePrompt:toggle` and `abovePrompt:focus` apply in the `Chat` context. The other actions apply in the [context](#contexts) of whatever has keyboard focus in the band or a pane.
 
 | Action | Default | Description |
 | :- | :- | :- |
@@ -412,16 +432,13 @@ Actions for the band above the prompt, the shared strip where [mods](/docs/en/pl
 | `abovePrompt:highlightNext` | Down | Highlight the next option in a focused select |
 | `abovePrompt:highlightPrevious` | Up | Highlight the previous option in a focused select |
 
-Two contexts bind more keys to these actions by default:
-
-* **`AbovePrompt`**: Right and Left also run `abovePrompt:next` and `abovePrompt:previous`, and Space also runs `abovePrompt:press`
-* **`AbovePromptInput`**: Down and Up also run `abovePrompt:next` and `abovePrompt:previous`
+In the [`AbovePrompt` context](#contexts), Right and Left also run `abovePrompt:next` and `abovePrompt:previous` by default, and Space also runs `abovePrompt:press`.
 
 The `AbovePrompt` context also binds Up, Down, PageUp, PageDown, Home, and End to the [pane scroll actions](#pane-actions) `pane:scrollUp` through `pane:bottom`, so to change one of those keys for the band, bind the scroll action in an `AbovePrompt` block.
 
 ### Pane actions
 
-Actions for a pane drawn by a [mod](/docs/en/plugins/mods/interface#know-which-keys-your-mod-can-receive). The scroll, resize, and close actions apply in the `Pane` [context](#contexts). `pane:close` also applies in the `PaneField` context, so it works while one of the pane's fields has focus. `pane:next` and `pane:previous` apply in the `Global` context while more than one pane is open.
+Actions for a pane drawn by a [mod](https://code.claude.com/docs/en/plugins/mods/interface.md#know-which-keys-your-mod-can-receive). The scroll, resize, and close actions apply in the `Pane` [context](#contexts). `pane:close` also applies in the `PaneField` context, so it works while one of the pane's fields has focus. `pane:next` and `pane:previous` apply in the `Global` context while more than one pane is open.
 
 | Action | Default | Description |
 | :- | :- | :- |
@@ -437,7 +454,7 @@ Actions for a pane drawn by a [mod](/docs/en/plugins/mods/interface#know-which-k
 | `pane:next` | (unbound) | Show the next open pane |
 | `pane:previous` | (unbound) | Show the previous open pane |
 
-The `Pane` context also binds Tab, Shift+Tab, Enter, and Escape to the same [above-prompt actions](#above-prompt-actions) as the band, and a pane's input fields and selects use the `AbovePromptInput` and `AbovePromptSelect` contexts. [Keyboard focus and hotkeys](/docs/en/plugins/mods/interface#know-which-keys-your-mod-can-receive) lists what each key does in a pane.
+The `Pane` context also binds Tab, Shift+Tab, Enter, and Escape to the same [above-prompt actions](#above-prompt-actions) as the band, and a pane's input fields and selects use the `AbovePromptInput` and `AbovePromptSelect` contexts. [Keyboard focus and hotkeys](https://code.claude.com/docs/en/plugins/mods/interface.md#know-which-keys-your-mod-can-receive) lists what each key does in a pane.
 
 ### Settings actions
 
@@ -446,21 +463,25 @@ Actions available in the `Settings` context. The `select:accept` and `confirm:no
 | Action | Default | Description |
 | :- | :- | :- |
 | `settings:search` | / | Enter search mode |
+| `settings:periodDay` | D | Show the last 24 hours in the [`/usage` plan breakdown](https://code.claude.com/docs/en/costs#plan-usage-breakdown) |
+| `settings:periodWeek` | W | Show the last 7 days in the `/usage` plan breakdown |
+| `settings:sortByTokens` | T | Toggle sorting the `/skills` list by token count |
 | `settings:retry` | R | Retry loading usage data on error |
+| `settings:fixUsage` | F | Send your session the [`/usage` recommendations](https://code.claude.com/docs/en/costs#apply-recommendations-with-the-fix-shortcut) Claude Code can apply, when the `/usage` footer offers a fix. Requires v2.1.305 or later |
 | `select:accept` | Enter, Space | Change the selected setting or open its submenu |
 | `confirm:no` | Escape | Close the panel. Changes are already saved |
 
 ### Agents actions
 
-Actions available in the `Agents` context, which applies in [agent view](/docs/en/agent-view), opened with `claude agents`. Requires v2.1.257 or later.
+Actions available in the `Agents` context, which applies in [agent view](https://code.claude.com/docs/en/agent-view.md), opened with `claude agents`. Requires v2.1.257 or later.
 
 | Action | Default | Description |
 | :- | :- | :- |
-| `agents:switchView` | Ctrl+S | Switch [session grouping](/docs/en/agent-view#organize-the-list) between state and directory |
-| `agents:togglePin` | Ctrl+T | [Pin or unpin](/docs/en/agent-view#organize-the-list) the selected session |
-| `agents:find` | Ctrl+F | Find sessions by name, with the [`n:` filter](/docs/en/agent-view#filter-sessions). Requires v2.1.288 or later |
-| `agents:rename` | Ctrl+R | [Rename](/docs/en/agent-view#organize-the-list) the selected session. Requires v2.1.288 or later |
-| `agents:previousGroup` | Ctrl+Up, Meta+Up | Jump to the previous [group header](/docs/en/agent-view#organize-the-list). Requires v2.1.288 or later |
+| `agents:switchView` | Ctrl+S | Switch [session grouping](https://code.claude.com/docs/en/agent-view.md#organize-the-list) between state and directory |
+| `agents:togglePin` | Ctrl+T | [Pin or unpin](https://code.claude.com/docs/en/agent-view.md#organize-the-list) the selected session |
+| `agents:find` | Ctrl+F | Find sessions by name, with the [`n:` filter](https://code.claude.com/docs/en/agent-view#filter-sessions). Requires v2.1.288 or later |
+| `agents:rename` | Ctrl+R | [Rename](https://code.claude.com/docs/en/agent-view.md#organize-the-list) the selected session. Requires v2.1.288 or later |
+| `agents:previousGroup` | Ctrl+Up, Meta+Up | Jump to the previous [group header](https://code.claude.com/docs/en/agent-view.md#organize-the-list). Requires v2.1.288 or later |
 | `agents:nextGroup` | Ctrl+Down, Meta+Down | Jump to the next group header. Requires v2.1.288 or later |
 
 While agent view is open, Claude Code uses the `Agents` binding for any key the `Agents` context binds, and it ignores a `Chat` or `Global` binding on the same key. For example, pressing Ctrl+S in agent view switches the session grouping rather than triggering the default `chat:stash`.
@@ -471,7 +492,7 @@ Bindings fire on single keystrokes in agent view, so the Ctrl+X Ctrl+E chord bou
 
 ### Voice actions
 
-Actions available in the `Chat` context when [voice dictation](/docs/en/voice-dictation) is enabled:
+Actions available in the `Chat` context when [voice dictation](https://code.claude.com/docs/en/voice-dictation.md) is enabled:
 
 | Action | Default | Description |
 | :- | :- | :- |
@@ -479,7 +500,7 @@ Actions available in the `Chat` context when [voice dictation](/docs/en/voice-di
 
 ### Scroll actions
 
-Actions available in the `Scroll` context when [fullscreen rendering](/docs/en/fullscreen) is enabled:
+Actions available in the `Scroll` context when [fullscreen rendering](https://code.claude.com/docs/en/fullscreen.md) is enabled:
 
 | Action | Default | Description |
 | :- | :- | :- |
@@ -495,12 +516,13 @@ Actions available in the `Scroll` context when [fullscreen rendering](/docs/en/f
 | `scroll:fullPageDown` | (unbound) | Scroll down the full viewport height |
 | `selection:copy` | Ctrl+Shift+C / Cmd+C | Copy the selected text to the clipboard |
 | `selection:clear` | (unbound) | Clear the active text selection. Requires v2.1.234 or later |
-| `selection:extendLeft` | Shift+Left | Extend the active selection one column left |
+| `selection:extendLeft` | Shift+Left | Extend the active selection one column left. At an empty prompt with nothing selected, show a cursor in the conversation. Arrow keys move the cursor, and Shift+arrow keys select text. The cursor requires v2.1.348 or later |
 | `selection:extendRight` | Shift+Right | Extend the active selection one column right |
 | `selection:extendUp` | Shift+Up | Extend the active selection one row up. Scrolls the viewport when the selection reaches the top edge |
 | `selection:extendDown` | Shift+Down | Extend the active selection one row down. Scrolls the viewport when the selection reaches the bottom edge |
 | `selection:extendLineStart` | Shift+Home | Extend the active selection to the start of the line |
 | `selection:extendLineEnd` | Shift+End | Extend the active selection to the end of the line |
+| `selection:openLink` | Ctrl+] | Open the link under the cursor that `selection:extendLeft` shows. Requires v2.1.348 or later |
 
 ## Keystroke syntax
 
@@ -580,8 +602,9 @@ This also works for chord bindings. Unbinding every chord that shares a prefix f
 
 Claude Code binds these default chords on the `ctrl+x` prefix, by context:
 
-* `Chat`: `ctrl+x ctrl+k`, `ctrl+x ctrl+e`, `ctrl+x enter`, `ctrl+x ctrl+a`, `ctrl+x ctrl+s`, and `ctrl+x tab`
+* `Chat`: `ctrl+x ctrl+k`, `ctrl+x ctrl+e`, `ctrl+x enter`, `ctrl+x ctrl+a`, `ctrl+x ctrl+s`, `ctrl+x tab`, `ctrl+x ctrl+=`, `ctrl+x ctrl+-`, `ctrl+x ctrl+_`, `ctrl+x =`, and `ctrl+x -`
 * `Task`: `ctrl+x ctrl+b`
+* `PermissionPrompt`: `ctrl+x r` in v2.1.335 or later, `ctrl+x ctrl+r` in v2.1.337 or later, and `ctrl+x y` and `ctrl+x o` in v2.1.345 or later
 * `DiffPanel`: `ctrl+x b`
 * `Pane`: `ctrl+x left`, `ctrl+x right`, `ctrl+x up`, `ctrl+x down`, and `ctrl+x x`
 * `PaneField`: `ctrl+x x`
@@ -597,6 +620,15 @@ To reclaim `ctrl+x` itself as a single-key binding, unbind all of them:
       "context": "Task",
       "bindings": {
         "ctrl+x ctrl+b": null
+      }
+    },
+    {
+      "context": "PermissionPrompt",
+      "bindings": {
+        "ctrl+x r": null,
+        "ctrl+x ctrl+r": null,
+        "ctrl+x y": null,
+        "ctrl+x o": null
       }
     },
     {
@@ -630,6 +662,11 @@ To reclaim `ctrl+x` itself as a single-key binding, unbind all of them:
         "ctrl+x ctrl+a": null,
         "ctrl+x ctrl+s": null,
         "ctrl+x tab": null,
+        "ctrl+x ctrl+=": null,
+        "ctrl+x ctrl+-": null,
+        "ctrl+x ctrl+_": null,
+        "ctrl+x =": null,
+        "ctrl+x -": null,
         "ctrl+x": "chat:newline"
       }
     }
@@ -650,7 +687,7 @@ These shortcuts cannot be rebound:
 | Ctrl+M | Claude Code always receives it as Enter |
 | Ctrl+\[ | Claude Code always receives it as Escape. In terminals that use the Kitty keyboard protocol, this requires v2.1.242 or later |
 | Ctrl+I | Claude Code always receives it as Tab |
-| Ctrl+H | Sends the ASCII backspace byte. [How Claude Code reads it on Windows](/docs/en/terminal-config#fix-backspace-deleting-a-whole-word-on-windows) depends on your terminal and the [`CLAUDE_CODE_BS_AS_CTRL_BACKSPACE`](/docs/en/env-vars) environment variable |
+| Ctrl+H | Sends the ASCII backspace byte. [How Claude Code reads it on Windows](https://code.claude.com/docs/en/terminal-config.md#fix-backspace-deleting-a-whole-word-on-windows) depends on your terminal and the [`CLAUDE_CODE_BS_AS_CTRL_BACKSPACE`](https://code.claude.com/docs/en/env-vars) environment variable |
 | Caps Lock | Not delivered to terminal applications |
 
 ## Terminal conflicts
@@ -677,26 +714,49 @@ At the main prompt, Claude Code matches every key against the active contexts, s
 
 ## Vim mode interaction
 
-When vim mode is enabled via `/config` → Editor mode, keybindings and vim mode operate independently:
+When you enable vim mode with the Editor mode setting in `/config`, keybindings and vim mode operate independently:
 
-* **Vim mode** handles input at the text input level (cursor movement, modes, motions)
-* **Keybindings** handle actions at the component level (toggle todos, submit, etc.)
-* The Escape key in vim mode switches INSERT to NORMAL mode; it does not trigger `chat:cancel`
+* **Vim mode** handles input at the text input level: cursor movement, modes, and motions
+* **Keybindings** handle actions at the component level, such as toggling todos or submitting a message
+* The Escape key in vim mode switches INSERT to NORMAL mode; it doesn't trigger `chat:cancel`
 * Most Ctrl+key shortcuts pass through vim mode to the keybinding system
-* Vim keys aren't remappable through the keybindings file. To map a two-key INSERT-mode sequence such as `jj` to Escape, use the [`vimInsertModeRemaps`](/docs/en/interactive-mode#remap-insert-mode-key-sequences) setting
+* Vim keys aren't remappable through the keybindings file. To map a two-key INSERT-mode sequence such as `jj` to Escape, use the [`vimInsertModeRemaps`](https://code.claude.com/docs/en/interactive-mode#remap-insert-mode-key-sequences) setting
 * In vim NORMAL mode, `?` shows the help menu (vim behavior)
 * In vim NORMAL mode, `/` opens history search, the same as Ctrl+R in standard mode
+
+In the `Other` row of a question Claude asks, Escape doesn't cancel the question right away in vim mode. Except in [screen reader mode](https://code.claude.com/docs/en/accessibility.md), the row starts in INSERT mode each time you focus it. When you press Escape in the `Other` row, the row switches to NORMAL mode or drops a half-typed vim command. Press Escape again in NORMAL mode to cancel the question.
+
+### Cancel a question with one key press
+
+To cancel a question with one key press in vim mode, bind another key to `select:cancel` in the `Select` context. You can cancel this way from the `Other` row of a question where you select one option. In [screen reader mode](https://code.claude.com/docs/en/accessibility.md) or in a question where you can select several options, the bound key doesn't cancel, so cancel with Escape instead.
+
+Pick a key that you press with Ctrl or Alt. A bare letter or digit [goes to the `Other` row](#text-fields) instead and doesn't reach your bindings. For example, to bind `Ctrl+Q`, add this to `~/.claude/keybindings.json`:
+
+```json theme={null}
+{
+  "bindings": [
+    {
+      "context": "Select",
+      "bindings": {
+        "ctrl+q": "select:cancel"
+      }
+    }
+  ]
+}
+```
+
+After you save the file, press `Ctrl+Q` in the `Other` row of a question where you select one option. The question closes whether the row is in INSERT or NORMAL mode.
 
 ## Validation
 
 Claude Code validates your keybindings and writes a warning to the debug log for:
 
-* Parse errors (invalid JSON or structure)
-* Misspelled modifiers, such as `ctl+k`. Claude Code drops the part it doesn't recognize and applies the binding to the keystroke that remains, `k` in this example.
+* Invalid JSON
+* Misspelled modifiers, such as `ctl+k`. Claude Code ignores the whole binding. Correct the modifier, to `ctrl+k` in this example.
+* A space next to `+` in a key string, such as `ctrl+ k`. Claude Code reads the string as a [chord](#chords) of `ctrl+` followed by `k`. No keypress matches `ctrl+` on its own, so the binding never fires. Remove the space.
 * Invalid context names
-* Invalid action values, such as an action that isn't a string or `null`
 * Unknown action names, such as a typo of a registered action. Claude Code skips the binding and keeps any default binding for that key in effect.
 * Reserved shortcut conflicts
 * Duplicate bindings in the same context
 
-Start Claude Code with [`--debug`](/docs/en/cli-reference#cli-flags) to see the details.
+Start Claude Code with [`--debug`](https://code.claude.com/docs/en/cli-reference#cli-flags) to see the details.

@@ -1,157 +1,229 @@
-# Enterprise
+# Enterprise deployments
 
-Cursor provides enterprise-grade security, compliance, and administrative controls for organizations deploying AI-assisted development at scale.
+This page covers the Grok Build TUI (`grok`). For the Agents Window, see [Enterprise](/build/agents-window/enterprise). [Controls by surface](/build/agents-window/enterprise/controls-by-surface) compares the two, and the [combined network allowlist](/build/agents-window/enterprise/network-configuration#combined-network-allowlist) covers both.
 
-If you are rolling out multiple linked teams, start with [Organizations](https://cursor.com/docs/enterprise/organizations.md).
+This page covers everything needed to deploy Grok Build in enterprise environments, including network requirements, configuration management, authentication options, security controls, and the data lifecycle.
 
-## Security and compliance resources
+## Network requirements
 
-For security reviews and compliance assessments, start with these resources:
+All connections use HTTPS (port 443). The hosts below are for the Grok Build TUI only; if your organization also uses the Agents Window, allow the [combined list](/build/agents-window/enterprise/network-configuration#combined-network-allowlist).
 
-- [Trust Center](https://trust.cursor.com/) - Security practices, certifications, and compliance information
-- [Security page](https://cursor.com/security) - Detailed security architecture and controls
-- [Privacy Overview](https://cursor.com/privacy-overview) - Data handling and privacy guarantees
-- [Data Processing Agreement](https://cursor.com/terms/dpa) - GDPR-compliant DPA with data protection commitments
+### Required
 
-Our certifications include SOC2 Type II, and we maintain GDPR compliance. Visit the [Trust Center](https://trust.cursor.com/) for the latest certification documents and third-party assessment reports.
+These hosts are needed for core functionality:
 
-## Enterprise documentation
+| Host | Purpose |
+| --- | --- |
+| `cli-chat-proxy.grok.com` | Inference proxy, settings |
+| `auth.x.ai` | OAuth2/OIDC authentication |
 
-Learn how to deploy, configure, and manage Cursor for your organization. This documentation covers:
+If using enterprise OIDC, also allow your IdP's domain (e.g., `login.microsoftonline.com`).
 
-- [Admin Setup Guide](https://cursor.com/docs/enterprise/admin-setup-guide.md) - Short checklist of what admins should plan when rolling out Cursor
-- [Security and Privacy Hardening](https://cursor.com/docs/enterprise/security-hardening.md) - One-page checklist of security and privacy controls with links to configure each one
-- [Organizations](https://cursor.com/docs/enterprise/organizations.md) - Org-wide team membership sync and organization groups
-- [Identity & access](https://cursor.com/docs/enterprise/identity-and-access-management.md) - SSO, SCIM, RBAC, and MDM policies
-- [Privacy & data governance](https://cursor.com/docs/enterprise/privacy-and-data-governance.md) - Data flows, Privacy Mode, and data residency
-- [Network configuration](https://cursor.com/docs/enterprise/network-configuration.md) - Proxy setup, IP allowlisting, and encryption
-- [Private connectivity](https://cursor.com/docs/cloud-agent/private-connectivity.md) - AWS PrivateLink and Cloudflare Tunnel for private source control access
-- [Endpoint security](https://cursor.com/docs/enterprise/endpoint-security.md) - Configure antivirus, EDR, and DLP software
-- [LLM safety & controls](https://cursor.com/docs/enterprise/llm-safety-and-controls.md) - Hooks, terminal sandboxing, and agent controls
-- [Models & integrations](https://cursor.com/docs/enterprise/model-and-integration-management.md) - Model controls, MCP, and third-party integrations
-- [Cyber Safeguards](https://cursor.com/docs/account/enterprise/cyber-safeguards.md) - Apply for Anthropic's Cyber Verification Program (CVP) to use eligible Claude models without cyber safeguards
-- [Spend Limits](https://cursor.com/help/account-and-billing/spend-limits.md) - Configure spending limits to control costs
-- [Enterprise help articles](https://cursor.com/help/account-and-billing/enterprise.md) - Common questions about enterprise plans
-- [Compliance & monitoring](https://cursor.com/docs/enterprise/compliance-and-monitoring.md) - Audit logs and tracking
-- [OpenTelemetry Export](https://cursor.com/docs/enterprise/opentelemetry-export.md) - Usage metrics and logs delivered to your observability stack over OTLP
-- [HIPAA Business Associate Agreements](https://cursor.com/docs/enterprise/baa.md) - Request BAA support for Enterprise customers
-- [Deployment patterns](https://cursor.com/docs/enterprise/deployment-patterns.md) - MDM-managed editor vs self-hosted CLI
+### Additional
 
-## Key features
+These hosts support additional features and can be blocked without affecting core authentication and inference:
 
-### Identity and access
+| Host | Purpose | Impact if blocked |
+| --- | --- | --- |
+| `api.x.ai` | Grok API (direct API-key path) | Only needed when using `api_key` auth instead of the inference proxy |
+| `code.grok.com` | Remote session sync, sharing, WebSocket relay | Sessions stay local-only; share links unavailable |
+| `assets.grok.com` | Profile images, UI assets | User avatars won't load; no functional impact |
+| `x.ai` | CLI binary downloads via `curl \| bash` install script | The documented install commands fetch the script from `x.ai` and fail. Fetch it from `https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/install.sh` (or `install.ps1` on Windows) instead |
+| `storage.googleapis.com` | Fallback CDN for CLI binaries | Only needed if `x.ai` is unreachable during `curl \| bash` install |
 
-- [SSO and SAML](https://cursor.com/docs/account/teams/sso.md) - Single sign-on for streamlined authentication
-- [SCIM](https://cursor.com/docs/account/teams/scim.md) - Automated user provisioning and deprovisioning
-- [MDM policies](https://cursor.com/docs/enterprise/identity-and-access-management.md#mdm-policies) - Enforce allowed team IDs and extensions on user devices
+The `x.ai` and `storage.googleapis.com` hosts are only needed for the shell-script installer and in-app `grok update`. If you distribute the CLI through your own software deployment tooling, neither host is required.
 
-### Privacy and security
+### TLS
 
-- [Privacy Mode](https://cursor.com/privacy-overview) - No training on your data by Cursor or other AI providers
-- [Agent Security](https://cursor.com/docs/agent/security.md) - Guardrails for agent tool execution
-- [Hooks](https://cursor.com/docs/hooks.md) - Custom security and compliance workflows
+All connections use TLS 1.2 or TLS 1.3, enforced by `rustls` (no OpenSSL dependency). Root certificates are loaded from the OS trust store. There is no option to disable TLS. For TLS-inspecting proxies, install the proxy's CA certificate into the OS trust store.
 
-### Administrative controls
+### Proxy support
 
-- [Dashboard](https://cursor.com/docs/account/teams/dashboard.md) - Team management, settings, and monitoring
-- [Admin API](https://cursor.com/docs/account/teams/admin-api.md) - Programmatic access to admin features
-- [Analytics](https://cursor.com/docs/account/teams/analytics.md) - Usage metrics and insights
-- [Conversation Insights](https://cursor.com/docs/account/teams/analytics.md#conversation-insights) - Understand the type of work being done with Cursor (Enterprise only)
-- [AI Code Tracking API](https://cursor.com/docs/account/teams/ai-code-tracking-api.md) - Per-commit AI usage metrics (Enterprise only)
-- [Cursor Blame](https://cursor.com/docs/integrations/cursor-blame.md) - AI-aware git blame that shows AI vs human code attribution (Enterprise only)
-- [Analytics API](https://cursor.com/docs/account/teams/analytics-api.md) - Usage metrics and insights
-- [Billing Groups](https://cursor.com/docs/account/enterprise/billing-groups.md) - Manage spend across groups of users for reporting and chargebacks (Enterprise only)
-- [Service Accounts](https://cursor.com/docs/account/enterprise/service-accounts.md) - Non-human accounts for automated workflows (Enterprise only)
+The CLI honors standard proxy environment variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`). The HTTP connection pool keeps idle connections open for 90 seconds by default (`GROK_POOL_IDLE_TIMEOUT_SECS`), and inference requests use SSE streaming where the per-chunk idle timeout defaults to 600 seconds. Set proxy idle timeouts to at least 10 minutes to avoid premature disconnects during long model responses.
 
-### Models and integrations
+## Configuration
 
-- [Models](https://cursor.com/docs/models-and-pricing.md) - Available models and configuration
-- [Cyber Safeguards](https://cursor.com/docs/account/enterprise/cyber-safeguards.md) - Anthropic Cyber Verification Program (CVP) access for security groups (Enterprise only)
-- [MCP](https://cursor.com/docs/mcp.md) - Model Context Protocol server trust management
-- [Slack](https://cursor.com/docs/integrations/slack.md) - Cloud Agents in Slack
-- [GitHub](https://cursor.com/docs/integrations/github.md) - Repository integration
-- [Linear](https://cursor.com/docs/integrations/linear.md) - Issue tracking integration
-- [Bugbot](https://cursor.com/docs/bugbot.md) - Automated bug detection and fixing
+Grok loads configuration from five layers, lowest to highest priority:
 
-### Monitoring and compliance
+| Priority | Source | Purpose |
+| --- | --- | --- |
+| 1 (lowest) | `/etc/grok/managed_config.toml` | System-wide managed config |
+| 2 | `~/.grok/managed_config.toml` | Per-user managed config |
+| 3 | `~/.grok/config.toml` | User preferences |
+| 4 | `~/.grok/requirements.toml` | User-level pinned settings |
+| 5 (highest) | `/etc/grok/requirements.toml` | System-level pinned settings |
 
-- Audit logs - Track authentication, user management, and administrative actions (Enterprise only)
-- SIEM integration - Stream audit logs to your security tools
-- [OpenTelemetry Export](https://cursor.com/docs/enterprise/opentelemetry-export.md) - Stream usage metrics and logs to your observability stack over OTLP (Enterprise only)
-- [HIPAA Business Associate Agreements](https://cursor.com/docs/enterprise/baa.md) - BAA support for Enterprise customers
+Settings in `requirements.toml` cannot be overridden by lower layers, remote settings, or user config—use it for compliance-critical policies. All layers support `[[version_overrides]]` for version-conditional patches and `$VAR` expansion.
 
-## Getting started
+### System-level policy for MDM and managed deployments
 
-Start with the [Admin Setup Guide](https://cursor.com/docs/enterprise/admin-setup-guide.md) for a short rollout checklist. In short:
+The highest-priority configuration layer is `/etc/grok/requirements.toml`. This is the recommended mechanism for organizations managing Grok at scale via Mobile Device Management (MDM), golden images, configuration management tools, or onboarding scripts.
 
-1. Review the [Trust Center](https://trust.cursor.com/) and [Security page](https://cursor.com/security) for your security assessment
-2. Read through the [enterprise documentation](https://cursor.com/docs/enterprise.md) to understand deployment options
-3. Set up [SSO](https://cursor.com/docs/account/teams/sso.md) and [SCIM](https://cursor.com/docs/account/teams/scim.md) for user management
-4. Deploy Cursor and configure [MDM policies](https://cursor.com/docs/enterprise/deployment-patterns.md#mdm-configuration) to enforce team IDs and extensions
-5. Review the [Dashboard](https://cursor.com/docs/account/teams/dashboard.md) to monitor team usage
+**Common deployment patterns:**
 
-## Plan Comparison
+* **MDM / endpoint management**: Push the TOML files directly into `/etc/grok/` on managed workstations.
+* **Golden images / AMIs**: Bake the policy files into base images used for developer laptops or CI runners.
 
-### Team Admin & Billing
+Values pinned in `requirements.toml` use a fail-closed "pin" mechanism: they cannot be overridden by user `config.toml`, environment variables, remote settings, or lower-priority layers. This makes `/etc/grok/requirements.toml` the authoritative source for compliance-critical policies such as disabling telemetry, enforcing sandbox profiles, restricting tools, or pinning specific feature flags.
 
-| Capability                                                                                                          | Individual Plans | Teams                                                                     | Enterprise                                                                                                                                                                                                                                                        |
-| ------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Centralized Billing                                                                                                 |                  | ✓                                                                         | ✓                                                                                                                                                                                                                                                                 |
-| Usage Spend Controls                                                                                                | Personal limits  | Team limits                                                               | [Pooled usage + admin-only controls](https://cursor.com/help/account-and-billing/spend-limits.md#what-types-of-spend-limits-are-available)                                                                                                                        |
-| [Billing Groups](https://cursor.com/docs/account/enterprise/billing-groups.md)                                      |                  |                                                                           | ✓                                                                                                                                                                                                                                                                 |
-| [Team Usage Analytics](https://cursor.com/docs/account/teams/analytics.md)                                          |                  | [Analytics Dashboard](https://cursor.com/docs/account/teams/analytics.md) | [Analytics Dashboard](https://cursor.com/docs/account/teams/analytics.md),[AI Code Tracking API](https://cursor.com/docs/account/teams/ai-code-tracking-api.md),[Conversation Insights](https://cursor.com/docs/account/teams/analytics.md#conversation-insights) |
-| [Cursor Blame](https://cursor.com/docs/integrations/cursor-blame.md)                                                |                  |                                                                           | ✓                                                                                                                                                                                                                                                                 |
-| [SSO (SAML/OIDC)](https://cursor.com/docs/enterprise/identity-and-access-management.md#single-sign-on-sso-and-saml) |                  | ✓                                                                         | ✓                                                                                                                                                                                                                                                                 |
-| [SCIM Provisioning](https://cursor.com/docs/account/teams/scim.md)                                                  |                  |                                                                           | ✓                                                                                                                                                                                                                                                                 |
-| [Audit Logs](https://cursor.com/docs/enterprise/compliance-and-monitoring.md#audit-logs)                            |                  |                                                                           | ✓                                                                                                                                                                                                                                                                 |
-| [Service Accounts](https://cursor.com/docs/account/enterprise/service-accounts.md)                                  |                  |                                                                           | ✓                                                                                                                                                                                                                                                                 |
+### Claude Code compatibility (optional)
 
-### Marketplace
+Organizations that already use Claude Code and have deployed its `managed-settings.json` file via MDM can continue to rely on that file. Grok reads a subset of policies from it (permission rules, MCP server allowlists, a few telemetry/feedback flags, and marketplace restrictions) for compatibility.
 
-| Capability                        | Individual Plans | Teams                 | Enterprise                                                                                                         |
-| --------------------------------- | ---------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Team marketplaces                 |                  | 1 team marketplace    | Unlimited team marketplaces                                                                                        |
-| Community plugin import           |                  | On by default         | Off by default                                                                                                     |
-| Marketplace edits                 |                  | All teams can edit    | Only admin edits                                                                                                   |
-| SCIM distribution & access gating |                  | No SCIM access gating | Scope distribution and gate access via SCIM (control who sees which marketplace based on identity provider groups) |
+Grok's own `/etc/grok/requirements.toml` always takes precedence over the Claude `managed-settings.json` file. The Claude compatibility layer is only relevant for mixed Claude + Grok environments; pure Grok deployments should use `requirements.toml` + `config.toml`.
 
-### Centralized Agent Controls
+## Authentication
 
-| Capability                                                                                                              | Individual Plans | Teams                  | Enterprise                                                                           |
-| ----------------------------------------------------------------------------------------------------------------------- | ---------------- | ---------------------- | ------------------------------------------------------------------------------------ |
-| [Privacy Mode](https://cursor.com/docs/enterprise/privacy-and-data-governance.md#privacy-mode-enforcement)              | User choice      | Enforce org-wide       | Enforce org-wide                                                                     |
-| [Team Rules](https://cursor.com/docs/rules.md#team-rules)                                                               |                  | Enforceable + Optional | Enforceable + Optional                                                               |
-| [Hooks for Logging,Auditing, and more](https://cursor.com/docs/hooks.md)                                                | ✓                | MDM Distribution       | [MDM & Server-side distribution](https://cursor.com/docs/hooks.md#team-distribution) |
-| [Agent Sandbox Mode](https://cursor.com/docs/agent/security/run-modes.md#sandboxing)                                    | ✓                | ✓                      | Enforce org-wide                                                                     |
-| [Repository Blocklist](https://cursor.com/docs/enterprise/model-and-integration-management.md#git-repository-blocklist) |                  |                        | ✓                                                                                    |
-| [Model Access Restrictions](https://cursor.com/docs/enterprise/model-and-integration-management.md)                     |                  |                        | ✓                                                                                    |
-| [Auto-run, Browser, and Network Controls](https://cursor.com/docs/enterprise/llm-safety-and-controls.md)                |                  |                        | ✓                                                                                    |
+Grok Build supports four session authentication methods:
 
-### User Access Controls
+| Method | Trigger | Refreshable | Best for |
+| --- | --- | --- | --- |
+| Browser OIDC | `grok login` (default) | Yes | Interactive terminals with a browser |
+| Device code | `grok login --device-auth` | Yes | SSH sessions, containers, headless hosts |
+| External auth provider | `auth_provider_command` in config | Yes | Corporate IdPs, custom token brokers |
+| API key | `XAI_API_KEY` env var or `model.api_key` in config | No | Scripts, CI/CD, headless automation |
 
-| Capability   | Individual & Teams Plans | Enterprise                                     |
-| ------------ | ------------------------ | ---------------------------------------------- |
-| Cursor CLI   |                          | Restrict which users can access agents via CLI |
-| Cloud Agents |                          | Restrict which users can create Cloud Agents   |
-| Analytics    |                          | Restrict analytics dashboard to admins only    |
-| BYOK         |                          | Disable users from using their own API keys    |
+When multiple credentials are available, Grok resolves them per model: `model.api_key` > `model.env_key` > active session token > `XAI_API_KEY`.
 
-### Support & Legal
+### Enterprise OIDC
 
-| Capability        | Individual Plans                                          | Teams                                                     | Enterprise                                                          |
-| ----------------- | --------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------- |
-| Technical Support | [Community & Standard Support](https://forum.cursor.com/) | [Community & Standard Support](https://forum.cursor.com/) | First human response times: 8 hours (critical), 24 hours (standard) |
-| Terms             | [Online Terms](https://cursor.com/terms-of-service)       | [MSA & DPA](https://cursor.com/terms/msa)                 | [MSA & DPA](https://cursor.com/terms/msa)                           |
+Organizations with a corporate identity provider (Entra ID, Okta, Auth0, etc.) can configure Grok to authenticate directly against it:
 
-For security vulnerabilities, see our [responsible disclosure program](https://cursor.com/docs/agent/security.md#responsible-disclosure).
+```text
+[auth.oidc]
+issuer = "https://login.yourcompany.com"
+client_id = "your-client-id"
+```
 
-### Ready to deploy Cursor at scale?
+Or via environment: `GROK_OIDC_ISSUER` and `GROK_OIDC_CLIENT_ID`. The flow uses PKCE and supports `refresh_token` grants for automatic renewal.
 
-Contact our team to discuss your organization's needs.
+### External auth provider
 
+Point Grok at an executable that produces a token on stdout:
 
----
+```text
+[auth]
+auth_provider_command = "/usr/local/bin/your-auth-provider"
+```
 
-## Sitemap
+The command must print either a bare token string or JSON: `{"access_token": "...", "refresh_token": "...", "expires_in": 3600}` (`refresh_token` and `expires_in` are optional).
 
-[Overview of all docs pages](/llms.txt)
+Grok runs the command on two contracts and sets `GROK_AUTH_EXPIRED` to tell them apart. It is `1` on a background refresh over a credential Grok already holds: nobody is watching, and the command has a few seconds before Grok kills it—so mint silently or exit non-zero, never wait for input. It is unset on a sign-in, where a user is attached, the command's stderr is shown to them, and there are up to 300 seconds for a browser round trip or a device code. A command that exits promptly on `GROK_AUTH_EXPIRED=1` rather than prompting is what makes the handover to the sign-in screen fast.
+
+### API key
+
+For CI/CD and headless automation, set the `XAI_API_KEY` environment variable—no config file needed:
+
+```bash customLanguage="bash"
+export XAI_API_KEY="xai-..."
+grok -p "Review this diff" --output-format json --always-approve
+```
+
+On persistent developer workstations, you can instead bind a key to a specific model in `~/.grok/config.toml`:
+
+```text
+[model.grok-build]
+api_key = "xai-..."
+
+[models]
+default = "grok-build"
+```
+
+See [Headless & Scripting](/build/cli/headless-scripting) for output formats and CLI flags.
+
+### Device code
+
+For environments without a browser (SSH, containers, cloud devboxes), device code login follows RFC 8628:
+
+```bash customLanguage="bash"
+grok login --device-auth
+```
+
+Grok prints a URL and a short user code. Complete login on any device with a browser.
+
+### Restricting login methods
+
+Two policies control how users authenticate. Set them in `requirements.toml` so a user `config.toml`, an environment variable, or a remote setting cannot override them.
+
+`disable_api_key_auth` forces interactive IdP login. The `xai.api_key` method is no longer offered or accepted, and at request time a first-party Grok API key is replaced with the IdP session token, so a leftover `XAI_API_KEY` or per-model key cannot skip SSO. Third-party (BYOK) endpoints keep working, since their `base_url` is not on `x.ai`; restrict those through your own provider IAM.
+
+```text
+[grok_com_config]
+disable_api_key_auth = true
+```
+
+`force_login_team_uuid` pins login to a team. The token's team principal must match the configured value, so a personal login or a login to the wrong team is rejected with an error and nothing is written to `auth.json`. You can set a single team UUID or a list, in which case any team in the list is allowed; an empty list rejects every login. Setting this also turns on `disable_api_key_auth`, because a bare API key does not carry team membership.
+
+```text
+[grok_com_config]
+force_login_team_uuid = "<your-team-uuid>"
+# Or allow several teams:
+# force_login_team_uuid = ["<team-a-uuid>", "<team-b-uuid>"]
+```
+
+The value is the team's UUID, which the access token carries as its login principal. Enforcement applies every time a session is issued or reused, including cached tokens and silent refreshes. A session that no longer complies is cleared, so the user has to log in again. Run `grok inspect` to check which login policy loaded.
+
+If you are migrating from Claude Code, `forceLoginMethod` maps to `disable_api_key_auth`, and `forceLoginOrgUUID` maps to `force_login_team_uuid`, which takes team UUIDs.
+
+## Security controls
+
+Day-to-day [permissions](/build/features/permissions) (modes, allow/deny rules) and [sandbox](/build/features/sandbox) profiles apply to individual machines as well as managed deployments. This section covers enterprise-only policy: pinning, headless modes, and locking always-approve off.
+
+### Sandbox
+
+Profiles, custom `sandbox.toml`, and how the sandbox relates to permissions are under [Sandbox](/build/features/sandbox). Pin a profile in `requirements.toml`:
+
+```text
+[sandbox]
+profile = "workspace"
+```
+
+### Permissions
+
+Ask, auto, and always-approve, plus CLI `--allow` / `--deny` and config rules, are under [Permissions](/build/features/permissions). For CI and headless runs, two additional modes matter:
+
+| Mode | Behavior | Typical use |
+| --- | --- | --- |
+| `dontAsk` | Silently deny anything without an explicit allow rule | Headless, CI |
+| `acceptEdits` | Auto-approve file edits; prompt for shell commands | Semi-automated workflows |
+
+Example headless run:
+
+```bash customLanguage="bash"
+grok -p "Review the API changes" \
+  --permission-mode dontAsk \
+  --allow 'Bash(git *)' \
+  --allow 'Bash(gh *)' \
+  --allow 'Read' \
+  --allow 'Grep' \
+  --deny 'Bash(rm -rf *)' \
+  --sandbox strict
+```
+
+**Locking bypass-permissions mode**
+
+Set `disable_bypass_permissions_mode = true` under `[ui]` to turn always-approve (bypass-permissions) off across the deployment. This blocks every way to switch it back on: the `--yolo` and `--permission-mode bypassPermissions` flags, the in-session toggles (Ctrl+O, `/always-approve`, and the Shift+Tab mode cycle), client-supplied yolo settings, and catch-all `allow` rules such as `*` or `**`. Deny rules still apply, and behavior is unchanged when no lock is set.
+
+```text
+[ui]
+disable_bypass_permissions_mode = true
+```
+
+To resist tampering, the lock is honored only from root-owned sources (`/etc/grok/requirements.toml` or the system layer), not from the user-writable `~/.grok/requirements.toml`. Claude Code's `managed-settings.json` `disableBypassPermissionsMode: "disable"` is **not** applied to grok's always-approve—grok honors that file's permission rules, MCP allowlists, and marketplace restrictions, but a developer's `--yolo` / `[ui] permission_mode` / runtime toggle still take effect. This keeps grok from inheriting a host's Claude Code lockdown (e.g. shared clusters hardened by AppSec); to disable always-approve in grok, set `disable_bypass_permissions_mode = true` in grok's own `requirements.toml`.
+
+## Privacy & data lifecycle
+
+### Data lifecycle
+
+A session moves data through six phases:
+
+1. **User input**: prompt and file content assembled locally.
+2. **Transport**: sent over TLS 1.2/1.3 to the inference proxy.
+3. **Inference**: the proxy forwards to the model. ZDR organizations route through a dedicated service identity that skips logging.
+4. **Tool execution**: happens locally in the user's sandboxed environment.
+5. **Response**: streams back over the same TLS connection.
+6. **Session end**: no prompts, code, or responses are persisted at the inference layer for ZDR organizations. Local session history is stored in `~/.grok/`.
+
+### Zero data retention
+
+ZDR is enforced at the team level. When enabled for a team or enterprise, zero data retention occurs when using Grok Build. Video tools under ZDR require user-supplied output storage—see [Video Output Storage under ZDR](/build/settings/zdr-video-storage).

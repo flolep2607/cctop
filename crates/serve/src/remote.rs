@@ -346,12 +346,14 @@ mod tests {
     /// of the same command only doubles the wait and the connection it holds.
     ///
     /// The "host" is an ssh option, so ssh runs a proxy command that logs the
-    /// dial and fails, and nothing leaves this machine.
+    /// dial and fails, and nothing leaves this machine. In an `sh` of its own,
+    /// because ssh `exec`s the command: a bare `echo x >> log` gives up the
+    /// connection as it opens the log, and ssh is gone before the line is written.
     #[test]
     fn a_host_that_fails_is_dialled_once_per_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("dials");
-        let target = format!("-oProxyCommand=echo x >> {}; exit 1", log.display());
+        let target = format!("-oProxyCommand=sh -c 'echo x >> {}; exit 1'", log.display());
         let host = cctop_core::fleet::Host {
             target: target.clone(),
             command: "cctop".into(),

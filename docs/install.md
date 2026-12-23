@@ -216,4 +216,4 @@ cargo build --release
 The binary lands at `target/release/cctop`. It links no system libraries and
 needs no runtime — a single file you can copy anywhere.
 
-Building requires Rust 1.89 or newer (the code uses let-chains and std's file locks).
+Building requires Rust 1.95 or newer (what `sysinfo` asks for).
