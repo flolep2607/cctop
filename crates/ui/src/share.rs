@@ -724,6 +724,26 @@ mod tests {
         assert_eq!(app.prefs.serve, None);
     }
 
+    /// What to do about a refused tunnel is the end of a sentence wider than
+    /// the panel.
+    #[test]
+    fn the_serve_panel_shows_the_whole_of_an_error() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app();
+        app.serve_error = Some(cctop_core::tunnel::REFUSED.into());
+        app.mode = Mode::Serve;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("backend");
+        terminal
+            .draw(|frame| {
+                render::draw(frame, &mut app);
+            })
+            .expect("draw");
+        let screen = crate::hyperlink::visible(terminal.backend().buffer());
+        assert!(screen.contains("cctop tunnel setup"), "{screen}");
+    }
+
     /// Both halves matter. A panel that cannot say where the page is has not
     /// answered the question it was opened to answer; a panel that prints the
     /// token puts a credential into every screenshot of it. The link is drawn
