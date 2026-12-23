@@ -1017,7 +1017,7 @@ pub fn compute_stats(sessions: &[Session]) -> Stats {
         // A machine that has not been read for a while: what it was doing then
         // is no part of what is live now. What it had spent still is.
         let unread = s.remote.as_ref().and_then(|r| r.unread_secs);
-        if s.is_running() && unread.is_none() {
+        if s.counts_as_live() {
             st.running += 1;
         }
 

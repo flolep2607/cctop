@@ -421,6 +421,7 @@ pub struct Remote {
     /// Beside the row's state rather than instead of it: those agents may well
     /// still be running, and rows that all stopped at once would ring for every
     /// one of them. What it changes is what the row still counts towards — see
+    /// [`Session::counts_as_live`] and
     /// [`compute_stats`](crate::loader::compute_stats).
     pub unread_secs: Option<u64>,
 }
@@ -701,6 +702,12 @@ impl Session {
 
     pub fn is_running(&self) -> bool {
         self.process.is_some() || self.inferred_running
+    }
+
+    /// Whether this row belongs in a total of what is live now: running, on a
+    /// machine that has been read lately. See [`Remote::unread_secs`].
+    pub fn counts_as_live(&self) -> bool {
+        self.is_running() && self.remote.as_ref().is_none_or(|r| r.unread_secs.is_none())
     }
 
     /// True when this row stands for a running process rather than a
