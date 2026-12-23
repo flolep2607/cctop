@@ -37,8 +37,12 @@ def main() -> int:
         browser = p.chromium.launch(executable_path=BROWSER)
         # A phone and a dark scheme are where a stylesheet change goes wrong
         # unseen, so both are one variable away: CCTOP_WIDTH=390 CCTOP_SCHEME=dark.
+        # A narrow one is a touch screen too, so `pointer: coarse` applies.
+        width = int(os.environ.get("CCTOP_WIDTH", "1100"))
         page = browser.new_page(
-            viewport={"width": int(os.environ.get("CCTOP_WIDTH", "1100")), "height": 1000},
+            viewport={"width": width, "height": 1000},
+            has_touch=width < 640,
+            is_mobile=width < 640,
             color_scheme=os.environ.get("CCTOP_SCHEME", "light"),
         )
         problems: list[str] = []
@@ -89,7 +93,7 @@ def main() -> int:
             rendered = any(
                 e.is_visible()
                 for e in page.query_selector_all(
-                    ".turn, .row, tbody tr, .empty, .banner, .card, [data-rendered]"
+                    ".turn, .row, tbody tr, .empty, .banner, .card, [data-id], [data-rendered]"
                 )
             )
             if not rendered:
