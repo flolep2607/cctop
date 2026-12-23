@@ -645,10 +645,7 @@ fn recap(
                     tally.merge(theirs);
                     machines += 1;
                 }
-                // A cctop from before the recap refuses the flag — clap's last
-                // line is only a pointer to `--help` — or, served, has no such
-                // page; say what either means.
-                Err(why) if why.contains("--help") || why.contains("no such page") => {
+                Err(why) if never_heard_of_it(&why) => {
                     unreachable.push((target, "its cctop predates the recap".into()))
                 }
                 Err(why) => unreachable.push((target, why)),
@@ -659,6 +656,25 @@ fn recap(
         w.unreachable = unreachable;
         Some(w)
     })
+}
+
+/// Whether another machine's `why` is that of a cctop from before what it was
+/// asked for: it refuses the flag — clap's last line is only a pointer to
+/// `--help` — or, served, has no such page.
+fn never_heard_of_it(why: &str) -> bool {
+    why.contains("--help") || why.contains("no such page")
+}
+
+const TOO_OLD: &str = " — the cctop there may be too old, update it";
+
+/// Another machine's `why`, with the advice to update only where that would
+/// help: a slow or stuck machine is not an old one.
+fn far_reason(why: String) -> String {
+    match why.as_str() {
+        "timed out" => "that machine did not answer in time".into(),
+        old if never_heard_of_it(old) => format!("{why}{TOO_OLD}"),
+        _ => why,
+    }
 }
 
 /// Owns the `Loader` and does all filesystem and parsing work off the UI thread,
@@ -765,9 +781,9 @@ pub(super) fn spawn_worker(
                             super::diffview::From::Remote { reach, id } => {
                                 reach.diff(&id, &path).map_err(|why| {
                                     format!(
-                                        "could not read it on {}: {why} — the cctop there may \
-                                         be too old, update it",
-                                        reach.machine()
+                                        "could not read it on {}: {}",
+                                        reach.machine(),
+                                        far_reason(why)
                                     )
                                 })
                             }
@@ -791,15 +807,12 @@ pub(super) fn spawn_worker(
                     spawner.spawn(move || {
                         let _ = tx.send(match far.reach.data(&far.id, far.agent.as_deref()) {
                             Ok(data) => Response::Data(session.key(), Arc::new(data)),
-                            // The likeliest failure is a cctop over there
-                            // from before `--data` — or, for a subagent, from
-                            // before it took `--agent` — which updating fixes.
-                            Err(why) => Response::DataUnread(
-                                session.key(),
-                                format!(
-                                    "{why}. The cctop there may be too old to answer — update it"
-                                ),
-                            ),
+                            // A served cctop from before subagents' data takes
+                            // the agent for part of a session id.
+                            Err(why) if far.agent.is_some() && why.contains("no session with") => {
+                                Response::DataUnread(session.key(), format!("{why}{TOO_OLD}"))
+                            }
+                            Err(why) => Response::DataUnread(session.key(), far_reason(why)),
                         });
                     });
                 }
@@ -850,9 +863,9 @@ pub(super) fn spawn_worker(
                                 Err(why) => cctop_core::sidebar::Sidebar {
                                     plan: Vec::new(),
                                     files: Err(format!(
-                                        "could not read it on {}: {why} — the cctop there may \
-                                         be too old, update it",
-                                        reach.machine()
+                                        "could not read it on {}: {}",
+                                        reach.machine(),
+                                        far_reason(why)
                                     )),
                                     more: 0,
                                     checkout: None,
@@ -1146,12 +1159,11 @@ pub(super) fn spawn_worker(
                         };
                         // An agent's turns are a detail of a conversation that
                         // is already on screen, so failing to read them is a
-                        // note in their place, as the web block says it — and
-                        // the likeliest failure is a remote cctop from before
-                        // `--agent`, which updating fixes.
+                        // note in their place, as the web block says it.
                         let result = match (&agent, result) {
                             (Some(_), Err(why)) => Ok(agent_note(&format!(
-                                "Could not read this agent's turns: {why}. On a session from another machine, the cctop there may be too old to answer — update it."
+                                "Could not read this agent's turns: {}",
+                                far_reason(why)
                             ))),
                             (_, result) => result,
                         };
@@ -1279,6 +1291,20 @@ mod tests {
             send_keys(std::process::id(), Some("ana"), "hello"),
             Err("ana's session — cctop never types into another user's agent".into())
         );
+    }
+
+    /// A machine that ran out its deadline was told to update its cctop.
+    #[test]
+    fn only_a_refusal_an_old_cctop_makes_is_answered_with_update_it() {
+        let slow = far_reason("timed out".into());
+        assert!(slow.contains("in time") && !slow.contains("update"));
+        assert_eq!(far_reason("unknown host".into()), "unknown host");
+        for old in [
+            "For more information, try '--help'.",
+            "box answered 404 Not Found: no such page",
+        ] {
+            assert!(far_reason(old.into()).ends_with("update it"), "{old}");
+        }
     }
 
     /// Reads of a machine that took the connection and never answered used to
