@@ -430,6 +430,12 @@ OpenCode through `OPENCODE_CONFIG_CONTENT`. Each adds to the servers you have
 configured rather than replacing them. `--install-mcp` is still how an agent
 you start yourself gets it.
 
+OpenCode 2 is also started `--standalone`. Its clients otherwise share one
+background server that owns the configuration, so a tab's settings would be
+ignored, or kept for every session after it. The cost is a server per tab, and
+that a browser or phone paired with the shared one does not see the tab live.
+`mcp_launch = false` puts it back on the shared server.
+
 ```toml
 [settings]
 mcp_launch = false   # on by default; also a switch in Settings (,)

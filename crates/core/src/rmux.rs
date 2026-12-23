@@ -938,6 +938,9 @@ pub fn launch_argv_with(argv: &[String], mcp: Option<&str>, nudge: bool) -> Vec<
                 ["-c".to_string(), format!("developer_instructions={text}")],
             );
         }
+    } else if mcp.is_some() {
+        // OpenCode takes the server in its environment: see [`launch_env`].
+        out = crate::opencode::own_server(argv);
     }
     out
 }
