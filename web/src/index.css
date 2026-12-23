@@ -223,9 +223,11 @@
 
 /* Typing an answer on a phone: the keyboard leaves half a screen, and a prompt
    waiting above the box would push the box itself off it. The tabs and the
-   find bar give their rows up until the box is left. */
+   find bar give their rows up until the box, or the prompt above it, is left:
+   rows coming back between a press and its release would move Allow out from
+   under the finger. */
 @media (width < 40rem) and (pointer: coarse) {
-  main:has([data-composer] input:focus) [data-yields] { display: none; }
+  main:has([data-composer]:focus-within) [data-yields] { display: none; }
 }
 
 /* A tile whose agent is waiting on you breathes, so it is seen across the grid. */

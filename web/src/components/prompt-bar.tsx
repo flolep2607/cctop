@@ -44,6 +44,12 @@ export function PromptBar({ session, className, compact }: { session: Session; c
     <div
       role="group"
       aria-label="Permission prompt"
+      // An answer tapped while typing leaves the focus in the box. Taking it
+      // would close the phone's keyboard, and the page would move under the
+      // finger before the tap became a click.
+      onMouseDown={(e) => {
+        if ((e.target as Element).closest("button")) e.preventDefault();
+      }}
       className={cn(
         "flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5 max-sm:flex-wrap",
         question ? "bg-warning/[0.08] border-warning/40" : "bg-destructive/[0.07] border-destructive/30",

@@ -44,9 +44,9 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
     }
   };
   return (
-    <div className="bg-background shrink-0 border-t px-4 py-2.5">
+    <div data-composer="" className="bg-background shrink-0 border-t px-4 py-2.5">
       {asking && live && <PromptBar key={live.asking_for ?? ""} session={live} className="mb-2" />}
-      <form data-composer="" onSubmit={submit} className="flex gap-2">
+      <form onSubmit={submit} className="flex gap-2">
         <Input
           value={text}
           onChange={(e) => setText(e.target.value)}
