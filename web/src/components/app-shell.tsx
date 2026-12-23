@@ -26,8 +26,8 @@ export function AppShell({ children, right, live }: { children: ReactNode; right
   const [pathname, navigate] = useLocation();
   const current = (p: string) => (p === "/" ? pathname === "/" : pathname.startsWith(p));
   return (
-    <div className="flex h-dvh flex-col">
-      <header className="bg-background/80 supports-backdrop-filter:backdrop-blur flex h-12 shrink-0 items-center gap-1 border-b px-3 sm:gap-3 sm:px-4">
+    <div className="flex h-[var(--app-h,100dvh)] flex-col">
+      <header className="touch-targets bg-background/80 supports-backdrop-filter:backdrop-blur flex h-12 shrink-0 items-center gap-1 border-b px-3 sm:gap-3 sm:px-4">
         <Link
           href="/"
           onClick={(e) => {
@@ -55,12 +55,13 @@ export function AppShell({ children, right, live }: { children: ReactNode; right
                 current(p.path) && "bg-muted text-foreground font-medium",
               )}
             >
-              {/* A phone gets the icons alone: three labels beside the name,
-                  the search and the theme are wider than 390px, and a header
-                  that overflows drags the whole page sideways. The label stays
+              {/* Below lg the icons alone: with the labels, the name, the
+                  search and what the page adds are wider than a phone either
+                  way up, and a header that overflows drags the whole page
+                  sideways. The label stays
                   for screen readers, and the title for a long press. */}
-              <p.icon className="inline size-4 align-[-3px] sm:mr-1 sm:size-3.5 sm:align-[-2px]" />
-              <span className="max-sm:sr-only">{p.label}</span>
+              <p.icon className="inline size-4 align-[-3px] lg:mr-1 lg:size-3.5 lg:align-[-2px]" />
+              <span className="max-lg:sr-only">{p.label}</span>
             </a>
           ))}
         </nav>

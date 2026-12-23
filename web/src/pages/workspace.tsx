@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "wouter";
 import { ArrowLeftRight, Cloud, ExternalLink, GripVertical, Maximize2, MessageSquareText, Minimize2, Plus, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -75,7 +75,6 @@ const Tile = memo(function Tile({
   // In a window of its own: the tile lets go of its frame (one browser per
   // share) and takes a fresh one back when that window closes.
   const [popped, setPopped] = useState(false);
-  const retries = useRef(0);
   const pop = () =>
     popOut({
       key: name,
@@ -122,16 +121,18 @@ const Tile = memo(function Tile({
         name={terminal.name ?? name}
         title={"Terminal — " + label}
         onBroken={() => {
-          // Twice at most: a share that will not connect when fresh is not
-          // fixed by a third.
-          if (retries.current >= 2) return;
-          retries.current += 1;
           mintShare(name, true).then(
             (t) => {
               opening.set(name, Promise.resolve(t));
               setTerminal(t);
             },
-            (e) => setError(String(e.message || e)),
+            // The frame goes too, or it would hide the error and its Retry;
+            // and so does the dead link, or Retry would open that again.
+            (e) => {
+              opening.delete(name);
+              setTerminal(null);
+              setError(String(e.message || e));
+            },
           );
         }}
       />
@@ -157,14 +158,14 @@ const Tile = memo(function Tile({
         {...dragProps}
         onDoubleClick={onMaximize}
         title="Drag to rearrange · double-click to maximise"
-        className="flex min-w-0 cursor-grab items-center gap-2 border-b py-1.5 pr-1.5 pl-2 text-[13px] select-none active:cursor-grabbing"
+        className="flex min-w-0 cursor-grab items-center gap-2 border-b py-1.5 pr-1.5 pl-2 text-[13px] select-none active:cursor-grabbing pointer-coarse:py-0"
       >
         <GripVertical className="text-muted-foreground size-3.5 shrink-0 @max-[440px]:hidden" />
         <StateDot state={state} />
         <TransportMark transport={tab?.transport} />
-        <span className="shrink-0 font-semibold">{label}</span>
+        <span className="min-w-0 truncate font-semibold">{label}</span>
         {position < 9 && <Kbd className="@max-[440px]:hidden">{position + 1}</Kbd>}
-        <span className="text-muted-foreground min-w-0 truncate text-xs @max-[360px]:hidden">{shortPath(tab?.cwd)}</span>
+        <span className="text-muted-foreground min-w-0 shrink-[999] truncate text-xs @max-[360px]:hidden">{shortPath(tab?.cwd)}</span>
         {state === "asking" && <Badge variant="destructive" className="shrink-0">needs you</Badge>}
         {state === "gone" && <Badge variant="outline" className="shrink-0">closed</Badge>}
         <span className="flex-1" />
@@ -179,7 +180,7 @@ const Tile = memo(function Tile({
             </Button>
           )}
           {terminal && !popped && (
-            <Button variant="ghost" size="icon-xs" onClick={pop} title="Open in a window of its own — it leaves the grid until that window closes" aria-label="Pop out">
+            <Button variant="ghost" size="icon-xs" className="max-sm:hidden" onClick={pop} title="Open in a window of its own — it leaves the grid until that window closes" aria-label="Pop out">
               <ExternalLink />
             </Button>
           )}
@@ -295,13 +296,13 @@ export function WorkspacePage() {
 
   return (
     <AppShell live={{ sessions, tabs }}>
-      <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5" data-rendered={tabs !== null || error ? "" : undefined}>
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label="Tabs not on screen">
+      <div className={cn("flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5 phone:flex-nowrap phone:px-2 phone:py-1", maximized && "phone:hidden")} data-rendered={tabs !== null || error ? "" : undefined}>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 phone:flex-nowrap phone:overflow-x-auto phone:[scrollbar-width:none]" aria-label="Tabs not on screen">
           {tabs === null ? (
             <span className="text-muted-foreground text-sm">Reading the tabs…</span>
           ) : closed.length ? (
             closed.map((t) => (
-              <Button key={t.name} variant="outline" size="sm" className="max-w-60 rounded-full" onClick={() => add(t.name)} title={"Add to the workspace · " + shortPath(t.cwd)}>
+              <Button key={t.name} variant="outline" size="sm" className="max-w-60 shrink-0 rounded-full" onClick={() => add(t.name)} title={"Add to the workspace · " + shortPath(t.cwd)}>
                 <StateDot state={dotOfTab(t.state)} />
                 <TransportMark transport={t.transport} />
                 <span className="truncate">{t.label}</span>
@@ -318,7 +319,7 @@ export function WorkspacePage() {
             Open all
           </Button>
         )}
-        <ToggleGroup type="single" variant="outline" size="sm" value={cols} onValueChange={(v) => v && setCols(v as Cols)} className="max-sm:hidden" aria-label="Columns">
+        <ToggleGroup type="single" variant="outline" size="sm" value={cols} onValueChange={(v) => v && setCols(v as Cols)} className="phone:hidden" aria-label="Columns">
           {(["auto", "1", "2", "3", "4"] as Cols[]).map((c) => (
             <ToggleGroupItem key={c} value={c} className="px-2.5 text-xs" title={c === "auto" ? "As square as the count allows" : c + " columns"}>
               {c === "auto" ? "Auto" : c}
@@ -342,10 +343,14 @@ export function WorkspacePage() {
       ) : (
         <div
           className={cn(
-            "grid min-h-0 flex-1 gap-2.5 px-4 pb-2 max-sm:auto-rows-[70vh] max-sm:grid-cols-1 max-sm:overflow-y-auto sm:auto-rows-[minmax(240px,1fr)]",
+            "grid min-h-0 flex-1 gap-2.5 px-4 pb-2 phone:grid-cols-1 phone:overflow-y-auto phone:px-2 desk:auto-rows-[minmax(240px,1fr)] desk:grid-cols-[repeat(var(--cols),minmax(0,1fr))]",
+            // A tile to a screen, whatever the keyboard leaves of it, with
+            // the next one's edge showing that there is more below. Never so
+            // little that the agent's real pty is a few rows: the grid scrolls.
+            maximized || order.length === 1 ? "phone:auto-rows-[max(100%,16rem)]" : "phone:auto-rows-[max(92%,16rem)]",
             dragging && "[&_iframe]:pointer-events-none",
           )}
-          style={{ gridTemplateColumns: maximized ? "minmax(0,1fr)" : `repeat(${n}, minmax(0, 1fr))` }}
+          style={{ "--cols": maximized ? 1 : n } as React.CSSProperties}
         >
           {nextMounted.map((name) => {
             const tab = byName.get(name);
@@ -375,7 +380,7 @@ export function WorkspacePage() {
           })}
         </div>
       )}
-      <p className="text-muted-foreground shrink-0 px-4 pb-2 text-[11px] max-sm:hidden">
+      <p className="text-muted-foreground shrink-0 px-4 pb-2 text-[11px] phone:hidden">
         <Kbd>Alt</Kbd>+<Kbd>1–9</Kbd> jumps to a tile · <Kbd>Alt</Kbd>+<Kbd>Enter</Kbd> maximises · <Kbd>Esc</Kbd> restores · drag a header to rearrange. Closing a tile leaves its agent running.
       </p>
     </AppShell>

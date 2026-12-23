@@ -11,8 +11,8 @@ export type Find = { q: string; hits: Hit[] | null; error?: string };
 export function FindResults({ find, byId, now, onClose }: { find: Find; byId: Map<string, Session>; now: number; onClose: () => void }) {
   return (
     <section className="bg-card relative overflow-hidden rounded-xl border shadow-xs" data-rendered="">
-      <h2 className="text-muted-foreground px-4 pt-3 pb-1 text-xs font-semibold tracking-wider uppercase">Transcript search — “{find.q}”</h2>
-      <Button variant="ghost" size="icon-xs" className="absolute top-2 right-2" onClick={onClose} aria-label="Back to the session table">
+      <h2 className="text-muted-foreground pr-12 pl-4 pt-3 pb-1 text-xs font-semibold tracking-wider uppercase">Transcript search — “{find.q}”</h2>
+      <Button variant="ghost" size="icon-xs" className="absolute top-2 right-2 pointer-coarse:top-0 pointer-coarse:right-0 pointer-coarse:size-11" onClick={onClose} aria-label="Back to the session table">
         <X />
       </Button>
       {find.error ? (

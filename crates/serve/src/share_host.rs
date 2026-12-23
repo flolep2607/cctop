@@ -211,6 +211,7 @@ mod tests {
             "/api/events",
             "/favicon.svg",
             "/manifest.webmanifest",
+            "/icon-192.png",
             "/term/",
             "/rmux-ws/1/share",
             "/metrics",

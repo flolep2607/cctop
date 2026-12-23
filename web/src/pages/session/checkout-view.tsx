@@ -162,7 +162,7 @@ export function CheckoutView({ id }: { id: string }) {
               <Button variant="outline" size="xs" onClick={() => step(1)} disabled={order.length < 2}>
                 Next →
               </Button>
-              <Button variant="ghost" size="xs" onClick={() => setSplit(!isSplit)}>
+              <Button variant="ghost" size="xs" className="max-sm:hidden" onClick={() => setSplit(!isSplit)}>
                 {isSplit ? "Unified" : "Side by side"}
               </Button>
               <Button variant="ghost" size="xs" className="ml-auto" onClick={refresh} aria-label="Read the checkout again">

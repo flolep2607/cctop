@@ -103,6 +103,14 @@ export function DashboardPage() {
     return next;
   }), []);
 
+  // One function for the page's life, as `togglePick` is: the rows are memoised
+  // on it. What it does needs the stored prefs, so that part is kept current.
+  const pinNow = useRef<(id: string) => void>(() => {});
+  useEffect(() => {
+    pinNow.current = (id) => update({ pins: pins.has(id) ? p.pins.filter((x) => x !== id) : [...p.pins, id] });
+  });
+  const togglePin = useCallback((id: string) => pinNow.current(id), []);
+
   const openFind = async () => {
     const q = filterText.trim();
     if (!q) return filterRef.current?.focus();
@@ -141,7 +149,7 @@ export function DashboardPage() {
         e.preventDefault();
         navigate("/session/" + encodeURIComponent(selId));
       } else if (e.key === "p" && selId) {
-        update({ pins: pins.has(selId) ? p.pins.filter((x) => x !== selId) : [...p.pins, selId] });
+        togglePin(selId);
       } else if (e.key === "x" && selId && canAct(byId.get(selId))) togglePick(selId);
       else if (e.key === "Escape") {
         if (find) setFind(null);
@@ -166,17 +174,24 @@ export function DashboardPage() {
       live={{ sessions, tabs }}
       right={
         <div className="hidden items-baseline gap-4 font-mono text-sm md:flex">
-          <span><b className="font-semibold">{money(today)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">today</span></span>
-          <span><b className="font-semibold">{money(hour)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">last 60 min</span></span>
+          <span className="whitespace-nowrap"><b className="font-semibold">{money(today)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">today</span></span>
+          <span className="whitespace-nowrap max-lg:hidden"><b className="font-semibold">{money(hour)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">last 60 min</span></span>
         </div>
       }
     >
+      {/* On a compact screen this whole column scrolls, controls and all: held
+          in place, they and an open terminal leave the list no room. */}
+      <div className="flex min-h-0 flex-1 flex-col compact:overflow-y-auto">
       <div className="shrink-0 space-y-2.5 px-3 pt-3 sm:px-4">
+        {/* The header has no room for these below md. */}
+        <div className="text-muted-foreground text-xs md:hidden">
+          <b className="text-foreground font-mono font-semibold">{money(today)}</b> today · <b className="text-foreground font-mono font-semibold">{money(hour)}</b> last 60 min
+        </div>
         <Quota />
         <HostBanners />
         <ProviderStatus />
         <Tabs tabs={tabs} />
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="touch-targets flex flex-wrap items-center gap-2">
           <div className="relative min-w-52 flex-1 max-sm:basis-full">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
             <Input
@@ -226,7 +241,7 @@ export function DashboardPage() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4 sm:px-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4 sm:px-4 compact:flex-none compact:overflow-visible">
         {find ? (
           <FindResults find={find} byId={byId} now={now} onClose={() => setFind(null)} />
         ) : (
@@ -267,6 +282,7 @@ export function DashboardPage() {
                     fresh={isFresh(s)}
                     snippet={searchHits.get(s.session_id)}
                     onPick={togglePick}
+                    onPin={togglePin}
                   />
                 ))
               )}
@@ -274,10 +290,11 @@ export function DashboardPage() {
           </>
         )}
       </div>
+      </div>
 
       {CAN_ACT && picked.size > 0 && <BulkBar picked={picked} byId={byId} onClear={() => setPicked(new Set())} />}
 
-      <footer className="text-muted-foreground flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-1.5 text-xs sm:px-4">
+      <footer className="touch-targets text-muted-foreground flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-1.5 text-xs sm:px-4 pointer-coarse:py-0">
         <span
           className="flex items-center gap-1.5"
           title={
