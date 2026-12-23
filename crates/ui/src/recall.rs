@@ -527,6 +527,15 @@ fn status_lines(view: &RecallView, width: usize) -> Vec<Line<'static>> {
         (None, false) => ("◌", accent, "Searching every transcript…".to_string()),
         (Some(a), false) => {
             let found = match a.passages.len() {
+                // Not nothing: an error string may only ever have been in a
+                // command's output, which the table's own search reads.
+                0 if a.elsewhere > 0 => format!(
+                    "Not in any conversation, but {} the words in other output (/ finds them)",
+                    match a.elsewhere {
+                        1 => "1 session has".to_string(),
+                        n => format!("{n} sessions have"),
+                    }
+                ),
                 0 => "Nothing matches".to_string(),
                 n => format!(
                     "{} from {}",
@@ -657,6 +666,26 @@ mod tests {
         );
         view.answered(answer("sharded cache layout", vec![]));
         assert_eq!(view.due(t0 + DEBOUNCE * 3), None, "answered already");
+    }
+
+    /// Words that were only ever in tool output are not "nothing".
+    #[test]
+    fn words_found_only_in_output_are_said_to_be_somewhere() {
+        let status = |elsewhere| {
+            let view = RecallView {
+                query: "zebra".into(),
+                answer: Some(Recall {
+                    elsewhere,
+                    ..answer("zebra", vec![])
+                }),
+                ..Default::default()
+            };
+            status_lines(&view, 120)[0].to_string()
+        };
+        assert!(status(0).contains("Nothing matches"));
+        let some = status(3);
+        assert!(some.contains("3 sessions have the words"), "{some}");
+        assert!(!some.contains("Nothing matches"), "{some}");
     }
 
     #[test]
