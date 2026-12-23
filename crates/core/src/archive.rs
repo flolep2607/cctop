@@ -2048,7 +2048,10 @@ fn run_all(
             root.display()
         ));
     }
-    let _run = crate::util::lock_within(&root.join(".run.lock"), Duration::ZERO)
+    // The tests start programs, and one that is just starting holds what this
+    // process had open.
+    let patience = Duration::from_millis(if cfg!(test) { 100 } else { 0 });
+    let _run = crate::util::lock_within(&root.join(".run.lock"), patience)
         .map_err(|_| "another `cctop archive` is running".to_string())?;
     crate::util::write_atomic(&root.join("README"), README.as_bytes(), true).map_err(write)?;
     if first {
@@ -2255,7 +2258,9 @@ mod tests {
 
     fn rules(days: i64) -> Rules {
         let mut rules = Rules::new(None);
-        rules.now_ms += days * DAY_MS;
+        // And an hour: the clock of a virtual machine is set back by a second
+        // now and then, which would make a day a little less.
+        rules.now_ms += days * DAY_MS + 3_600_000;
         rules.any_filesystem = true;
         rules
     }
@@ -3127,9 +3132,13 @@ mod tests {
     #[test]
     fn moving_takes_only_what_nobody_can_want_and_puts_it_back_to_resume() {
         let home = lone();
+        std::fs::write(&home.agents[1], turn("b", "needle-b")).unwrap();
+        File::open(&home.agents[1])
+            .and_then(|f| f.set_modified(written(&home.agents[0])))
+            .unwrap();
         let (row, data, main) = (home.listed(), home.data(), home.main_bytes());
         assert!(main.len() < 4096, "small ones go too");
-        assert_eq!(home.move_all(13).files, 3, "the subagents");
+        assert_eq!(home.move_all(13).files, 2, "the subagents worth it");
         assert_eq!(
             home.go(&with(Conversations::Move, 15), &mut running).files,
             0
@@ -3142,6 +3151,7 @@ mod tests {
         std::fs::remove_dir_all(&jobs).unwrap();
         // Open somewhere, or resumed since it was looked at: nothing is lost,
         // and what was copied is a copy.
+        home.go(&with(Conversations::Copy, 23), &mut Busy::default);
         let mut reader = std::process::Command::new("sleep")
             .arg("60")
             .stdin(File::open(&home.main).unwrap())
@@ -3151,6 +3161,10 @@ mod tests {
         let _ = reader.kill();
         let _ = reader.wait();
         assert!(home.main.exists());
+        assert!(
+            found::archived(&home.main),
+            "the copy it had is still there"
+        );
         let mut looks = 0;
         home.go(&with(Conversations::Move, 15), &mut || {
             looks += 1;
@@ -3172,7 +3186,7 @@ mod tests {
             restore(&home.session(), None);
         }
         home.move_all(15);
-        assert!(!home.main.exists());
+        assert!(!home.main.exists() && !home.agents[1].exists());
         assert_eq!((home.listed(), home.data()), (row, data));
         assert_eq!(restore_for_resume(&home.row()), Ok(None));
         assert_eq!(std::fs::read(&home.main).unwrap(), main);
