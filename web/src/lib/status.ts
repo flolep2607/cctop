@@ -13,6 +13,10 @@ export function dotOf(s: Pick<Session, "running" | "state"> | null | undefined):
   return "idle";
 }
 
+/** Whether a report read earlier was read on the other side of a start or a stop. */
+export const outdated = (report: { running: boolean } | null, live: Pick<Session, "running"> | null) =>
+  !!report && !!live && report.running !== live.running;
+
 export function dotOfTab(state: string | undefined | null): Dot {
   return state === "needs-input" ? "asking" : state === "working" ? "working" : state ? "idle" : "gone";
 }

@@ -10,7 +10,7 @@ use super::{
 use crate::util;
 // Finding the sessions is cctop-discovery's; reading them is here.
 use cctop_discovery::session::opencode::{
-    self as found, Schema, activity_state, content_items, schema, session_table,
+    self as found, Schema, activity_state, message_items, schema, session_table,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -98,7 +98,7 @@ fn with_db<T>(path: &Path, query: impl FnOnce(&Connection) -> T) -> Option<T> {
     })
 }
 
-/// Reshape one OpenCode 2 `content[]` tool item into the flat `part` shape the
+/// Reshape one OpenCode 2 tool item (see [`message_items`]) into the flat `part` shape the
 /// typed [`Part`] reader and [`record_tool`] already understand: `name` becomes
 /// `tool`, `id` becomes `callID`, and the item-level `time: {created, completed}`
 /// becomes the state's `time: {start, end}`.
@@ -159,9 +159,8 @@ fn usage_rows(db: &Connection, schema: Schema, session_id: &str) -> Vec<(String,
 /// A session's parts as flat `part` JSON, oldest first, for the extract loop to
 /// parse and keep the `tool` ones. In 1.x these are the `part` rows as written
 /// — read whole and filtered in Rust, so a row of malformed JSON is skipped
-/// rather than failing a `json_extract` over the table. In 2.x they are the
-/// `tool` items inside each assistant message's `content[]`, reshaped by
-/// [`v2_tool_part`].
+/// rather than failing a `json_extract` over the table. In 2.x they are each
+/// assistant message's `tool` items, reshaped by [`v2_tool_part`].
 fn tool_part_jsons(db: &Connection, schema: Schema, session_id: &str) -> Vec<String> {
     match schema {
         Schema::V1 => {
@@ -185,21 +184,24 @@ fn tool_part_jsons(db: &Connection, schema: Schema, session_id: &str) -> Vec<Str
 fn v2_tool_items(db: &Connection, session_id: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let Ok(mut stmt) = db.prepare(
-        "SELECT data FROM session_message WHERE session_id = ?1 AND type = 'assistant' ORDER BY seq",
+        "SELECT id, data FROM session_message \
+         WHERE session_id = ?1 AND type = 'assistant' ORDER BY seq",
     ) else {
         return out;
     };
-    let Ok(rows) = stmt.query_map(params![session_id], |row| row.get::<_, String>(0)) else {
+    let Ok(rows) = stmt.query_map(params![session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
         return out;
     };
-    for raw in rows.flatten() {
-        for item in content_items(&raw) {
-            if item.get("type").and_then(Value::as_str) == Some("tool") {
-                out.push(item);
-            }
-        }
+    for (id, raw) in rows.flatten() {
+        out.extend(message_items(db, &id, &raw).into_iter().filter(is_tool));
     }
     out
+}
+
+fn is_tool(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("tool")
 }
 
 /// How many times this session was compacted.
@@ -292,13 +294,13 @@ pub fn for_each_message(path: &Path, session_id: &str, mut f: impl FnMut(&Value,
     });
 }
 
-/// [`for_each_message`] for an OpenCode 2 database, where a message carries its
-/// parts inline under `data.content[]` rather than in a `part` table.
+/// [`for_each_message`] for an OpenCode 2 database, whose parts are read by
+/// [`message_items`] rather than from a `part` table.
 ///
 /// Each row is reshaped into the `(message, parts)` the sink already reads: the
 /// `type` column becomes the `role` the sink keys on, a user turn's inline
 /// `text` becomes a text part, a `compaction` row becomes the one marker part,
-/// and each assistant `content` item is passed through — tool items reshaped by
+/// and each assistant item is passed through — tool items reshaped by
 /// [`v2_sink_part`] so the sink's `opencode_call` finds `tool`, `input`,
 /// `output` and `error` where it expects them.
 fn for_each_message_v2(
@@ -307,7 +309,7 @@ fn for_each_message_v2(
     f: &mut impl FnMut(&Value, i64, &[Value]),
 ) {
     let Ok(mut stmt) = db.prepare(
-        "SELECT type, time_created, data FROM session_message \
+        "SELECT type, time_created, data, id FROM session_message \
          WHERE session_id = ?1 ORDER BY seq",
     ) else {
         return;
@@ -316,10 +318,11 @@ fn for_each_message_v2(
         return;
     };
     while let Ok(Some(row)) = rows.next() {
-        let (Ok(kind), Ok(created), Ok(raw)) = (
+        let (Ok(kind), Ok(created), Ok(raw), Ok(id)) = (
             row.get::<_, String>(0),
             row.get::<_, i64>(1),
             row.get::<_, String>(2),
+            row.get::<_, String>(3),
         ) else {
             continue;
         };
@@ -333,7 +336,10 @@ fn for_each_message_v2(
             obj.insert("role".into(), Value::from(role));
         }
         let parts: Vec<Value> = match kind.as_str() {
-            "assistant" => content_items(&raw).iter().map(v2_sink_part).collect(),
+            "assistant" => message_items(db, &id, &raw)
+                .iter()
+                .map(v2_sink_part)
+                .collect(),
             "user" => message
                 .get("text")
                 .and_then(Value::as_str)
@@ -349,7 +355,7 @@ fn for_each_message_v2(
     }
 }
 
-/// Reshape one OpenCode 2 `content[]` item into the part shape the conversation
+/// Reshape one OpenCode 2 message item into the part shape the conversation
 /// sink's `opencode_call` reads. Text and reasoning items already match; a tool
 /// item's `name`/`state.content`/`state.error.message` are moved to the
 /// `tool`/`state.output`/`state.error` the sink looks for.
@@ -390,14 +396,17 @@ fn v2_sink_part(item: &Value) -> Value {
 /// empty result — hence trying each in turn.
 pub fn scan_session(path: &Path, session_id: &str, mut feed: impl FnMut(&str) -> bool) -> bool {
     with_db(path, |db| {
-        // 2.x keeps a message's text and tool calls inline in its own `data`,
-        // so the one `session_message` table carries everything to search.
+        // 2.x keeps a message's text and tool calls inline in its own `data`
+        // or, since 2.4, in `session_part`. One session can hold both.
         let queries: &[&str] = match schema(db) {
             Schema::V1 => &[
                 "SELECT data FROM part WHERE session_id = ?1 ORDER BY id",
                 "SELECT data FROM message WHERE session_id = ?1 ORDER BY time_created, id",
             ],
-            Schema::V2 => &["SELECT data FROM session_message WHERE session_id = ?1 ORDER BY seq"],
+            Schema::V2 => &[
+                "SELECT data FROM session_message WHERE session_id = ?1 ORDER BY seq",
+                "SELECT data FROM session_part WHERE session_id = ?1 ORDER BY message_id, ordinal",
+            ],
         };
         for sql in queries {
             let Ok(mut stmt) = db.prepare(sql) else {
@@ -450,6 +459,39 @@ pub fn list_sessions() -> Vec<Session> {
     let mut seen = HashSet::new();
     sessions.retain(|s| seen.insert(s.session_id.clone()));
     sessions
+}
+
+/// The models recent sessions ran, newest first, as the `provider/model`
+/// OpenCode's own `--model` takes. A [`Session`] has only the id, which is what
+/// a model is priced by.
+pub fn models_used() -> Vec<String> {
+    if crate::under_test() {
+        return Vec::new();
+    }
+    found::database_paths()
+        .iter()
+        .filter_map(|path| with_db(path, models_in))
+        .flatten()
+        .collect()
+}
+
+fn models_in(db: &Connection) -> Vec<String> {
+    let Ok(mut stmt) = db.prepare(&format!(
+        "SELECT model FROM {} WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 200",
+        session_table(schema(db))
+    )) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter_map(|raw| {
+            let model: Value = serde_json::from_str(&raw).ok()?;
+            let part = |key| model.get(key).and_then(Value::as_str);
+            Some(format!("{}/{}", part("providerID")?, part("id")?))
+        })
+        .collect()
 }
 
 fn assistant_usage(
@@ -575,7 +617,8 @@ fn record_tool(
             }
         }
         "skill" => {
-            if let Some(skill) = arg("name") {
+            // 1.x names it in `name`, 2.x in `id`.
+            if let Some(skill) = arg("name").or_else(|| arg("id")) {
                 *m.skills.entry(skill.to_string()).or_insert(0) += 1;
                 m.skill_count += 1;
             }
@@ -872,21 +915,17 @@ fn fold_subagents(
             data.record_cost(&dt, &model, cost);
         }
 
-        let tool_count_sql = match schema {
-            Schema::V1 => {
-                "SELECT count(*) FROM part WHERE session_id = ?1 \
-                 AND json_extract(data, '$.type') = 'tool'"
-            }
-            Schema::V2 => {
-                // `json_valid` guards `json_each`, which errors on a malformed row.
-                "SELECT count(*) FROM session_message m, json_each(m.data, '$.content') c \
-                 WHERE m.session_id = ?1 AND json_valid(m.data) \
-                 AND json_extract(c.value, '$.type') = 'tool'"
-            }
+        let tool_count = match schema {
+            Schema::V1 => db
+                .query_row(
+                    "SELECT count(*) FROM part WHERE session_id = ?1 \
+                     AND json_extract(data, '$.type') = 'tool'",
+                    params![id],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap_or(0),
+            Schema::V2 => v2_tool_items(db, &id).len() as u64,
         };
-        let tool_count = db
-            .query_row(tool_count_sql, params![id], |row| row.get::<_, u64>(0))
-            .unwrap_or(0);
 
         data.subagents.push(Subagent {
             agent_id: id,
@@ -1010,28 +1049,22 @@ pub fn extract_last_tool(session: &Session) -> String {
 
 fn last_tool(db: &Connection, session_id: &str) -> String {
     if schema(db) == Schema::V2 {
-        // The tools are inline in the assistant content; take the newest
-        // message that holds one and the last tool item within it.
-        let raw: Option<String> = db
-            .query_row(
-                "SELECT data FROM session_message WHERE session_id = ?1 AND type = 'assistant' \
-                 AND data LIKE '%\"type\":\"tool\"%' ORDER BY seq DESC LIMIT 1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        return raw
-            .map(|raw| content_items(&raw))
-            .and_then(|items| {
-                items
-                    .iter()
-                    .rev()
-                    .find(|i| i.get("type").and_then(Value::as_str) == Some("tool"))
-                    .and_then(|i| i.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-            })
+        // Newest message first, stopping at the first that holds a tool.
+        let Ok(mut stmt) = db.prepare(
+            "SELECT id, data FROM session_message \
+             WHERE session_id = ?1 AND type = 'assistant' ORDER BY seq DESC",
+        ) else {
+            return String::new();
+        };
+        let Ok(rows) = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return String::new();
+        };
+        return rows
+            .flatten()
+            .find_map(|(id, raw)| message_items(db, &id, &raw).into_iter().rfind(is_tool))
+            .and_then(|item| item.get("name").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
     }
     db.query_row(
@@ -1280,6 +1313,142 @@ mod tests {
         });
         assert_eq!(roles, ["user", "assistant", "system"]);
 
+        close_databases();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Since 2.4 a message's items are `session_part` rows and its `content` is
+    /// empty, while the messages from before the upgrade stay inline — so one
+    /// session holds both, and every reader has to see both. Rows shaped as
+    /// 2.5.1 writes them.
+    #[test]
+    fn opencode_two_parts_are_read_from_their_own_table_too() {
+        let path = temp_db("v2-parts");
+        let db = open_v2(&path);
+        db.execute_batch(
+            "CREATE TABLE session_part (
+                message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+             );
+             INSERT INTO session_v2 (id, parent_id, directory, title, model, time_created, time_updated)
+             VALUES ('ses_p', NULL, '/work', 't', '{\"id\":\"m\",\"providerID\":\"prov\"}', 1, 2),
+                    ('ses_c', 'ses_p', '/work', 'sub', NULL, 1, 1);",
+        )
+        .unwrap();
+        let message = |id: &str, session: &str, kind: &str, seq: i64, data: &str| {
+            db.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?5)",
+                params![id, session, kind, seq, data],
+            )
+            .unwrap();
+        };
+        let part = |message: &str, session: &str, ordinal: i64, at: i64, data: &str| {
+            let kind = serde_json::from_str::<Value>(data).unwrap()["type"].to_string();
+            db.execute(
+                "INSERT INTO session_part VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5, ?6)",
+                params![message, session, ordinal, kind, at, data],
+            )
+            .unwrap();
+        };
+        message(
+            "m1",
+            "ses_p",
+            "assistant",
+            1,
+            r#"{"content":[{"type":"tool","id":"c1","name":"read","state":{"status":"completed","input":{"path":"a.rs"}}}]}"#,
+        );
+        message("m2", "ses_p", "assistant", 2, r#"{"content":[]}"#);
+        // Written out of order: `ordinal` is the order.
+        part(
+            "m2",
+            "ses_p",
+            1,
+            500,
+            r#"{"type":"tool","id":"c2","name":"edit","executed":false,"state":{"status":"completed","input":{"path":"src/b.rs","oldString":"x","newString":"y\nz"},"content":[{"type":"text","text":"edited"}]},"time":{"created":10,"ran":12,"completed":20}}"#,
+        );
+        part(
+            "m2",
+            "ses_p",
+            0,
+            400,
+            r#"{"type":"text","text":"the needle"}"#,
+        );
+        message("m3", "ses_c", "assistant", 1, r#"{"content":[]}"#);
+        part(
+            "m3",
+            "ses_c",
+            0,
+            5,
+            r#"{"type":"tool","id":"c3","name":"shell","state":{"status":"completed","input":{"command":"ls"}}}"#,
+        );
+
+        let data = extract(&path, "ses_p");
+        assert_eq!(data.metrics.tool_count, 2);
+        let edit = &data.metrics.tool_details["edit"][0];
+        assert_eq!((edit.d.as_str(), edit.dur_ms), ("src/b.rs", Some(10)));
+        assert_eq!(
+            edit.delta.as_ref().map(|d| (d.added, d.removed)),
+            Some((2, 1))
+        );
+        assert_eq!(data.subagents[0].tool_count, 1);
+
+        let listed = with_db(&path, |db| sessions_in(db, &path)).unwrap();
+        assert_eq!(listed.len(), 1);
+        // The part's stamp, which is later than its message's.
+        assert_eq!(listed[0].last_active, util::ms_to_rfc3339(500));
+        let session = Session::from_found(listed.into_iter().next().unwrap());
+        assert_eq!(extract_last_tool(&session), "edit");
+
+        let mut kinds = Vec::new();
+        for_each_message(&path, "ses_p", |_, _, parts| {
+            kinds.extend(
+                parts
+                    .iter()
+                    .map(|p| p["type"].as_str().unwrap().to_string()),
+            );
+        });
+        assert_eq!(kinds, ["tool", "text", "tool"]);
+        assert!(scan_session(&path, "ses_p", |raw| raw.contains("the needle")));
+        assert_eq!(with_db(&path, models_in).unwrap(), ["prov/m"]);
+
+        // A question held in a part, then a turn that ended on a provider's
+        // refusal: its `idle` row comes last and is where the error is.
+        assert_eq!(
+            extract_activity_state(&path, "ses_p"),
+            ActivityState::Working
+        );
+        part(
+            "m2",
+            "ses_p",
+            2,
+            600,
+            r#"{"type":"tool","id":"c4","name":"question","state":{"status":"running"}}"#,
+        );
+        assert_eq!(
+            extract_activity_state(&path, "ses_p"),
+            ActivityState::WaitingForInput
+        );
+        message("m4", "ses_p", "idle", 3, r#"{"outcome":"succeeded"}"#);
+        assert_eq!(
+            extract_activity_state(&path, "ses_p"),
+            ActivityState::Working
+        );
+        message(
+            "m5",
+            "ses_p",
+            "idle",
+            4,
+            r#"{"outcome":"failed","error":{"type":"provider.quota","message":"out of credit"}}"#,
+        );
+        assert_eq!(
+            extract_activity_state(&path, "ses_p"),
+            ActivityState::ApiError
+        );
+
+        drop(db);
         close_databases();
         std::fs::remove_file(path).unwrap();
     }

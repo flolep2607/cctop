@@ -96,6 +96,14 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(hook::yolo_hook(&argv[2..]));
     }
 
+    // `cctop agy-yolo-hook`, the same for the Antigravity CLI, whose hooks take
+    // a different answer on a different event — see `hook::agy_yolo_hook`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("agy-yolo-hook")) {
+        std::panic::set_hook(Box::new(|_| std::process::exit(0)));
+        let argv: Vec<String> = std::env::args().collect();
+        std::process::exit(hook::agy_yolo_hook(&argv[2..]));
+    }
+
     // The parts of `cctop sandbox` that the agent runs, as often as `hook` and
     // for the same reason answered before anything is set up: `--sandbox-exec`
     // is every Claude Bash call (and every hook, which it hands straight to
@@ -427,12 +435,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     if args.install_alias || args.remove_alias {
-        let changed = if args.install_alias {
+        let edited = if args.install_alias {
             alias::install()
         } else {
             alias::remove()
         };
-        match changed.as_slice() {
+        match edited.changed.as_slice() {
+            [] if !edited.failed.is_empty() => {}
             [] => eprintln!("No shell startup file needed changing."),
             files => {
                 for f in files {
@@ -440,6 +449,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 eprintln!("Restart your shell, or source the file, to pick it up.");
             }
+        }
+        if !edited.failed.is_empty() {
+            anyhow::bail!("{}", edited.failed.join("\n"));
         }
         return Ok(());
     }
@@ -644,7 +656,7 @@ fn serve_for_dashboard(request: ui::ServeRequest) -> anyhow::Result<ui::Served> 
         }
         false => None,
     };
-    let serving = serve::start(serve::Options {
+    let mut serving = serve::start(serve::Options {
         tunnel: request.tunnel,
         tokens,
         plan: request.plan,
@@ -662,6 +674,7 @@ fn serve_for_dashboard(request: ui::ServeRequest) -> anyhow::Result<ui::Served> 
         tunnel_fallback: serving.tunnel_fallback.clone(),
         readonly: serving.readonly.clone(),
         actions: serving.actions,
+        news: std::mem::replace(&mut serving.news, std::sync::mpsc::channel().1),
         // The server moves in with the closure, so dropping what the dashboard
         // holds stops it.
         publish: Box::new(move |sessions, quota, provider_status| {

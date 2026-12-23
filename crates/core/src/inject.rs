@@ -192,7 +192,7 @@ fn deliver(pid: u32, input: Input) -> Result<(), String> {
 
 /// Hand the line to the `cctop run` shim that owns this agent's pty.
 fn shim_send(pid: u32, input: Input) -> Option<Result<(), String>> {
-    let path = crate::shim::socket_path(pid)?;
+    let path = crate::shim::serving(pid)?;
     // A stale socket file from a crashed shim refuses connections, which is
     // indistinguishable from "no shim" and correctly falls through.
     let mut stream = std::os::unix::net::UnixStream::connect(path).ok()?;

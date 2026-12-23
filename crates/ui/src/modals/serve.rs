@@ -127,10 +127,14 @@ pub(crate) fn draw_serve(frame: &mut Frame, area: Rect, app: &App, layout: &mut 
     }
     if let Some(error) = &app.serve_error {
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            format!(" {}", cctop_core::util::truncate(error, 58)),
-            Style::default().fg(theme::colors().cost_high),
-        )));
+        // Wrapped, since what to do about it comes last; and only so far,
+        // since it can quote a page of HTML.
+        for row in cctop_core::util::wrap(error, 58).into_iter().take(5) {
+            lines.push(Line::from(Span::styled(
+                format!(" {row}"),
+                Style::default().fg(theme::colors().cost_high),
+            )));
+        }
     }
     let tunnelled = app.serving.as_ref().is_some_and(|s| s.public.is_some());
     lines.push(Line::default());

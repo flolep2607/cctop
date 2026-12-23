@@ -71,6 +71,20 @@ use std::pin::Pin;
 pub use error::Error;
 pub use routes::Routes;
 
+/// The cryptography every TLS connection cctop makes itself is built on: ring.
+///
+/// rustls has deprecated its ring provider since 0.23.48, for having no
+/// post-quantum key exchange. It is kept because the replacement, aws-lc-rs, is
+/// a large C and assembly build that both musl releases would have to
+/// cross-compile, and because ring stays in the tree regardless: core checks
+/// signatures and draws its nonces with it. The one `allow` is here, so moving
+/// to another provider is a change to this function and the `ureq` requirement
+/// in the workspace manifest.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A boxed future, so [`Provider`] stays usable as a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -92,6 +106,10 @@ pub trait Provider: Send + Sync {
 
 /// What a provider keeps running behind a [`Tunnel`].
 pub trait Live: Send {
+    /// Whether the tunnel can still carry a request, now or once a lost
+    /// connection is back. False only when it has given up for good.
+    fn alive(&self) -> bool;
+
     /// Stop carrying requests and tell the edge, waiting for it no longer than
     /// the provider thinks reasonable.
     ///
@@ -135,6 +153,12 @@ impl Tunnel {
         &self.routes
     }
 
+    /// Whether the tunnel is still up or trying to be: false once the edge
+    /// has refused it for good, and its URL will not answer again.
+    pub fn alive(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.alive())
+    }
+
     /// Unregister and wait for it.
     pub async fn shutdown(mut self) {
         if let Some(live) = self.live.take() {
@@ -145,9 +169,10 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        // Dropping without `shutdown` still unregisters: the provider's tasks
-        // see their signal and wind down on their own runtime, which is the
-        // one thing a synchronous drop cannot wait for.
+        // Dropping without `shutdown` signals the provider's tasks, which
+        // unregister on their own runtime — if it lives long enough to run
+        // them. A caller about to drop that runtime has to `shutdown` first,
+        // or the edge goes on routing here until it times the connection out.
         if let Some(live) = self.live.take() {
             drop(live.shutdown());
         }

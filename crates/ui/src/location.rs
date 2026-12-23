@@ -51,7 +51,8 @@ pub struct HostState {
     /// The repository scan's answer, once; `None` until it lands. Asked once
     /// per host per run — it walks the home directory there.
     pub repos: Option<Vec<String>>,
-    /// The agents installed on the host, once; `None` until it lands. What the
+    /// The agents installed on the host; `None` until it has said, which a
+    /// scan that failed has not. What the
     /// launcher offers as startable *there*, and what decides whether a
     /// remote launch is the host's own agent or this machine's, sandboxed.
     pub agents: Option<Vec<String>>,
@@ -143,10 +144,19 @@ impl RemoteTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
     Connect(String),
-    List { host: String, dir: String },
+    List {
+        host: String,
+        dir: String,
+    },
     Repos(String),
     Agents(String),
-    Check { host: String, path: String },
+    /// Which agents a sibling has: asked of it as an ssh host is, though
+    /// through its tunnel.
+    PeerAgents(String),
+    Check {
+        host: String,
+        path: String,
+    },
 }
 
 /// What it found.
@@ -168,6 +178,10 @@ pub enum Answer {
     Agents {
         host: String,
         result: Result<Vec<String>, String>,
+    },
+    PeerAgents {
+        host: String,
+        result: Result<cctop_core::peer::Agents, String>,
     },
     Checked {
         host: String,
@@ -201,6 +215,13 @@ pub fn answer(
         Ask::Agents(host) => {
             let result = remote_fs::agents(runner, &host);
             Answer::Agents { host, result }
+        }
+        Ask::PeerAgents(host) => {
+            let result = match cctop_core::peer::find(&host) {
+                Some(peer) => peer.ask_agents(),
+                None => Err("it is not on the account now".to_string()),
+            };
+            Answer::PeerAgents { host, result }
         }
         Ask::Check { host, path } => {
             let result = remote_fs::check(runner, &host, &path);
@@ -320,7 +341,8 @@ const HOSTS_SHOWN: usize = 2;
 
 impl App {
     /// Start connecting to `host` unless that has begun already — or retry it,
-    /// when `retry` and it was offline.
+    /// when `retry` and it was offline. A host that is connected and has not
+    /// said which agents it has is asked that again.
     pub(super) fn preconnect(&mut self, host: &str, retry: bool) {
         let fresh = match self.ssh_states.get(host) {
             None => true,
@@ -332,6 +354,48 @@ impl App {
             let _ = self
                 .tx
                 .send(worker::Request::Location(Ask::Connect(host.to_string())));
+        } else if retry
+            && let Some(state) = self.ssh_states.get(host)
+            && matches!(state.conn, Conn::Ready { .. })
+            && state.agents.is_none()
+        {
+            let _ = self
+                .tx
+                .send(worker::Request::Location(Ask::Agents(host.to_string())));
+        }
+    }
+
+    /// Ask the sibling `host` which agents it has, every time the launcher is
+    /// aimed at it: what is installed there is its own to say, as the web
+    /// launcher has it. What it said last stands until it answers.
+    pub(super) fn ask_peer_agents(&mut self, host: &str) {
+        self.peer_agents.entry(host.to_string()).or_default();
+        let _ = self
+            .tx
+            .send(worker::Request::Location(Ask::PeerAgents(host.to_string())));
+    }
+
+    /// Why the sibling `host` would start nothing, when it has said so.
+    pub(super) fn peer_refuses(&self, host: &str) -> Option<String> {
+        match self.peer_agents.get(host) {
+            Some(Some(Ok(there))) if !there.actions => {
+                Some(format!("{host} serves with actions off: it starts nothing"))
+            }
+            _ => None,
+        }
+    }
+
+    /// The line under the launcher's list while the agents on it are this
+    /// machine's though the launch is a sibling's. `true` marks a warning.
+    pub fn peer_note(&self) -> Option<(String, bool)> {
+        let host = &self.launch_remote.as_ref().filter(|t| t.peer)?.host;
+        match self.peer_agents.get(host)? {
+            None => Some((format!("asking {host} which agents it has…"), false)),
+            Some(Err(why)) => Some((
+                format!("{host} didn't say; these are this machine's ({why})"),
+                true,
+            )),
+            Some(Ok(_)) => None,
         }
     }
 
@@ -443,6 +507,9 @@ impl App {
     /// suggestions if the field is open and nothing in it is highlighted —
     /// the same rule [`App::got_repos`] keeps, so a highlight never moves.
     pub(super) fn got_location(&mut self, answer: Answer) {
+        // Only while the launcher is up: closed, nobody is waiting any more.
+        let waiting =
+            (self.mode == Mode::Launch && self.recent_wait.is_some()).then(|| answer.clone());
         match answer {
             Answer::Connected { host, result } => {
                 let Some(state) = self.ssh_states.get_mut(&host) else {
@@ -450,6 +517,7 @@ impl App {
                 };
                 match result {
                     Ok(home) => {
+                        let first = !matches!(state.conn, Conn::Ready { .. });
                         state.conn = Conn::Ready { home };
                         if state.repos.is_none() {
                             state.repos = Some(Vec::new());
@@ -457,8 +525,7 @@ impl App {
                                 .tx
                                 .send(worker::Request::Location(Ask::Repos(host.clone())));
                         }
-                        if state.agents.is_none() {
-                            state.agents = Some(Vec::new());
+                        if first {
                             let _ = self
                                 .tx
                                 .send(worker::Request::Location(Ask::Agents(host.clone())));
@@ -483,11 +550,14 @@ impl App {
                 }
             }
             Answer::Agents { host, result } => {
-                if let Some(state) = self.ssh_states.get_mut(&host) {
+                if let Some(state) = self.ssh_states.get_mut(&host)
+                    && let Ok(agents) = result
+                {
                     // A failure is "nothing known", not "nothing there": the
                     // launcher then offers what this machine has and sandboxes
-                    // it, which is what it did before it could ask.
-                    state.agents = Some(result.unwrap_or_default());
+                    // it, which is what it did before it could ask — and asks
+                    // again the next time it opens.
+                    state.agents = Some(agents);
                 }
                 // The list the launcher was opened with is now out of date:
                 // the host has agents this machine does not, or lacks ones it
@@ -501,6 +571,19 @@ impl App {
                     self.refresh_launch_offer(false);
                 }
             }
+            Answer::PeerAgents { host, result } => {
+                self.peer_agents.insert(host, Some(result));
+                if self.mode == Mode::Launch {
+                    let on = |app: &App| Some(app.launch_offer.get(app.launch_cursor)?.label());
+                    let was = on(self);
+                    self.refresh_launch_offer(false);
+                    // The list can shrink here, as an ssh host's never does.
+                    // Said, or Enter would start whatever moved up.
+                    if let Some(gone) = was.filter(|was| on(self).as_ref() != Some(was)) {
+                        self.set_status(format!("{gone} is not on that machine"));
+                    }
+                }
+            }
             Answer::Checked { host, path, result } => {
                 if self.launch_cwd_checking.as_ref() == Some(&(host.clone(), path.clone())) {
                     self.launch_cwd_checking = None;
@@ -512,6 +595,9 @@ impl App {
         }
         if self.mode == Mode::LaunchCwd && self.launch_cwd_pick.is_none() {
             self.launch_cwd_suggest();
+        }
+        if let Some(answer) = waiting {
+            self.recent_answered(&answer);
         }
         self.needs_redraw = true;
     }
@@ -610,6 +696,9 @@ impl App {
     }
 
     fn take_remote(&mut self, target: RemoteTarget) {
+        if target.peer {
+            self.ask_peer_agents(&target.host);
+        }
         self.launch_remote = Some(target);
         self.launch_cwd_bad = false;
         self.launch_cwd_why = None;
@@ -706,16 +795,20 @@ impl App {
     /// Why the launcher row `choice` cannot start in the remote location, or
     /// `None` if it can — or if the location is this machine.
     pub fn launch_blocked(&self, choice: &tabs::Choice) -> Option<String> {
+        // It has a place of its own, wherever the launcher is aimed.
+        if let tabs::Choice::Recent(row) = choice {
+            return row.gone.clone();
+        }
         let target = self.launch_remote.as_ref()?;
         match choice {
             // Reattaching lands wherever that agent already is.
-            tabs::Choice::Waiting(_) => None,
+            tabs::Choice::Waiting(_) | tabs::Choice::Recent(_) => None,
             tabs::Choice::Handoff(_) => Some("a handoff starts on this machine".to_string()),
             // A sibling starts the agents cctop knows and its own login shell
             // ([`peer_agent`]). The shell needs no more than an agent does: the
             // same link may start `claude --dangerously-skip-permissions`
             // there, which is a shell already.
-            tabs::Choice::Start(_) if target.peer => None,
+            tabs::Choice::Start(_) if target.peer => self.peer_refuses(&target.host),
             // Asked of the same function that starts it, so a row cannot be
             // offered as usable and then refused on Enter.
             tabs::Choice::Start(argv) => self.remote_argv(argv, target).err(),
@@ -734,6 +827,18 @@ impl App {
         &self,
         argv: &[String],
         target: &RemoteTarget,
+    ) -> Result<(String, Vec<String>), String> {
+        let profile =
+            Self::profile_provider(&[agent_of(argv)]).and_then(|p| self.chosen_profile(p));
+        self.remote_argv_as(argv, target, profile)
+    }
+
+    /// [`App::remote_argv`], under `profile`.
+    fn remote_argv_as(
+        &self,
+        argv: &[String],
+        target: &RemoteTarget,
+        profile: Option<&cctop_core::config::Profile>,
     ) -> Result<(String, Vec<String>), String> {
         let agent = agent_of(argv);
         let reach = reach_of(argv);
@@ -773,13 +878,11 @@ impl App {
         argv.extend(self.options_for(&agent).options.flags(&agent)?);
         // The account `p` picked, carried the way a local launch carries it:
         // as the environment the sandbox, and so the agent it starts,
-        // inherits. Over ssh it is `env` on the host's line, which is the same
-        // thing said there.
-        let argv = match Self::profile_provider(std::slice::from_ref(&agent))
-            .and_then(|p| self.chosen_profile(p))
-        {
-            Some(profile) => cctop_core::config::argv_under_profile(argv, profile),
-            None => argv,
+        // inherits. Not to the host's own agent: an account is a directory or
+        // a token of this machine's, and the host has neither.
+        let argv = match profile {
+            Some(profile) if !native => cctop_core::config::argv_under_profile(argv, profile),
+            _ => argv,
         };
         Ok(match native {
             true => (
@@ -818,6 +921,7 @@ impl App {
         if target.peer {
             return self.launch_on_peer(argv, target, options);
         }
+        let bare = argv;
         let (agent, argv) = match self.remote_argv(argv, target) {
             Ok(planned) => planned,
             Err(why) => {
@@ -838,8 +942,22 @@ impl App {
         pane.label = label.clone();
         // A shell is ssh, and a sandbox's files are on the host over ssh.
         pane.transport = Some(cctop_core::reach::Transport::Ssh);
-        if let Some(provider) = Self::profile_provider(std::slice::from_ref(&agent)) {
-            pane.profile = self.chosen_profile(provider).map(|p| p.name.clone());
+        let record = self.launch_record(bare, None);
+        self.launched(record, pane.pid, pane.rmux.clone());
+        let picked = Self::profile_provider(std::slice::from_ref(&agent))
+            .and_then(|provider| self.chosen_profile(provider));
+        // The host's own agent has the host's own login, whatever was picked;
+        // said only when the pick would have changed something.
+        let mut login = String::new();
+        match self.remote_has(&host, &agent) {
+            false => pane.profile = picked.map(|p| p.name.clone()),
+            true if picked.is_some_and(|p| {
+                !cctop_core::config::argv_under_profile(Vec::new(), p).is_empty()
+            }) =>
+            {
+                login = format!(" with {host}'s own login");
+            }
+            true => {}
         }
         let kept = match pane.outlives_cctop() {
             true => " — it will outlive cctop",
@@ -855,7 +973,10 @@ impl App {
                 self.go_to_tab(self.tabs.len());
             }
         }
-        self.set_status(format!("Started {label} in {}{kept}", target.spelled()));
+        self.set_status(format!(
+            "Started {label} in {}{login}{kept}",
+            target.spelled()
+        ));
     }
 
     /// Start the launcher's pick on a sibling: a tab here running this
@@ -873,6 +994,7 @@ impl App {
         target: &RemoteTarget,
         options: cctop_core::launch_opts::Options,
     ) {
+        let bare = argv;
         let agent = peer_agent(argv);
         let exe = cctop_core::mux::own_exe();
         let account = Self::profile_provider(std::slice::from_ref(&agent))
@@ -902,6 +1024,8 @@ impl App {
         let label = remote_label(&agent, host);
         pane.label = label.clone();
         pane.transport = Some(cctop_core::reach::Transport::Peer);
+        let record = self.launch_record(bare, None);
+        self.launched(record, pane.pid, pane.rmux.clone());
         match self.launch_into {
             LaunchInto::Split { stacked } => {
                 let Some(tab) = self.active_tab() else { return };
@@ -1024,6 +1148,27 @@ mod tests {
         assert!(line.contains("claude"), "{line}");
         assert!(!line.contains("sandbox"), "sandboxed anyway: {line}");
 
+        // An account is this machine's: it goes with the agent that runs here
+        // and not with the one that runs there.
+        let work = cctop_core::config::Profile {
+            provider: Provider::Claude,
+            name: "work".into(),
+            dir: "/home/me/.claude-work".into(),
+            source: cctop_core::config::AccountSource::Directory,
+        };
+        let (_, argv) = app
+            .remote_argv_as(&claude, &devbox, Some(&work))
+            .expect("native");
+        assert!(!argv.last().expect("line").contains("claude-work"));
+        told_agents(&mut app, &[]);
+        let (_, argv) = app
+            .remote_argv_as(&claude, &devbox, Some(&work))
+            .expect("sandbox");
+        assert!(
+            argv.iter().any(|w| w.ends_with("/.claude-work")),
+            "{argv:?}"
+        );
+
         // An agent with no way to redirect its own shell is only usable there,
         // and says so when it is not.
         let devin = vec!["devin".to_string()];
@@ -1084,6 +1229,18 @@ mod tests {
         }
     }
 
+    /// A scan that failed leaves the host unknown rather than empty.
+    #[test]
+    fn a_failed_agent_scan_is_not_a_host_without_agents() {
+        let mut app = app_with_requests().0;
+        app.preconnect("box", false);
+        app.got_location(Answer::Agents {
+            host: "box".into(),
+            result: Err("timed out".into()),
+        });
+        assert!(!app.remote_agents_known("box"));
+    }
+
     fn told_agents(app: &mut App, agents: &[&str]) {
         app.ssh_states.insert(
             "devbox".into(),
@@ -1108,7 +1265,7 @@ mod tests {
             reach_of(&argv("/home/x/.opencode/bin/opencode")),
             Reach::Sandbox("opencode".into())
         );
-        for agent in ["codex", "devin", "pi", "agy"] {
+        for agent in ["codex", "devin", "pi", "agy", "cursor-agent"] {
             assert_eq!(
                 reach_of(&argv(agent)),
                 Reach::No(format!("{agent} can't run commands on a remote host yet"))
@@ -1319,6 +1476,86 @@ mod tests {
         );
     }
 
+    /// One listing that timed out is not the directory's answer for the run:
+    /// opening the field again asks again.
+    #[test]
+    fn a_failed_listing_is_asked_again_when_the_field_reopens() {
+        let (mut app, rx) = app_with_requests();
+        told_agents(&mut app, &[]);
+        let dirs = |app: &mut App, dir: Dir| {
+            let state = app.ssh_states.get_mut("devbox").unwrap();
+            state.dirs.insert("~/src".into(), dir);
+        };
+        for broken in [Dir::Failed("timed out".into()), Dir::Missing] {
+            dirs(&mut app, broken);
+            app.edit_launch_cwd();
+            app.launch_cwd_input.set("devbox:~/src/".to_string());
+            app.launch_cwd_edited();
+            assert!(
+                rx.try_iter().any(|r| matches!(
+                    r,
+                    worker::Request::Location(Ask::List { dir, .. }) if dir == "~/src"
+                )),
+                "the directory was not asked about again"
+            );
+        }
+    }
+
+    /// `t` on a `--host` row asks the host which agents it has, though it was
+    /// never typed in the field, and starts its own. A lookup that failed is
+    /// neither "it has none" nor the last word.
+    #[test]
+    fn a_launch_from_a_hosts_row_asks_it_what_it_has() {
+        let (mut app, rx) = app_with_requests();
+        app.remote_hosts = vec![cctop_core::fleet::Host::parse("devbox").unwrap()];
+        let mut row = crate::tests::session("away", true, "~/api");
+        row.remote = Some(cctop_core::session::Remote {
+            host: "devbox".into(),
+            ..Default::default()
+        });
+        app.sessions = vec![row];
+        app.refilter();
+        let asks = |rx: &Receiver<worker::Request>| -> Vec<Ask> {
+            rx.try_iter()
+                .filter_map(|r| match r {
+                    worker::Request::Location(ask) => Some(ask),
+                    _ => None,
+                })
+                .collect()
+        };
+        let agents = |asks: &[Ask]| {
+            asks.iter()
+                .any(|a| matches!(a, Ask::Agents(h) if h == "devbox"))
+        };
+
+        app.launch_prompt(LaunchInto::Tab);
+        assert!(matches!(&asks(&rx)[..], [Ask::Connect(h)] if h == "devbox"));
+        app.got_location(Answer::Connected {
+            host: "devbox".into(),
+            result: Ok("/home/me".into()),
+        });
+        assert!(agents(&asks(&rx)));
+        let codex = tabs::Choice::Start(vec!["codex".into()]);
+        let unsure = app.launch_blocked(&codex).expect("nothing known yet");
+        assert!(!unsure.contains("not on devbox"), "{unsure}");
+
+        app.got_location(Answer::Agents {
+            host: "devbox".into(),
+            result: Err("timed out".into()),
+        });
+        assert!(!app.remote_agents_known("devbox"));
+        app.launch_prompt(LaunchInto::Tab);
+        assert!(agents(&asks(&rx)), "a failed lookup is asked again");
+
+        app.got_location(Answer::Agents {
+            host: "devbox".into(),
+            result: Ok(vec!["codex".into()]),
+        });
+        assert_eq!(app.launch_blocked(&codex), None);
+        app.launch_prompt(LaunchInto::Tab);
+        assert!(asks(&rx).is_empty(), "a known host is not asked again");
+    }
+
     /// A host that would need a prompt goes offline with the reason, the TUI
     /// never waits on it, and Enter still takes the location for the tab to
     /// check. Reopening the field tries again.
@@ -1370,6 +1607,12 @@ mod tests {
             result: Ok("/home/x".into()),
         };
         app.got_location(connected());
+        // Not answered is not "none": the launcher must not say so.
+        assert!(!app.remote_agents_known("box"));
+        app.got_location(Answer::Agents {
+            host: "box".into(),
+            result: Ok(vec!["codex".into()]),
+        });
         app.got_location(connected());
         let asks: Vec<Ask> = rx
             .try_iter()
@@ -1492,6 +1735,68 @@ mod tests {
         app.on_key(crate::tests::key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::LaunchCwd);
         assert!(app.launch_cwd_why.is_some());
+    }
+
+    /// The launcher aimed at a sibling asks it what it has and offers that
+    /// and its shell, nothing of this machine's; one that does not say leaves
+    /// this machine's list up, with a line saying whose it is; and one with
+    /// actions off is offered but starts nothing.
+    #[test]
+    fn a_sibling_is_offered_its_own_agents_only() {
+        let (mut app, rx) = app_with_requests();
+        app.mode = Mode::Launch;
+        app.take_remote(RemoteTarget {
+            host: "desk".into(),
+            path: "/srv/api".into(),
+            resolved: None,
+            facts: None,
+            problem: None,
+            unchecked: None,
+            peer: true,
+        });
+        assert!(
+            rx.try_iter()
+                .any(|r| matches!(r, worker::Request::Location(Ask::PeerAgents(h)) if h == "desk"))
+        );
+        assert!(app.peer_note().unwrap().0.contains("asking desk"));
+        let said = |names: &[&str], actions| Answer::PeerAgents {
+            host: "desk".into(),
+            result: Ok(cctop_core::peer::Agents {
+                names: names.iter().map(|n| n.to_string()).collect(),
+                actions,
+            }),
+        };
+        let fresh = |app: &App| -> Vec<String> {
+            app.launch_choices()
+                .iter()
+                .filter_map(|c| match c {
+                    tabs::Choice::Start(argv) => Some(peer_agent(argv)),
+                    _ => None,
+                })
+                .collect()
+        };
+        app.got_location(said(&["devin", "pi"], true));
+        assert_eq!(fresh(&app), ["devin", "pi", "shell"]);
+        assert_eq!(app.peer_note(), None);
+
+        app.got_location(said(&["devin"], false));
+        let devin = tabs::Choice::Start(vec!["devin".into()]);
+        assert!(app.launch_blocked(&devin).unwrap().contains("actions off"));
+
+        app.got_location(Answer::PeerAgents {
+            host: "desk".into(),
+            result: Err("its cctop is too old to say".into()),
+        });
+        let (note, warn) = app.peer_note().unwrap();
+        assert!(warn && note.contains("too old"), "{note}");
+        assert_eq!(app.launch_blocked(&devin), None);
+        let here: Vec<String> = tabs::harnesses(&[], true)
+            .iter()
+            .map(|a| peer_agent(a))
+            .collect();
+        if !here.is_empty() {
+            assert_eq!(fresh(&app), here);
+        }
     }
 
     /// An ssh host of the same name wins over a sibling, as it does for a

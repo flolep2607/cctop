@@ -41,6 +41,9 @@ use super::*;
 /// `isolation: "worktree"`, and every backgrounded session Claude Code isolates
 /// in one. It is the one event on offer that could take a session down, which
 /// is the thing this module exists not to do.
+///
+/// What an install writes is [`claude_events`], which leaves `Interrupt` out
+/// for a Claude Code too old to know it — hence its place at the end.
 pub(super) const CLAUDE_EVENTS: &[&str] = &[
     "Setup",
     "SessionStart",
@@ -72,7 +75,60 @@ pub(super) const CLAUDE_EVENTS: &[&str] = &[
     "SessionEnd",
     "Elicitation",
     "ElicitationResult",
+    "Interrupt",
 ];
+
+/// The [`CLAUDE_EVENTS`] the installed Claude Code knows.
+///
+/// `Interrupt` arrived in 2.1.335, and an earlier Claude Code meets an event
+/// name it does not know with a warning dialog at every start. Asked of the
+/// binary once per process, as [`crate::opencode::api`] is and for the same
+/// reasons; no answer reads as an old one, since a missing event costs less
+/// than the dialog.
+pub(super) fn claude_events() -> &'static [&'static str] {
+    static EVENTS: std::sync::LazyLock<&[&str]> = std::sync::LazyLock::new(|| {
+        // A test must not depend on which Claude Code its machine has.
+        let known = crate::under_test()
+            || [
+                PathBuf::from("claude"),
+                // Where the native installer puts it, for a cctop started
+                // without the shell's PATH: two cctops that disagreed about
+                // the version would rewrite the settings file at each other.
+                crate::config::HOME.join(".local/bin/claude"),
+            ]
+            .iter()
+            .filter_map(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .ok()
+            })
+            .find(|out| out.status.success())
+            .is_some_and(|out| knows_interrupt(&String::from_utf8_lossy(&out.stdout)));
+        claude_events_for(known)
+    });
+    *EVENTS
+}
+
+fn claude_events_for(interrupt: bool) -> &'static [&'static str] {
+    match interrupt {
+        true => CLAUDE_EVENTS,
+        false => &CLAUDE_EVENTS[..CLAUDE_EVENTS.len() - 1],
+    }
+}
+
+/// Whether `claude --version`'s answer — `2.1.357 (Claude Code)` — is a
+/// version that has the `Interrupt` event.
+fn knows_interrupt(version: &str) -> bool {
+    let numbers: Vec<u32> = version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map_while(|n| n.parse().ok())
+        .collect();
+    numbers.len() == 3 && numbers >= vec![2, 1, 335]
+}
 
 /// The same list in Gemini CLI's vocabulary.
 ///
@@ -100,7 +156,8 @@ pub(super) const GEMINI_EVENTS: &[&str] = &[
 /// `beforeShellExecution` stands in for a tool call: it is the one Cursor
 /// reports that a monitor can do anything with, and skipping `beforeReadFile`
 /// and `afterFileEdit` keeps the fan-out down to roughly what the other
-/// harnesses cost.
+/// harnesses cost. `afterShellExecution` closes it out, or a command that has
+/// finished would go on reading as one held at a prompt.
 ///
 /// Cursor also reads Claude Code's `settings.json` for hooks of its own accord,
 /// so with both installed each moment arrives twice. That is a wasted process
@@ -110,6 +167,7 @@ pub(super) const CURSOR_EVENTS: &[&str] = &[
     "stop",
     "beforeSubmitPrompt",
     "beforeShellExecution",
+    "afterShellExecution",
     "sessionStart",
     "sessionEnd",
     "preCompact",
@@ -124,7 +182,8 @@ pub(super) const CURSOR_EVENTS: &[&str] = &[
 /// Codex one. What it does not have is the pair of failure events: Codex's
 /// `PostToolUse` fires for a command that exited non-zero as well as one that
 /// succeeded, and a turn that dies has no second ending, so nothing here needs
-/// to close those out.
+/// to close those out. A turn stopped with Esc does have one, `Interrupt`; a
+/// Codex too old to know it, or any other name here, ignores the entry.
 ///
 /// `notify` stays installed alongside. It says only that a turn finished, but it
 /// says it without being trusted first, and until somebody has run `/hooks`
@@ -139,7 +198,23 @@ const CODEX_EVENTS: &[&str] = &[
     "SessionEnd",
     "PreCompact",
     "PostCompact",
+    "SubagentStart",
     "SubagentStop",
+    "Interrupt",
+];
+
+/// The same list for the Antigravity CLI, which borrowed the names and not the
+/// file: see [`Shape::Named`].
+///
+/// `PreInvocation` fires before every model call, the first included, and so
+/// stands in for a prompt being submitted. There is no event for a permission
+/// prompt or for a session ending; the screen and the process say those.
+pub(super) const ANTIGRAVITY_EVENTS: &[&str] = &[
+    "SessionStart",
+    "PreInvocation",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
 ];
 
 /// The word that separates the binary from the event in a command cctop wrote.
@@ -153,6 +228,11 @@ const MARKER: &str = " hook ";
 /// See [`yolo_hook`].
 const YOLO_MARKER: &str = " yolo-hook ";
 
+/// The Antigravity CLI's deciding command, `<cctop> agy-yolo-hook PreToolUse`:
+/// see [`agy_yolo_hook`]. A command of its own, so that neither hook can be
+/// talked into the other's answer.
+const AGY_YOLO_MARKER: &str = " agy-yolo-hook ";
+
 /// The events `cctop yolo-hook` is installed for, beside the observer, in
 /// Claude Code's settings: a permission dialog about to go up, the only
 /// moment YOLO answers — see [`yolo_hook`] for why not `PreToolUse` — and the
@@ -163,6 +243,7 @@ pub(super) const CLAUDE_DECIDING: &[&str] = &["PermissionRequest", "UserPromptEx
 pub(super) fn yolo_hook_label(event: &str) -> &'static str {
     match event {
         "UserPromptExpansion" => "UserPromptExpansion (yolo-hook)",
+        "PreToolUse" => "PreToolUse (agy-yolo-hook)",
         _ => "PermissionRequest (yolo-hook)",
     }
 }
@@ -200,15 +281,17 @@ pub enum Harness {
     Cursor,
     Codex,
     OpenCode,
+    Antigravity,
 }
 
 /// Every harness an install touches, in the order they are reported.
-pub const HARNESSES: [Harness; 5] = [
+pub const HARNESSES: [Harness; 6] = [
     Harness::Claude,
     Harness::Gemini,
     Harness::Cursor,
     Harness::Codex,
     Harness::OpenCode,
+    Harness::Antigravity,
 ];
 
 /// How a harness spells one entry in its `hooks` object.
@@ -220,6 +303,21 @@ pub(super) enum Shape {
     /// Cursor: the command entry itself, directly under the event name, in a
     /// file whose root also carries a `version`.
     Flat,
+    /// The Antigravity CLI: no `hooks` object, but one object per *named* hook
+    /// at the root of the file, holding that hook's events. cctop's is `cctop`.
+    /// The two tool events take Claude Code's wrapper and a matcher; the rest
+    /// take the command itself.
+    Named,
+}
+
+impl Shape {
+    /// The key at the root of the file that holds the events.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Shape::Nested | Shape::Flat => "hooks",
+            Shape::Named => "cctop",
+        }
+    }
 }
 
 /// What an install has to write for one harness in one scope.
@@ -229,7 +327,8 @@ pub(super) enum Config {
         path: PathBuf,
         shape: Shape,
         events: &'static [&'static str],
-        /// The events that also get `cctop yolo-hook`, beside the observer.
+        /// The events that also get a deciding command, beside the observer:
+        /// see [`deciding_command`].
         deciding: &'static [&'static str],
     },
     /// Codex's single `notify` program, in TOML.
@@ -298,8 +397,8 @@ impl Config {
     /// Take cctop back out of this one file.
     fn remove(&self) -> anyhow::Result<String> {
         match self {
-            Config::Json { path, .. } => {
-                let removed = json_remove(path)?;
+            Config::Json { path, shape, .. } => {
+                let removed = json_remove(path, *shape)?;
                 Ok(format!("removed {removed} hooks from {}", path.display()))
             }
             Config::Notify(path) => notify_remove(path),
@@ -352,7 +451,7 @@ impl Config {
 }
 
 impl Harness {
-    /// The name to print. Long enough to be unambiguous in a list of five.
+    /// The name to print. Long enough to be unambiguous in the list.
     pub fn label(self) -> &'static str {
         match self {
             Harness::Claude => "Claude Code",
@@ -360,6 +459,7 @@ impl Harness {
             Harness::Cursor => "Cursor",
             Harness::Codex => "Codex",
             Harness::OpenCode => "OpenCode",
+            Harness::Antigravity => "Antigravity CLI",
         }
     }
 
@@ -385,7 +485,7 @@ impl Harness {
                 let settings = Config::Json {
                     path: hooks.clone(),
                     shape: Shape::Nested,
-                    events: CLAUDE_EVENTS,
+                    events: claude_events(),
                     deciding: CLAUDE_DECIDING,
                 };
                 match project {
@@ -433,9 +533,10 @@ impl Harness {
                     },
                     shape: Shape::Nested,
                     events: CODEX_EVENTS,
-                    // ponytail: Codex keeps the key press. Its hooks take
-                    // Claude Code's shape, but whether it honours a decision
-                    // from one has not been checked against it.
+                    // ponytail: Codex keeps the key press. It documents the
+                    // same `allow` answer, but `cctop yolo-hook` also matches
+                    // the agent process, and one background server can run
+                    // every Codex session, so that would not tell them apart.
                     deciding: &[],
                 };
                 match project {
@@ -456,6 +557,17 @@ impl Harness {
                 .join("plugins")
                 .join(PLUGIN_FILE),
             )],
+            // Not `antigravity-cli/settings.json`, whose hooks `agy` ignores.
+            Harness::Antigravity => vec![Config::Json {
+                path: match project {
+                    None => crate::config::ANTIGRAVITY_GEMINI_DIR.join("config"),
+                    Some(dir) => dir.join(".agents"),
+                }
+                .join("hooks.json"),
+                shape: Shape::Named,
+                events: ANTIGRAVITY_EVENTS,
+                deciding: &["PreToolUse"],
+            }],
         }
     }
 
@@ -620,11 +732,12 @@ pub(super) fn json_merge(
             .or_insert_with(|| serde_json::json!(1));
     }
 
+    let key = shape.key();
     let hooks = root
-        .entry("hooks")
+        .entry(key)
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("`hooks` in {} is not an object", path.display()))?;
+        .ok_or_else(|| anyhow::anyhow!("`{key}` in {} is not an object", path.display()))?;
 
     // An event an older cctop registered and this one no longer wants is
     // swept as [`json_remove`] sweeps it: left behind, it keeps firing in a
@@ -651,7 +764,7 @@ pub(super) fn json_merge(
             .entry(*event)
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
-            .ok_or_else(|| anyhow::anyhow!("`hooks.{event}` is not an array"))?;
+            .ok_or_else(|| anyhow::anyhow!("`{key}.{event}` is not an array"))?;
         // Idempotent: running the installer twice must not fire twice, and an
         // entry left by an older cctop at a path that has since moved is
         // replaced rather than added to.
@@ -674,21 +787,29 @@ fn our_entries_for(
     // harness runs an event's hooks in parallel, so the observer reports
     // exactly as it does without it.
     if deciding.contains(&event) {
-        commands.push((yolo_hook_command(exe, event), deciding_matcher(event)));
+        commands.push((deciding_command(shape, exe, event), deciding_matcher(event)));
     }
     commands
         .into_iter()
         .map(|(command, matcher)| {
-            let command = serde_json::json!({
+            let mut command = serde_json::json!({
                 "type": "command",
                 "command": command,
             });
+            if shape == Shape::Named {
+                // Seconds. `agy` would otherwise hold a tool call for thirty
+                // on a cctop that never started.
+                command["timeout"] = 5.into();
+            }
             match (shape, matcher) {
+                (Shape::Named, _) if matches!(event, "PreToolUse" | "PostToolUse") => {
+                    serde_json::json!({ "matcher": "*", "hooks": [command] })
+                }
                 (Shape::Nested, Some(matcher)) => {
                     serde_json::json!({ "matcher": matcher, "hooks": [command] })
                 }
                 (Shape::Nested, None) => serde_json::json!({ "hooks": [command] }),
-                (Shape::Flat, _) => command,
+                (Shape::Flat | Shape::Named, _) => command,
             }
         })
         .collect()
@@ -703,8 +824,9 @@ fn our_entries_for(
 /// for a difference that changes nothing about what fires.
 pub(super) fn our_entries(
     root: &serde_json::Map<String, serde_json::Value>,
+    shape: Shape,
 ) -> std::collections::BTreeMap<&str, Vec<&serde_json::Value>> {
-    root.get("hooks")
+    root.get(shape.key())
         .and_then(|h| h.as_object())
         .into_iter()
         .flatten()
@@ -721,10 +843,10 @@ pub(super) fn our_entries(
 /// written by an older version that has since dropped an event is still cctop's
 /// to clean up, and leaving it behind would keep firing at a monitor that no
 /// longer reports it installed.
-fn json_remove(path: &Path) -> anyhow::Result<usize> {
+fn json_remove(path: &Path, shape: Shape) -> anyhow::Result<usize> {
     let mut root = read_settings(path)?;
     let mut removed = 0;
-    if let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+    if let Some(hooks) = root.get_mut(shape.key()).and_then(|h| h.as_object_mut()) {
         for (_, value) in hooks.iter_mut() {
             if let Some(list) = value.as_array_mut() {
                 removed += drop_ours(list);
@@ -736,8 +858,12 @@ fn json_remove(path: &Path) -> anyhow::Result<usize> {
         // And the `hooks` object itself, once cctop's were all it held.
         // `shift_remove`, not `remove`: under `preserve_order` the latter is a
         // swap, which would move the file's last key into the hole.
-        if hooks.is_empty() {
-            root.shift_remove("hooks");
+        // An `enabled` with nothing left to enable is not something held.
+        if hooks
+            .keys()
+            .all(|key| shape == Shape::Named && key == "enabled")
+        {
+            root.shift_remove(shape.key());
         }
     }
     if removed > 0 {
@@ -827,21 +953,51 @@ pub(super) fn hook_command(exe: &str, event: &str) -> String {
     command_line(exe, MARKER, event)
 }
 
-/// The command line for the deciding entry: see [`yolo_hook`].
-pub(super) fn yolo_hook_command(exe: &str, event: &str) -> String {
-    command_line(exe, YOLO_MARKER, event)
+/// The command that may decide `event`, in the harness that writes `shape`.
+pub(super) fn deciding_command(shape: Shape, exe: &str, event: &str) -> String {
+    match shape {
+        Shape::Named => command_line(exe, AGY_YOLO_MARKER, event),
+        Shape::Nested | Shape::Flat => command_line(exe, YOLO_MARKER, event),
+    }
+}
+
+/// Whether an `agy` working in `cwd` would run [`agy_yolo_hook`]: the entry is
+/// in a file it reads, not switched off, and names a cctop that exists.
+///
+/// Asked when YOLO is switched on, because that hook is the whole of YOLO
+/// there — with no key press behind it, a switch without it does nothing.
+pub fn agy_yolo_installed(cwd: Option<&Path>) -> bool {
+    let project = cwd.map(|dir| Scope::Project(dir.to_path_buf()));
+    std::iter::once(Scope::User)
+        .chain(project)
+        .flat_map(|scope| Harness::Antigravity.configs(&scope))
+        .any(|config| {
+            read_settings(config.path()).is_ok_and(|root| {
+                let ours = root.get(Shape::Named.key());
+                let on = ours.and_then(|o| o.get("enabled")) != Some(&false.into());
+                on && our_entries(&root, Shape::Named)
+                    .get("PreToolUse")
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|entry| entry_commands(entry))
+                    .filter(|command| command.contains(AGY_YOLO_MARKER))
+                    .filter_map(recorded_exe)
+                    .any(|exe| Path::new(&exe).exists())
+            })
+        })
 }
 
 fn command_line(exe: &str, marker: &str, event: &str) -> String {
     format!("{}{marker}{event}", crate::sandbox::sh_quote(exe))
 }
 
-/// A command line cut at whichever of cctop's two words it carries, into the
-/// binary and the event. The two cannot be confused: `yolo-hook` has no space
-/// before its `hook`.
+/// A command line cut at whichever of cctop's words it carries, into the
+/// binary and the event. They cannot be confused: each starts at a space, and
+/// none has a space before another's word.
 fn split_ours(command: &str) -> Option<(&str, &str)> {
     command
-        .rsplit_once(YOLO_MARKER)
+        .rsplit_once(AGY_YOLO_MARKER)
+        .or_else(|| command.rsplit_once(YOLO_MARKER))
         .or_else(|| command.rsplit_once(MARKER))
 }
 
@@ -883,21 +1039,6 @@ pub(super) fn read_settings(
     }
 }
 
-/// The file a write to `path` should land in: the link's target when `path` is
-/// a symlink, `path` itself otherwise.
-///
-/// A config symlinked in from a dotfiles repository is common, and the
-/// write-and-rename below would replace the link with a plain file — after
-/// which the user's next change to the repository silently stops reaching the
-/// agent. A dangling link is left to be replaced, since there is nothing behind
-/// it to keep in step.
-fn through_link(path: &Path) -> PathBuf {
-    match std::fs::canonicalize(path) {
-        Ok(target) if path.is_symlink() => target,
-        _ => path.to_path_buf(),
-    }
-}
-
 fn write_settings(
     path: &Path,
     root: &serde_json::Map<String, serde_json::Value>,
@@ -906,7 +1047,7 @@ fn write_settings(
     // leave the user with no settings at all, which breaks their agent far more
     // thoroughly than a missing hook.
     let text = format!("{}\n", serde_json::to_string_pretty(root)?);
-    crate::util::write_atomic(&through_link(path), text.as_bytes(), false)?;
+    crate::util::write_atomic(path, text.as_bytes(), false)?;
     Ok(())
 }
 
@@ -999,7 +1140,7 @@ pub(super) fn read_codex(path: &Path) -> anyhow::Result<toml_edit::DocumentMut> 
 fn write_codex(path: &Path, doc: &toml_edit::DocumentMut) -> anyhow::Result<()> {
     // Owner-only from the moment it exists, like every other writer of a file
     // cctop rewrites: this one can hold an auth token.
-    crate::util::write_atomic(&through_link(path), doc.to_string().as_bytes(), true)?;
+    crate::util::write_atomic(path, doc.to_string().as_bytes(), true)?;
     Ok(())
 }
 
@@ -1042,6 +1183,9 @@ fn wanted(api: crate::opencode::Api) -> Vec<&'static str> {
             "session.created",
             "session.deleted",
             "session.compacted",
+            "session.execution.succeeded",
+            "session.compaction.started",
+            "form?.list",
             "permission.asked",
             "permission.replied",
             "execute.before",
@@ -1356,7 +1500,7 @@ fn skill_health(path: &Path, commands: &Path, hooks: &Path) -> Health {
     }
     match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match json_health(hooks, Shape::Nested, CLAUDE_EVENTS, CLAUDE_DECIDING) {
+            match json_health(hooks, Shape::Nested, claude_events(), CLAUDE_DECIDING) {
                 Health::Absent | Health::Unreadable(_) => Health::Absent,
                 _ => Health::Partial(vec![SKILL_LABEL]),
             }
@@ -1375,6 +1519,20 @@ fn skill_health(path: &Path, commands: &Path, hooks: &Path) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Claude Code that does not know `Interrupt` greets it with a warning
+    /// dialog at every start, so only one that does is asked for it.
+    #[test]
+    fn an_older_claude_is_not_asked_for_interrupt() {
+        assert!(knows_interrupt("2.1.335 (Claude Code)\n"));
+        assert!(knows_interrupt("2.2.0 (Claude Code)"));
+        for old in ["2.1.334 (Claude Code)", "1.9.999", "", "claude"] {
+            assert!(!knows_interrupt(old), "{old:?}");
+        }
+        assert!(claude_events_for(true).contains(&"Interrupt"));
+        assert!(!claude_events_for(false).contains(&"Interrupt"));
+        assert_eq!(claude_events_for(false).len() + 1, CLAUDE_EVENTS.len());
+    }
 
     /// One event Claude Code offers is never asked for, because installing it
     /// would break the session.
@@ -1575,7 +1733,7 @@ mod tests {
         let done = install(&scope);
         assert_eq!(
             done.len(),
-            5,
+            6,
             "every harness with a project scope should have been written: {done:?}"
         );
 
@@ -1727,17 +1885,34 @@ mod tests {
         for event in wanted(crate::opencode::Api::V2) {
             assert!(text.contains(event), "the plugin registers no {event}");
         }
-        // The stream carries four of them; the asking and the tool moments come
-        // from the API and the hooks, which is why they are not in this set.
-        let streamed = text
-            .split("const STREAMED = new Set([")
+        // 2 announces a turn's end and a compaction under names of its own.
+        // Each is reported under one the hook already reads, or it is dropped
+        // at the other end.
+        let streamed: Vec<(&str, &str)> = text
+            .split("const STREAMED = new Map([")
             .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .unwrap_or_default();
-        assert_eq!(
-            streamed,
-            r#""session.idle","session.created","session.deleted","session.compacted""#
-        );
+            .and_then(|rest| rest.split("\n])").next())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("[\"")?
+                    .strip_suffix("\"],")?
+                    .split_once("\", \"")
+            })
+            .collect();
+        for (from, to) in [
+            ("session.execution.succeeded", Signal::Idle),
+            ("session.execution.failed", Signal::Idle),
+            ("session.execution.interrupted", Signal::Idle),
+            ("session.compaction.started", Signal::Compacting),
+            ("session.compaction.ended", Signal::Busy),
+        ] {
+            let name = streamed.iter().find(|(f, _)| *f == from).map(|(_, t)| *t);
+            assert_eq!(signal_of(name.unwrap_or_default(), ""), Some(to), "{from}");
+        }
+        // A question is a form, which the permission list does not hold.
+        assert!(text.contains("ctx.session?.form?.list"));
     }
 
     /// The one line that is per-install, and the one way the file can come out
@@ -1974,14 +2149,14 @@ mod tests {
             commands("PermissionRequest"),
             [
                 hook_command(&exe, "PermissionRequest"),
-                yolo_hook_command(&exe, "PermissionRequest")
+                deciding_command(Shape::Nested, &exe, "PermissionRequest")
             ]
         );
         assert_eq!(
             commands("UserPromptExpansion"),
             [
                 hook_command(&exe, "UserPromptExpansion"),
-                yolo_hook_command(&exe, "UserPromptExpansion")
+                deciding_command(Shape::Nested, &exe, "UserPromptExpansion")
             ]
         );
         // The observer hears every command; the deciding entry is spawned
@@ -2068,12 +2243,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Installed into a file with the person's own hooks in it, refreshed, and
+    /// taken out again: every entry of theirs is there after each step, and
+    /// after the last nothing of cctop's is.
+    #[test]
+    fn agy_hooks_merge_into_a_file_and_come_back_out_of_it() {
+        let dir = scratch("agy-hooks");
+        let scope = Scope::Project(dir.clone());
+        let path = Harness::Antigravity.config_file(&scope).unwrap();
+        assert_eq!(path, dir.join(".agents/hooks.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let theirs = serde_json::json!({
+            "gate": {"PreToolUse": [{"matcher": "run_command",
+                "hooks": [{"command": "./gate.sh"}]}]},
+            "reminder": {"enabled": false, "Stop": [{"command": "./remind.sh"}]},
+        });
+        std::fs::write(&path, theirs.to_string()).unwrap();
+        assert!(!agy_yolo_installed(Some(&dir)));
+
+        let exe = own_exe().unwrap();
+        Harness::Antigravity.install(&scope, &exe);
+        Harness::Antigravity.install(&scope, &exe);
+        assert_eq!(
+            Harness::Antigravity.health(&scope).unwrap(),
+            Health::Installed
+        );
+        assert!(agy_yolo_installed(Some(&dir)));
+        let mut root = read_settings(&path).unwrap();
+        let command =
+            |line: String| serde_json::json!({"type": "command", "command": line, "timeout": 5});
+        assert_eq!(
+            root["cctop"]["PreToolUse"],
+            serde_json::json!([
+                {"matcher": "*", "hooks": [command(hook_command(&exe, "PreToolUse"))]},
+                {"matcher": "*", "hooks": [command(format!("{exe} agy-yolo-hook PreToolUse"))]},
+            ])
+        );
+        assert_eq!(
+            root["cctop"]["Stop"],
+            serde_json::json!([command(hook_command(&exe, "Stop"))])
+        );
+        for name in ["gate", "reminder"] {
+            assert_eq!(root[name], theirs[name]);
+        }
+
+        // Switched off in agy's own terms: still installed, still off.
+        root["cctop"]["enabled"] = false.into();
+        write_settings(&path, &root).unwrap();
+        Harness::Antigravity.install(&scope, &exe);
+        assert_eq!(read_settings(&path).unwrap()["cctop"]["enabled"], false);
+        assert!(!agy_yolo_installed(Some(&dir)));
+
+        Harness::Antigravity.remove(&scope);
+        assert_eq!(
+            serde_json::Value::Object(read_settings(&path).unwrap()),
+            theirs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The deciding command is recognised as cctop's, under any binary name,
     /// and the path read back out of it.
     #[test]
     fn a_yolo_hook_command_is_recognised_as_ours() {
         for exe in ["/usr/local/bin/cctop", "/Applications/My Tools/cctop-0.29"] {
-            let command = yolo_hook_command(exe, "PermissionRequest");
+            let command = deciding_command(Shape::Nested, exe, "PermissionRequest");
             assert!(is_our_command(&command), "{command}");
             assert_eq!(recorded_exe(&command).as_deref(), Some(exe));
         }

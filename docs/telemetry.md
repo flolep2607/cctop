@@ -3,7 +3,8 @@
 cctop sends a small usage report at most once a day to
 `https://cctop-releases.ecorsiste.workers.dev/telemetry`. It is on by default,
 and nothing is sent until a one-time notice has been shown on an interactive
-run. `cctop hook` and `cctop yolo-hook` never send anything. A report holds
+run. `cctop hook`, `cctop yolo-hook` and `cctop agy-yolo-hook` never send
+anything. A report holds
 only:
 
 - `id`: 128 random bits, made at the first report; `cctop telemetry reset-id`

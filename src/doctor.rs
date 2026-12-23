@@ -278,6 +278,9 @@ fn environment() -> Section {
         "CODEX_HOME",
         "CURSOR_HOME",
         "GEMINI_DIR",
+        "GEMINI_CLI_HOME",
+        "DEVIN_SESSIONS_DIR",
+        "CHISEL_SESSION_DB",
         "OPENCODE_DATA_DIR",
         "PI_CODING_AGENT_DIR",
         "PI_CODING_AGENT_SESSION_DIR",
@@ -885,6 +888,10 @@ const FLEET_FIX: &str = "run `cctop tunnel setup --browser` on that machine, \
 /// than none: pointing someone at their `PATH` when the hostname did not
 /// resolve sends them to edit a file that was never involved.
 fn remote_hint(why: &str) -> &'static str {
+    // First: the rest of the sentence says "no such file" of ssh, not cctop.
+    if why.starts_with(cctop_core::fleet::NO_SSH) {
+        return "there is no ssh client on this machine; install one (openssh-client)";
+    }
     let lower = why.to_ascii_lowercase();
     if lower.contains("not found") || lower.contains("no such file") {
         return "a non-interactive ssh gets a different PATH than a login shell; \
@@ -984,6 +991,7 @@ mod tests {
     fn each_ssh_failure_gets_the_fix_that_matches_it() {
         let hint = |why: &str| remote_hint(why);
         assert!(hint("bash: cctop: command not found").contains("PATH"));
+        assert!(hint("could not run ssh: No such file or directory").contains("ssh client"));
         assert!(hint("Permission denied (publickey).").contains("passphrase"));
         assert!(
             hint("ssh: Could not resolve hostname box: Name or service not known")

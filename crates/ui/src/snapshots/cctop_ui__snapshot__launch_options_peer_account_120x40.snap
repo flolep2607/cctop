@@ -20,7 +20,7 @@ expression: screen
 │                            ╭ claude options ────────────────────────────────────────────╮                            │
 │                            │   model        default                                     │                            │
 │                            │ › account      ‹ work ›                                    │                            │
-│                            │   permissions  ask first                                   │                            │
+│                            │   permissions  agent's default                             │                            │
 │                            │   worktree     —  made on this machine only                │                            │
 │                            │                                                            │                            │
 │                            │ in computer40:/srv/api  (c to change)                      │                            │

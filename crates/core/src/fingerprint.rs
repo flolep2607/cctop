@@ -155,8 +155,8 @@ impl Snapshot {
 pub fn compute_corpus_fingerprint() -> Corpus {
     let _span = crate::trace::span("fingerprint");
     let mut files: Vec<(String, u64, u64, u64, u64)> = Vec::new();
-    for root in roots() {
-        collect(&root, &mut files);
+    for (root, depth) in roots() {
+        collect(&root, depth, &mut files);
     }
     // Readdir order is the filesystem's business and changes under renames, so
     // the fold is over a sorted list rather than over the walk.
@@ -179,7 +179,8 @@ pub fn compute_corpus_fingerprint() -> Corpus {
     }
 }
 
-/// Every provider's session root that is present on this machine.
+/// Every provider's session root that is present on this machine, and how many
+/// levels of directory below it to read.
 ///
 /// Built from [`Provider::ALL`] through [`provider_roots`], whose match has no
 /// wildcard arm, so a provider added to the enum does not compile until someone
@@ -191,10 +192,36 @@ pub fn compute_corpus_fingerprint() -> Corpus {
 /// [`crate::watch`], but a session whose changes the fingerprint cannot see: the
 /// table would keep serving rows from before it was written. So the list errs
 /// wide, and so does the walk below.
-fn roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Provider::ALL.into_iter().flat_map(provider_roots).collect();
-    roots.retain(|r| r.is_dir());
+fn roots() -> Vec<(PathBuf, usize)> {
+    let mut roots: Vec<_> = Provider::ALL
+        .into_iter()
+        .flat_map(|p| {
+            provider_roots(p)
+                .into_iter()
+                .flat_map(move |root| bounded(p, root))
+        })
+        .collect();
+    roots.retain(|(r, _)| r.is_dir());
     roots
+}
+
+/// The part of `root` that sessions are read from, and how deep it goes: all
+/// of it, except for the two providers that keep mostly something else there.
+///
+/// OpenCode's databases sit in its data root beside `snapshot/`, `worktree/`
+/// and `shell/`, which hold git objects and whole checkouts; Antigravity's
+/// `brain/<id>/` holds a directory per step beside its one `logs/`. On one
+/// machine those were 32,000 of the 40,000 files read, for no session, and a
+/// reading took longer than the walk it was there to avoid.
+fn bounded(provider: Provider, root: PathBuf) -> Vec<(PathBuf, usize)> {
+    match provider {
+        Provider::OpenCode => vec![(root, 0)],
+        Provider::Antigravity => crate::config::list_dir(&root)
+            .into_iter()
+            .map(|id| (root.join(id).join(".system_generated").join("logs"), 0))
+            .collect(),
+        _ => vec![(root, usize::MAX)],
+    }
 }
 
 /// Where `provider` writes anything a session row is read from, across homes.
@@ -247,12 +274,12 @@ fn provider_roots(provider: Provider) -> Vec<PathBuf> {
 /// only one of those is a bug.
 const SKIP_DIRS: &[&str] = &["tool-outputs"];
 
-/// Recursively stat everything under `dir`.
+/// Stat everything under `dir`, down to `depth` levels of directory below it.
 ///
 /// Symlinked directories are followed as files rather than descended into,
 /// because `read_dir` would loop on a cycle and a provider has no reason to
 /// link one session tree into another.
-fn collect(dir: &Path, out: &mut Vec<(String, u64, u64, u64, u64)>) {
+fn collect(dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64, u64, u64)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -266,8 +293,8 @@ fn collect(dir: &Path, out: &mut Vec<(String, u64, u64, u64, u64)>) {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| SKIP_DIRS.contains(&n));
-            if !skipped {
-                collect(&path, out);
+            if !skipped && depth > 0 {
+                collect(&path, depth - 1, out);
             }
             continue;
         }
@@ -326,7 +353,7 @@ mod tests {
     /// root list is left to the one place that lists it.
     fn fingerprint_of(dir: &Path) -> Corpus {
         let mut files = Vec::new();
-        collect(dir, &mut files);
+        collect(dir, usize::MAX, &mut files);
         files.sort_unstable();
         let mut hash = FNV_OFFSET;
         let mut newest = 0;
@@ -453,7 +480,7 @@ mod tests {
         std::fs::write(&file, b"{}\n").unwrap();
 
         let mut files = Vec::new();
-        collect(dir.path(), &mut files);
+        collect(dir.path(), usize::MAX, &mut files);
         assert_eq!(files.len(), 1);
         let (path, _, _, mtime, size) = &files[0];
         assert_eq!(*size, 3);
@@ -475,6 +502,50 @@ mod tests {
         std::fs::create_dir(&noise).unwrap();
         std::fs::write(noise.join("call-1.json"), b"{}\n").unwrap();
         assert_eq!(fingerprint_of(dir.path()).files, 0);
+    }
+
+    /// OpenCode's databases and Antigravity's transcripts are read, and the
+    /// trees of something else beside them are not.
+    #[test]
+    fn only_the_sessions_part_of_a_mixed_tree_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |provider, files: &[&str]| {
+            let root = dir.path().join(format!("{provider:?}"));
+            for file in files {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"{}").unwrap();
+            }
+            let mut out = Vec::new();
+            for (root, depth) in bounded(provider, root) {
+                collect(&root, depth, &mut out);
+            }
+            let mut names: Vec<_> = out
+                .iter()
+                .map(|f| f.0.rsplit('/').next().unwrap().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            read(
+                Provider::OpenCode,
+                &["opencode.db", "opencode.db-wal", "snapshot/p/objects/ab"]
+            ),
+            ["opencode.db", "opencode.db-wal"]
+        );
+        assert_eq!(
+            read(
+                Provider::Antigravity,
+                &[
+                    "id/.system_generated/logs/transcript.jsonl",
+                    "id/.system_generated/steps/1/output.txt",
+                    "id/plan.md",
+                ]
+            ),
+            ["transcript.jsonl"]
+        );
+        assert_eq!(read(Provider::Claude, &["p/id/subagents/a.jsonl"]).len(), 1);
     }
 
     /// A reading with nothing behind it but the two fields the settle window

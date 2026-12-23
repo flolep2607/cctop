@@ -123,7 +123,10 @@ fn off_because(
         return Some("DO_NOT_TRACK is set");
     }
     if setting == Some(false) {
-        return Some("turned off in config.toml (`cctop telemetry on` to undo)");
+        return Some(
+            "turned off in config.toml, or config.toml could not be read \
+             (`cctop telemetry on` to undo)",
+        );
     }
     None
 }
@@ -307,29 +310,35 @@ pub fn start() {
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !crate::under_test() && off_now().is_none() {
-            let payload = info.payload();
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("");
-            let location = info
-                .location()
-                .and_then(|l| own_location(l.file(), l.line()))
-                .unwrap_or_else(|| "elsewhere".into());
-            // ponytail: one crash per report, the latest; a count per location
-            // if crashes ever turn out to be common enough to rank.
-            write(
-                &CRASH_FILE,
-                &Crash {
-                    location,
-                    message: scrub(message),
-                },
-            );
-        }
+        record_panic(info);
         previous(info);
     }));
+}
+
+/// The recording half of [`install_panic_hook`], for a panic whose message must
+/// not be printed: one on a background thread while the dashboard is drawn.
+pub fn record_panic(info: &std::panic::PanicHookInfo) {
+    if !crate::under_test() && off_now().is_none() {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        let location = info
+            .location()
+            .and_then(|l| own_location(l.file(), l.line()))
+            .unwrap_or_else(|| "elsewhere".into());
+        // ponytail: one crash per report, the latest; a count per location
+        // if crashes ever turn out to be common enough to rank.
+        write(
+            &CRASH_FILE,
+            &Crash {
+                location,
+                message: scrub(message),
+            },
+        );
+    }
 }
 
 /// A panic's file as a path inside cctop's own source, or `None` for anywhere
@@ -506,6 +515,24 @@ mod tests {
             vars.iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| v.to_string())
+        }
+    }
+
+    /// The Worker refuses a whole report over one name it does not know, so
+    /// every agent cctop can count has to be on its list.
+    #[test]
+    fn the_worker_knows_every_agent() {
+        // Read at run time: the Worker is not in the published crate.
+        let worker = concat!(env!("CARGO_MANIFEST_DIR"), "/../../worker/src/index.js");
+        let source = std::fs::read_to_string(worker).expect("the Worker's source");
+        let agents = source
+            .split_once("const AGENTS = [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .expect("the AGENTS list")
+            .0;
+        for provider in cctop_discovery::Provider::ALL {
+            let name = provider.as_str();
+            assert!(agents.contains(&format!("\"{name}\"")), "{name} is missing");
         }
     }
 

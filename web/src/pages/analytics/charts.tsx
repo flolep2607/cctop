@@ -6,6 +6,13 @@ import { dayKey, dayLabel, daysBetween, pad2, parseDay, type A, type ByDay, type
 
 // The page's charts: spend, tokens and activity per day, and the week's heat.
 
+// Where the chart is wider than the screen it opens on the newest days. Out
+// here so it is one function: a new one per render would run on every poll and
+// drag back a reader who had scrolled away.
+const fromTheEnd = (el: HTMLDivElement | null) => {
+  if (el) el.scrollLeft = el.scrollWidth;
+};
+
 function StackedDays({ days, series, fmt, label }: { days: string[]; series: Series[]; fmt: (v: number) => string; label: string }) {
   const W = 920, H = 210, L = 52, B = 30, T = 10, R = 8;
   const totals = days.map((d) => series.reduce((a, x) => a + (x.byDay.get(d) || 0), 0));
@@ -14,7 +21,8 @@ function StackedDays({ days, series, fmt, label }: { days: string[]; series: Ser
   const slot = (W - L - R) / days.length;
   const bw = Math.max(1, Math.min(34, slot - Math.max(1, slot * 0.18)));
   return (
-    <Panel className="overflow-x-auto">
+    <Panel>
+      <div ref={fromTheEnd} className="overflow-x-auto">
       <svg viewBox={`0 0 ${W} ${H}`} className="block h-auto w-full min-w-[600px]" role="img" aria-label={label}>
         {[0, 0.5, 1].map((f) => (
           <g key={f}>
@@ -41,6 +49,7 @@ function StackedDays({ days, series, fmt, label }: { days: string[]; series: Ser
           });
         })}
       </svg>
+      </div>
       <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs">
         {series.map((ser) => {
           const total = [...ser.byDay.values()].reduce((a, v) => a + v, 0);

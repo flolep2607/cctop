@@ -9,12 +9,12 @@
 //! edge.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig};
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::config::{GOOGLE, NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::RData;
 use tracing::warn;
 
 use crate::Error;
@@ -40,15 +40,26 @@ impl EdgeAddr {
     }
 }
 
+/// How long the machine's own resolver gets before DNS over TLS is asked, and
+/// how long one query of that gets: both have to fit, with a dial after them,
+/// in the thirty-second start budget.
+const SYSTEM_TIMEOUT: Duration = Duration::from_secs(8);
+const DOT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// One-shot discovery without caching. System resolver first; on
 /// failure / empty answer, falls back to DoT via `1.1.1.1`.
 pub async fn discover() -> Result<Vec<EdgeAddr>, Error> {
-    let primary = TokioResolver::builder_with_config(
-        ResolverConfig::default(),
-        TokioConnectionProvider::default(),
-    )
-    .build();
-    match resolve_srv(&primary).await {
+    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let primary =
+        TokioResolver::builder_with_config(system_config(&conf), TokioRuntimeProvider::default())
+            .build();
+    let answer = match &primary {
+        Ok(primary) => tokio::time::timeout(SYSTEM_TIMEOUT, resolve_srv(primary))
+            .await
+            .unwrap_or_else(|_| Err(Error::Discovery(format!("SRV {SRV_NAME}: timed out")))),
+        Err(e) => Err(Error::Discovery(format!("system resolver: {e}"))),
+    };
+    match answer {
         Ok(edges) if !edges.is_empty() => return Ok(shuffled(&edges)),
         Ok(_) => warn!("system resolver returned zero edges; falling back to DoT"),
         Err(e) => warn!(error = %e, "system resolver SRV failed; falling back to DoT"),
@@ -66,20 +77,42 @@ pub async fn discover() -> Result<Vec<EdgeAddr>, Error> {
 
 // ── Internals ─────────────────────────────────────────────────────────────────
 
+/// The nameservers `/etc/resolv.conf` names: on a network that lets DNS out
+/// only through its own resolver, the only ones that answer. The public
+/// default when it names none.
+///
+/// ponytail: `nameserver` lines alone, by hand, rather than hickory's
+/// `system-config` feature and the crate it brings: the two names looked up
+/// are absolute, so `search` and `options` have nothing to say about them.
+fn system_config(resolv_conf: &str) -> ResolverConfig {
+    let servers: Vec<IpAddr> = resolv_conf
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver")).then(|| words.next()?.parse().ok())?
+        })
+        .collect();
+    if servers.is_empty() {
+        // Not `ResolverConfig::default()`, which names no server at all.
+        return ResolverConfig::udp_and_tcp(&GOOGLE);
+    }
+    let servers = servers.into_iter().map(NameServerConfig::udp_and_tcp);
+    ResolverConfig::from_name_servers(servers.collect())
+}
+
 fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let addr: SocketAddr = DOT_SERVER_ADDR
         .parse()
         .map_err(|e| Error::Discovery(format!("DoT addr parse: {e}")))?;
-    let ns = NameServerConfigGroup::from_ips_tls(
-        &[addr.ip()],
-        addr.port(),
-        DOT_SERVER_NAME.into(),
-        true,
-    );
-    let cfg = ResolverConfig::from_parts(None, vec![], ns);
-    let mut builder = TokioResolver::builder_with_config(cfg, TokioConnectionProvider::default());
+    let mut server = NameServerConfig::tls(addr.ip(), DOT_SERVER_NAME.into());
+    for connection in &mut server.connections {
+        connection.port = addr.port();
+    }
+    let cfg = ResolverConfig::from_name_servers(vec![server]);
+    let mut builder = TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default());
     let opts = builder.options_mut();
-    opts.timeout = Duration::from_secs(15);
+    opts.timeout = DOT_TIMEOUT;
+    opts.attempts = 1;
     // Mozilla's roots, which the rest of cctop's TLS already carries. Without
     // a store of its own hickory's default is an empty one unless one of its
     // root features is on, and then every DoT handshake fails to verify and
@@ -87,14 +120,15 @@ fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    opts.tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Discovery(format!("DoT TLS config: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(builder.build())
+    let tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Discovery(format!("DoT TLS config: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    builder
+        .with_tls_config(tls)
+        .build()
+        .map_err(|e| Error::Discovery(format!("DoT resolver: {e}")))
 }
 
 async fn resolve_srv(resolver: &TokioResolver) -> Result<Vec<EdgeAddr>, Error> {
@@ -104,10 +138,13 @@ async fn resolve_srv(resolver: &TokioResolver) -> Result<Vec<EdgeAddr>, Error> {
         .map_err(|e| Error::Discovery(format!("SRV {SRV_NAME}: {e}")))?;
 
     let mut edges = Vec::new();
-    for rec in srv.iter() {
-        let target = rec.target().to_utf8();
+    for rec in srv.answers() {
+        let RData::SRV(rec) = &rec.data else {
+            continue;
+        };
+        let target = rec.target.to_utf8();
         let target = target.trim_end_matches('.');
-        let port = rec.port();
+        let port = rec.port;
         match resolver.lookup_ip(target).await {
             Ok(ips) => {
                 edges.extend(ips.iter().map(|ip| EdgeAddr { ip, port }));
@@ -140,6 +177,30 @@ mod tests {
             ip: IpAddr::V4(Ipv4Addr::new(198, 41, 192, ip)),
             port: 7844,
         }
+    }
+
+    /// The machine's own resolver is the one asked, not a public one: some
+    /// networks let no other DNS out.
+    #[test]
+    fn discovery_asks_the_nameservers_the_machine_uses() {
+        let asked = |conf: &str| {
+            let mut ips: Vec<String> = system_config(conf)
+                .name_servers()
+                .iter()
+                .flat_map(|ns| {
+                    ns.connections
+                        .iter()
+                        .map(|c| format!("{}:{}", ns.ip, c.port))
+                })
+                .collect();
+            ips.dedup();
+            ips
+        };
+        assert_eq!(
+            asked("# made up\nsearch corp.example\nnameserver 192.0.2.53\noptions edns0\n"),
+            ["192.0.2.53:53"]
+        );
+        assert!(!asked("").is_empty(), "no resolv.conf leaves no resolver");
     }
 
     #[test]

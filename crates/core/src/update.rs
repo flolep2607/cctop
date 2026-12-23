@@ -346,6 +346,18 @@ fn archive<'a>(release: &'a Release, target: &str) -> Option<&'a Asset> {
         .find(|a| a.name.contains(target) && a.name.ends_with(".tar.gz"))
 }
 
+/// The newer version the last check found, however long ago that was, without
+/// asking anyone.
+///
+/// Any age, because startup is the only caller and an hour-old answer is the
+/// usual one there: someone who starts cctop once a day would never be updated
+/// by a fresh one. An old answer costs nothing, since what is installed is
+/// whatever is newest when it is fetched.
+fn known_update(path: &Path) -> Option<String> {
+    let cache: CheckCache = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    is_newer(&cache.latest, current_version()).then_some(cache.latest)
+}
+
 /// The newer version available, or `None` when already current.
 pub fn available_update() -> Option<String> {
     let latest = cached_latest_version()?;
@@ -1025,10 +1037,12 @@ fn relaunch_command(
 /// could not be fetched, printed before every launch, would be worse than the
 /// old version they are about to keep using.
 pub fn auto_at_startup(enabled: bool, prefs: &mut crate::cache::UiPrefs) {
-    // The cached answer alone: this is the whole point of doing it here. The
-    // hourly check has already been paid for, so nothing is waited on to learn
-    // that there is a newer version — only to fetch it.
-    let Some(latest) = wanted(enabled, just_updated(), available_update()) else {
+    // The cached answer alone, never `available_update`: that one asks GitHub
+    // when the answer has aged, and on a network that swallows packets it held
+    // the first frame back for thirty seconds on every launch. The UI's own
+    // thread refreshes the file for the next start.
+    let known = known_update(&config::CACHE_DIR.join("update-check.json"));
+    let Some(latest) = wanted(enabled, just_updated(), known) else {
         return;
     };
     // cargo's binary is cargo's to replace, so it is asked about rather than
@@ -2221,6 +2235,19 @@ mod tests {
         // And cached: the next start answers without asking GitHub at all.
         let cached = latest_checked(&cache, Some(target), || panic!("fetched again"));
         assert_eq!(cached.as_deref(), Some("0.32.0"));
+    }
+
+    /// Startup acts on what the last check found, days old or not: asking again
+    /// there is what held the first frame back on a dead network.
+    #[test]
+    fn startup_takes_an_old_check_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("update-check.json");
+        assert_eq!(known_update(&cache), None, "no check yet is no update");
+        std::fs::write(&cache, r#"{"checked_at":1,"latest":"9999.0.0"}"#).unwrap();
+        assert_eq!(known_update(&cache).as_deref(), Some("9999.0.0"));
+        std::fs::write(&cache, r#"{"checked_at":1,"latest":"0.0.1"}"#).unwrap();
+        assert_eq!(known_update(&cache), None);
     }
 
     /// Every URL a stand-in network was asked for, in order.

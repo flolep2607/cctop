@@ -8,7 +8,7 @@ pub use cctop_discovery::paths::*;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-fn cache_base() -> PathBuf {
+pub(crate) fn cache_base() -> PathBuf {
     own_dir(dirs::cache_dir()).unwrap_or_else(|| HOME.join(".cache"))
 }
 
@@ -36,6 +36,72 @@ pub fn runtime_base() -> PathBuf {
     own_dir(dirs::runtime_dir())
         .filter(|dir| writable_dir(dir))
         .unwrap_or_else(cache_base)
+}
+
+/// `/run/user/<uid>`, where a login's cctop keeps its sockets whether or not
+/// this process's environment says so. None under a `$HOME` that is not the
+/// login's: a fixture's throwaway one must not lead to the live agents there.
+///
+/// The variable stands in for it in a test of the binary, whose user is the
+/// developer and whose real one holds their live agents.
+pub(crate) fn login_runtime() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(dir) = std::env::var_os("CCTOP_TEST_LOGIN_RUNTIME") {
+        return Some(dir.into());
+    }
+    static AT_HOME: LazyLock<bool> = LazyLock::new(|| {
+        let login = crate::remote_open::passwd(|entry| entry.pw_dir);
+        is_login_home(dirs::home_dir(), login.map(PathBuf::from))
+    });
+    AT_HOME.then(|| PathBuf::from(format!("/run/user/{}", euid())))
+}
+
+/// Whether `home` is the one the login has. A passwd entry that cannot be read
+/// says nothing: the static binary finds none for a domain account, and
+/// [`same_home`] still judges what answers there.
+fn is_login_home(home: Option<PathBuf>, login: Option<PathBuf>) -> bool {
+    login.is_none() || home == login
+}
+
+pub(crate) fn euid() -> u32 {
+    // SAFETY: geteuid reads process state and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Whether `pid` is this user's and runs under this process's `$HOME`.
+///
+/// Another user's environment and sockets are not to be followed, and another
+/// home is another cctop's world: a fixture's must not lead into the real one.
+pub(crate) fn same_home(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == euid())
+        && crate::drive::value_of(pid, "HOME").map(PathBuf::from) == dirs::home_dir()
+}
+
+/// Whether `dir` is a directory of `uid`'s that nobody else can put a socket
+/// in: what answers there is shown on this terminal and typed into.
+fn private_to(dir: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.is_absolute()
+        && writable_dir(dir)
+        && std::fs::metadata(dir).is_ok_and(|m| m.uid() == uid && m.mode() & 0o002 == 0)
+}
+
+/// The runtime directories, other than this process's own, that the cctop that
+/// started `pid` may be using: the one in the agent's own environment, which it
+/// inherited, then the two any cctop of this user falls back to.
+pub(crate) fn runtimes_of(pid: u32) -> Vec<PathBuf> {
+    if !same_home(pid) {
+        return Vec::new();
+    }
+    let own = runtime_base();
+    crate::drive::value_of(pid, "XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(login_runtime())
+        .chain([cache_base()])
+        .filter(|dir| *dir != own && private_to(dir, euid()))
+        .collect()
 }
 
 /// A runtime directory of this test's own, installed for as long as the guard is
@@ -293,6 +359,9 @@ pub static COST_CACHE_FILE: LazyLock<PathBuf> = LazyLock::new(|| CACHE_DIR.join(
 pub static PRICING_CACHE_FILE: LazyLock<PathBuf> =
     LazyLock::new(|| CACHE_DIR.join("litellm-pricing.json"));
 pub static UI_PREFS_FILE: LazyLock<PathBuf> = LazyLock::new(|| CACHE_DIR.join("ui-prefs.json"));
+/// What the New tab launcher started lately: see [`crate::recent`].
+pub static RECENT_LAUNCHES_FILE: LazyLock<PathBuf> =
+    LazyLock::new(|| CACHE_DIR.join("recent-launches.json"));
 /// Chunk vectors for the topical search, and the fingerprints they were built
 /// from. A cache in the full sense: deleting it costs the second it takes to
 /// build again.
@@ -381,6 +450,51 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// An agent's environment is followed to a directory of this user's, and
+    /// not to one somebody else could be listening in, nor out of its home.
+    #[test]
+    fn an_agents_runtime_directory_is_followed_only_when_it_is_ours() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = claim_test_runtime_base("runtimes-of");
+        let theirs = base.dir.join("xdg");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let mode = |m| std::fs::set_permissions(&theirs, PermissionsExt::from_mode(m)).unwrap();
+        let home = dirs::home_dir().unwrap();
+        let followed = |home: &Path| {
+            let mut agent = std::process::Command::new("sleep")
+                .arg("30")
+                .env("HOME", home)
+                .env("XDG_RUNTIME_DIR", &theirs)
+                .spawn()
+                .unwrap();
+            // A process just started reads as having no environment for a moment.
+            assert!(crate::test_wait::waits_for(|| {
+                crate::drive::value_of(agent.id(), "HOME").is_some()
+            }));
+            let dirs = runtimes_of(agent.id());
+            let _ = agent.kill();
+            let _ = agent.wait();
+            dirs
+        };
+        mode(0o700);
+        assert_eq!(followed(&home).first(), Some(&theirs));
+        assert_eq!(followed(Path::new("/tmp/fixture")), Vec::<PathBuf>::new());
+        mode(0o777);
+        assert!(!followed(&home).contains(&theirs));
+        // Another user's process: pid 1 is root's.
+        if super::euid() != 0 {
+            assert_eq!(runtimes_of(1), Vec::<PathBuf>::new());
+        }
+    }
+
+    #[test]
+    fn a_throwaway_home_is_never_led_to_the_logins_sockets() {
+        let home = |path: &str| Some(PathBuf::from(path));
+        assert!(!is_login_home(home("/tmp/fixture"), home("/home/me")));
+        assert!(is_login_home(home("/home/me"), home("/home/me/")));
+        assert!(is_login_home(home("/home/me"), None));
+    }
+
     /// The cache every writer below `CACHE_DIR` uses is not the developer's.
     /// Asked of the derived paths too, since those are what the writers name.
     #[test]
@@ -393,6 +507,7 @@ mod tests {
             &*super::COST_CACHE_FILE,
             &*super::PRICING_CACHE_FILE,
             &*super::UI_PREFS_FILE,
+            &*super::RECENT_LAUNCHES_FILE,
             &*super::BURN_LOG_FILE,
         ] {
             assert!(

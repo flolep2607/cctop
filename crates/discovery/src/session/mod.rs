@@ -466,6 +466,9 @@ pub fn effort_switch(text: &str) -> Option<bool> {
 ///
 /// Archived ones are in it by the path they had, in the order they had: which
 /// file is read last decides a row's model, and archiving must not.
+///
+/// Codex keeps a subagent's rollout among the sessions themselves, wherever
+/// the day it started put it: see [`codex::subagent_rollouts`].
 pub fn transcript_files(main: &Path) -> Vec<PathBuf> {
     let mut files = vec![main.to_path_buf()];
     let subagents_dir = subagents_dir(main);
@@ -490,6 +493,7 @@ pub fn transcript_files(main: &Path) -> Vec<PathBuf> {
         files[1..].sort_by_cached_key(|f| (f.parent() != Some(&subagents_dir), f.clone()));
         files.dedup();
     }
+    files.extend(codex::subagent_rollouts(main));
     files
 }
 

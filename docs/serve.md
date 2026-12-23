@@ -154,6 +154,15 @@ the in-page notifications, which work while the page is open.
 - **On an iPhone or iPad**, Safari only offers Web Push to a page added to the
   home screen: Share → Add to Home Screen, open it from there, then Notify.
   The manifest at `/manifest.webmanifest` is what makes it installable.
+- **An installed app keeps the link's token** in its start address, because it
+  does not share the browser's cookies. Chrome on Android builds the app on
+  Google's servers and sends them that address, token included. Installed from
+  the full link, that is a token that can act on your sessions, and one that
+  outlives a restart if the serve [keeps its tokens](#keeping-them-across-restarts).
+  Installing from the read-only link hands over only a read-only token, without
+  Web Push; installing from a page opened with an Access login and no token in
+  the link hands over none. `--rotate-token` (or `r` in the dashboard's serve
+  panel) revokes a token already handed over; then install again from the new link.
 - **What leaves the machine**: the title ("Waiting on you" or "Needs
   permission"), the session's label as the table shows it, and its id, for
   the tap. Nothing out of the transcript — not the prompt, not the agent's
@@ -404,6 +413,11 @@ cctop on this machine already serving it (two would become replicas, and
 Cloudflare would send half the requests to each) — a quick tunnel stands in, and
 cctop says why rather than hand out a different link without a word.
 
+With no network at all, the page still comes up on this machine and cctop goes
+on dialling: the public link is printed, or shown in the panel, when the tunnel
+opens. A quick tunnel Cloudflare has dropped for good is replaced the same way,
+at a new address; your own, once refused, says to run `cctop tunnel setup` again.
+
 **A tunnel token works too.** If you made a tunnel in the Cloudflare dashboard,
 paste its token (the long string under its install command, starting `eyJhIjoi`)
 instead of an API token. Nothing is created: cctop stores the token, and learns
@@ -549,9 +563,11 @@ rename.
 
 Each run generates an access token and puts it in the URL it prints. Every
 request needs it, including the ones that only return HTML, so a wrong token
-cannot be used to find out which routes exist. The one exception is
-`GET /metrics`, which carries no transcript and answers without one — see
-[Scraping it](#scraping-it-with-prometheus).
+cannot be used to find out which routes exist. Two things answer
+without one: `GET /metrics`, which carries no transcript — see
+[Scraping it](#scraping-it-with-prometheus) — and the home-screen icons,
+`/icon-192.png` and `/icon-512.png`, fixed images that say nothing about this
+machine beyond that it runs cctop.
 
 The URL being the whole credential is deliberate: it makes the link shareable
 over whatever channel you already trust, and it is why `--no-token` is a thing to

@@ -9,6 +9,7 @@
 //! conditional on both cctop and the agent being on `PATH`, so an uninstalled
 //! cctop leaves `claude` meaning the real `claude` instead of a broken command.
 
+use crate::util::write_atomic;
 use std::path::PathBuf;
 
 const BEGIN: &str = "# >>> cctop >>>";
@@ -20,7 +21,9 @@ const END: &str = "# <<< cctop <<<";
 /// Also the list the new-tab launcher and the handoff picker offer, filtered to
 /// what is on `PATH`. `agy` is the Antigravity CLI's command; an agent cctop
 /// knows no flags for is started bare, local only, which is all it needs.
-pub const AGENTS: &str = "claude codex devin opencode pi agy";
+/// `cursor-agent` is Cursor's own CLI; its successor `grok` is left out until
+/// cctop can read its sessions, since a tab of one would never get a row.
+pub const AGENTS: &str = "claude codex devin opencode pi agy cursor-agent";
 
 /// The managed block, in the bash/zsh syntax both shells share.
 fn block() -> String {
@@ -112,10 +115,30 @@ fn without_block(text: &str) -> String {
     out
 }
 
+/// What became of the startup files that needed changing.
+#[derive(Default)]
+pub struct Edited {
+    pub changed: Vec<PathBuf>,
+    /// The ones that could not be written and are as they were, each said in a
+    /// sentence.
+    pub failed: Vec<String>,
+}
+
+impl Edited {
+    fn note(&mut self, path: PathBuf, written: std::io::Result<()>) {
+        match written {
+            Ok(()) => self.changed.push(path),
+            Err(e) => self
+                .failed
+                .push(format!("could not write {}: {e}", path.display())),
+        }
+    }
+}
+
 /// Write the aliases into every shell's startup file, replacing any earlier
-/// copy. Returns the files changed.
-pub fn install() -> Vec<PathBuf> {
-    let mut changed = edit(|text| {
+/// copy.
+pub fn install() -> Edited {
+    let mut edited = edit(rc_files(), |text| {
         let mut out = without_block(text);
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
@@ -125,41 +148,43 @@ pub fn install() -> Vec<PathBuf> {
     });
     if let Some(path) = fish_file()
         && std::fs::read_to_string(&path).ok() != Some(fish_config())
-        && path
-            .parent()
-            .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
-        && std::fs::write(&path, fish_config()).is_ok()
     {
-        changed.push(path);
+        let written = write_atomic(&path, fish_config().as_bytes(), false);
+        edited.note(path, written);
     }
-    changed
+    edited
 }
 
-/// Remove the aliases from every shell's startup file. Returns the files changed.
-pub fn remove() -> Vec<PathBuf> {
-    let mut changed = edit(without_block);
+/// Remove the aliases from every shell's startup file.
+pub fn remove() -> Edited {
+    let mut edited = edit(rc_files(), without_block);
     if let Some(path) = fish_file()
         && path.is_file()
-        && std::fs::remove_file(&path).is_ok()
     {
-        changed.push(path);
+        let removed = std::fs::remove_file(&path);
+        edited.note(path, removed);
     }
-    changed
+    edited
 }
 
-fn edit(f: impl Fn(&str) -> String) -> Vec<PathBuf> {
-    rc_files()
-        .into_iter()
-        .filter(|path| {
-            let Ok(text) = std::fs::read_to_string(path) else {
-                return false;
-            };
-            let new = f(&text);
-            // Rewriting an unchanged file would bump its mtime for nothing, and
-            // would report a change that didn't happen.
-            new != text && std::fs::write(path, new).is_ok()
-        })
-        .collect()
+/// Atomically, because these are the user's own files: written in place, a full
+/// disk left one cut off in the middle of our block, which is a syntax error in
+/// every shell they opened afterwards.
+fn edit(files: Vec<PathBuf>, f: impl Fn(&str) -> String) -> Edited {
+    let mut edited = Edited::default();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let new = f(&text);
+        // Rewriting an unchanged file would bump its mtime for nothing, and
+        // would report a change that didn't happen.
+        if new != text {
+            let written = write_atomic(&path, new.as_bytes(), false);
+            edited.note(path, written);
+        }
+    }
+    edited
 }
 
 /// Whether a shell startup file already carries the managed block, so a user
@@ -232,7 +257,12 @@ pub fn ask_on_first_run(prefs: &mut crate::cache::UiPrefs) {
         );
         return;
     }
-    match install().as_slice() {
+    let edited = install();
+    for failure in &edited.failed {
+        eprintln!("cctop: {failure}. `cctop --install-alias` tries again.");
+    }
+    match edited.changed.as_slice() {
+        [] if !edited.failed.is_empty() => {}
         [] => eprintln!("No shell startup file needed changing."),
         changed => {
             let changed: Vec<_> = changed.iter().map(|p| p.display().to_string()).collect();
@@ -268,6 +298,20 @@ mod tests {
         };
         assert_eq!(again, installed);
         assert_eq!(without_block(&again), original);
+    }
+
+    /// Regression: a write that failed was reported as nothing to change, over a
+    /// file it had already truncated. The name is one a temporary beside it
+    /// cannot have, which fails the write whoever runs the test.
+    #[test]
+    fn a_startup_file_that_cannot_be_written_is_whole_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join("r".repeat(250));
+        std::fs::write(&rc, "mine\n").unwrap();
+        let edited = edit(vec![rc.clone()], |text| format!("{text}more\n"));
+        assert!(edited.changed.is_empty());
+        assert_eq!(edited.failed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), "mine\n");
     }
 
     /// The user's own lines around the block must survive its removal.

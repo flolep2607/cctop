@@ -50,7 +50,7 @@ With cargo:
 
 ```bash
 cargo binstall cctop           # the release binary
-cargo install cctop --locked   # compile it; needs Rust 1.89 or newer
+cargo install cctop --locked   # compile it; needs Rust 1.95 or newer
 ```
 
 ### From source
@@ -161,6 +161,10 @@ ssh host. `→` opens the agent's options before it starts: its model, which
 account it spends, its permission mode (YOLO is drawn in red) and a fresh git
 worktree. The line under them is the exact command `Enter` runs.
 
+On a linked machine the list is the agents that machine has. Under it, the last
+launches that worked are numbered: `1` to `5` starts one again, and each says
+its permissions, account, machine and folder before you do.
+
 ### The web dashboard
 
 <picture>
@@ -219,6 +223,8 @@ package is left to whatever installed it.
 - **Stuck work.** `ERR%` is the share of a session's tool calls that failed.
 - **Collisions.** The `!` column warns when two agents edit the same files in
   one checkout.
+- **Leftover worktrees.** `C` lists every worktree agents used and what is left in
+  it, removes the ones with nothing to lose, and mends links git has lost.
 - **Terminals.** Tabs are real terminals you can type into, split and drag.
 - **Handoff.** `O` hands a session's context to a different agent or account.
 - **What the money bought.** [`cctop optimize`](docs/optimize-and-compare.md)

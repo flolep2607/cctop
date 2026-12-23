@@ -127,6 +127,17 @@ pub struct Usage {
     pub output_tokens: Lenient<u64>,
     pub cache_creation_input_tokens: Lenient<u64>,
     pub cache_creation: Object<CacheCreation>,
+    /// `fast` when the request ran in fast mode.
+    pub speed: Lenient<String>,
+    /// The model calls behind this one response, when there were several. The
+    /// counts above are the sum of its `message` entries alone: an
+    /// `advisor_message` is another model's work, billed besides.
+    pub iterations: Lenient<Vec<Object<Usage>>>,
+    /// In an entry of `iterations` only: what kind it is, and the model that
+    /// ran it when that was not the message's.
+    #[serde(rename = "type")]
+    pub kind: Lenient<String>,
+    pub model: Lenient<String>,
 }
 
 impl Usage {
@@ -221,7 +232,7 @@ pub struct Attachment<'a> {
 /// parse walks only to throw away. Claude Code writes `type` first, so the
 /// prefix is the whole test; a line that put it elsewhere would still parse,
 /// and be ignored by kind as before, only more slowly.
-fn is_request_record(bytes: &[u8]) -> bool {
+pub fn is_request_record(bytes: &[u8]) -> bool {
     bytes.starts_with(br#"{"type":"api-request"#)
 }
 

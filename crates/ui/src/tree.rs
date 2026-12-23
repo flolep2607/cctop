@@ -68,7 +68,7 @@ pub struct Group {
 impl Group {
     fn add(&mut self, s: &Session) {
         self.sessions += 1;
-        if s.is_running() {
+        if s.counts_as_live() {
             self.running += 1;
             match s.activity_state {
                 ActivityState::Asking => {
@@ -833,7 +833,7 @@ mod tests {
         let mut c = session("c", false, &repo);
         // Waiting on nobody: a stopped session's last state is history.
         c.activity_state = ActivityState::WaitingForInput;
-        app.sessions = vec![a, b, c];
+        app.sessions = vec![a, b.clone(), c];
         app.refilter();
 
         let g = &app.groups[0];
@@ -843,6 +843,18 @@ mod tests {
         assert_eq!(g.asking, 1);
         assert_eq!(g.cost, Some(3.5));
         assert_eq!(app.matched, 3);
+
+        // On a machine nobody has read for a while, as the header counts it.
+        b.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            unread_secs: Some(600),
+            ..Default::default()
+        });
+        app.sessions = vec![b];
+        app.refilter();
+        let g = &app.groups[0];
+        assert_eq!((g.sessions, g.running, g.waiting, g.asking), (1, 0, 0, 0));
+        assert_eq!(g.cost, Some(2.0));
     }
 
     /// Folding hides the members and keeps the cursor on the heading; unfolding

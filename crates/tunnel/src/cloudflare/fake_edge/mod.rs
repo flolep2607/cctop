@@ -75,11 +75,12 @@ pub(crate) fn closed_tcp_port() -> SocketAddr {
 
 /// The fake edge's server-side TLS configuration, for either transport.
 pub(crate) fn server_tls(alpn: &[u8]) -> rustls::ServerConfig {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let key = rustls_pemfile::private_key(&mut &KEY[..])
         .expect("key.pem parses")
         .expect("a key in key.pem");
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = rustls::ServerConfig::builder_with_provider(crate::crypto_provider().into())
+        .with_safe_default_protocol_versions()
+        .expect("ring speaks TLS 1.2 and 1.3")
         .with_no_client_auth()
         .with_single_cert(vec![certificate()], key)
         .expect("a usable test certificate");

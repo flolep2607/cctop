@@ -15,6 +15,10 @@ use std::sync::LazyLock;
 /// skipped rather than fatal.
 pub fn for_each_jsonl<F: FnMut(&Value)>(path: &Path, mut f: F) -> std::io::Result<()> {
     for_each_line(path, |line, oversized| {
+        // Three quarters of a Claude transcript's bytes, and nobody's to read.
+        if super::claude_line::is_request_record(line) {
+            return;
+        }
         if oversized {
             if let Some(slim) = slim_oversized(line) {
                 f(&slim);
@@ -176,6 +180,11 @@ pub fn tool_detail(name: &str, input: &Value) -> (String, Option<String>) {
             let short = flatten(cmd, 300);
             let full = (full_differs(&short, cmd)).then(|| cmd.to_string());
             return (short, full);
+        }
+        // OpenCode 2's name for its `bash`. Only with a command line: Codex has
+        // a `shell` too, whose command is an argv.
+        "shell" if !str_field(input, "command").is_empty() => {
+            return tool_detail("bash", input);
         }
         "Agent" | "agent" => {
             let p = str_field(input, "prompt");
@@ -436,8 +445,27 @@ fn full_differs(short: &str, full: &str) -> bool {
 /// `newString`, and neither records a `structuredPatch` — so the hunks are the
 /// literal before and after rather than a minimal hunk. That is still the right
 /// thing to put in front of a reader asking what the session changed.
+///
+/// `agy` can put several replacements in one call, as an `Edits` list, and the
+/// call's diff is all of them.
 pub fn edit_delta(input: &Value) -> Option<super::Delta> {
     let mut delta = super::Delta::default();
+    for edit in input
+        .get("Edits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(one) = edit_delta(&serde_json::json!({
+            "old_string": edit.get("Target"),
+            "new_string": edit.get("Replacement"),
+        })) {
+            delta.added += one.added;
+            delta.removed += one.removed;
+            let room = crate::config::MAX_DIFF_LINES - delta.hunks.len();
+            delta.hunks.extend(one.hunks.into_iter().take(room));
+        }
+    }
     let string = |snake: &str, camel: &str| {
         input
             .get(snake)

@@ -142,7 +142,17 @@ impl App {
         }
         // What is offered depends on the machine: a row on another one offers
         // what that machine has, which may be an agent this one lacks, and
-        // starts the ones both have there.
+        // starts the ones both have there. A `--host` may never have been
+        // asked, so it is now; the offer is rebuilt when it says.
+        if let Some(target) = self.launch_remote.as_ref().filter(|t| !t.peer) {
+            let host = target.host.clone();
+            self.preconnect(&host, true);
+        }
+        if let Some(target) = self.launch_remote.as_ref().filter(|t| t.peer) {
+            let host = target.host.clone();
+            self.ask_peer_agents(&host);
+        }
+        self.load_recent();
         self.launch_offer.clear();
         self.refresh_launch_offer(true);
         if self.launch_offer.is_empty() {
@@ -178,17 +188,21 @@ impl App {
         {
             return;
         }
-        let also = self
-            .launch_remote
-            .as_ref()
-            .filter(|target| !target.peer)
-            .map(|target| target.host.clone())
-            .map(|host| self.remote_agents(&host).to_vec())
-            .unwrap_or_default();
-        let offer = tabs::choices(&self.open_rmux(), &also);
+        let (also, here) = match &self.launch_remote {
+            None => (Vec::new(), true),
+            Some(target) if target.peer => match self.peer_agents.get(&target.host) {
+                Some(Some(Ok(there))) => (there.names.clone(), false),
+                // Not known: this machine's, with a line saying whose they
+                // are ([`App::peer_note`]).
+                _ => (Vec::new(), true),
+            },
+            Some(target) => (self.remote_agents(&target.host).to_vec(), true),
+        };
+        let mut offer = tabs::choices(&self.open_rmux(), &also, here);
         if offer.is_empty() {
             return;
         }
+        offer.extend(self.recent_choices());
         let was = self.launch_offer.get(self.launch_cursor).map(|c| c.label());
         self.launch_offer = offer;
         self.launch_cursor = match self
@@ -211,7 +225,8 @@ impl App {
     /// is another machine, and an agent beside it is the likelier want — and
     /// one keystroke in the directory field puts it back here.
     ///
-    /// An ssh `--host` launches under `cctop sandbox` here; a sibling on the
+    /// An ssh `--host` starts its own agent when it has said it has one, and
+    /// `cctop sandbox` here otherwise; a sibling on the
     /// Cloudflare account starts the agent itself, over its tunnel, with no
     /// ssh route needed. Taken unchecked either way, as an offline host is,
     /// and checked in the tab — by the sandbox, or by the sibling.
@@ -410,6 +425,9 @@ impl App {
         if session.leftover {
             self.set_status(cctop_core::archive::LEFTOVER);
             return;
+        }
+        if let Some(why) = session.archived_refusal() {
+            return self.set_status(format!("Not resumed: {why}"));
         }
         let Some(argv) = session.resume_argv() else {
             self.set_status(format!(
@@ -1184,15 +1202,16 @@ impl App {
         }
     }
 
-    /// Whether the launcher's pick is an agent already running somewhere.
+    /// Whether the launcher's pick has a place of its own: an agent already
+    /// running somewhere, or a launch to be made again where it was.
     ///
     /// Reattaching lands wherever that agent already is, so a directory typed
     /// for it would be accepted and then ignored — which is worse than the key
     /// not being offered.
-    pub(super) fn launch_is_reattach(&self) -> bool {
+    pub(super) fn launch_is_placed(&self) -> bool {
         matches!(
             self.launch_offer.get(self.launch_cursor),
-            Some(tabs::Choice::Waiting(_))
+            Some(tabs::Choice::Waiting(_) | tabs::Choice::Recent(_))
         )
     }
 
@@ -1201,6 +1220,11 @@ impl App {
         let Some(choice) = self.launch_offer.get(self.launch_cursor).cloned() else {
             return;
         };
+        // Started by [`App::start_recent`], which comes back here with the
+        // launch it stands for once that is known to be what its row says.
+        if let tabs::Choice::Recent(_) = choice {
+            return;
+        }
         // A remote location takes another road entirely: the agent runs here
         // under `cctop sandbox`, or the shell over ssh. Reattaching ignores it.
         if let Some(target) = self.launch_remote.clone()
@@ -1235,7 +1259,7 @@ impl App {
         let starting = match &choice {
             tabs::Choice::Start(argv) => Self::profile_provider(argv),
             tabs::Choice::Handoff(target) => cctop_core::pricing::Provider::parse(&target.agent),
-            tabs::Choice::Waiting(_) => None,
+            tabs::Choice::Waiting(_) | tabs::Choice::Recent(_) => None,
         };
         // The account a fresh agent starts under: the one `p` picked for a bare
         // launch, the one on the line for a handoff, which names it outright.
@@ -1244,7 +1268,7 @@ impl App {
                 Self::profile_provider(argv).and_then(|p| self.chosen_profile(p))
             }
             tabs::Choice::Handoff(target) => target.profile(),
-            tabs::Choice::Waiting(_) => None,
+            tabs::Choice::Waiting(_) | tabs::Choice::Recent(_) => None,
         };
         let (argv, own) = match &choice {
             // Reattaching: the agent chose its own command long ago, and the
@@ -1268,6 +1292,7 @@ impl App {
                 let own = tabs::Own::Mux(cctop_core::rmux::free_name(&target.agent));
                 (target.argv(vec![target.agent.clone()]), own)
             }
+            tabs::Choice::Recent(_) => return,
         };
         // The offer is a snapshot, and an agent can finish in the time the modal
         // is up. Attaching to a session that has gone spawns a client that exits
@@ -1321,6 +1346,7 @@ impl App {
             tabs::Choice::Start(_) => self.launch_profile().map(|p| p.name.clone()),
             tabs::Choice::Handoff(target) => target.account.clone(),
             tabs::Choice::Waiting(agent) => agent.profile.clone(),
+            tabs::Choice::Recent(_) => None,
         };
         // The tab is named after the agent, not after the brief it was handed:
         // `Pane::launch` names it from the argv it was given, and that argv now
@@ -1365,6 +1391,10 @@ impl App {
             true => " — it will outlive cctop",
             false => "",
         };
+        if let tabs::Choice::Start(bare) = &choice {
+            let record = self.launch_record(bare, cwd.as_deref());
+            self.launched(record, pane.pid, pane.rmux.clone());
+        }
         match self.launch_into {
             LaunchInto::Split { stacked } => {
                 let Some(tab) = self.active_tab() else { return };
@@ -1388,7 +1418,7 @@ impl App {
                     .unwrap_or_default();
                 format!("Reattached to {label}{at} — it was never gone")
             }
-            tabs::Choice::Start(_) | tabs::Choice::Handoff(_) => {
+            _ => {
                 let where_ = cwd
                     .map(|dir| format!(" in {}", cctop_core::util::tildify(&dir.to_string_lossy())))
                     .unwrap_or_default();

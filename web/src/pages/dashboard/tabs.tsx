@@ -29,7 +29,7 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
   if (!tabs?.length) return null;
   return (
     <>
-      <nav className="flex flex-wrap gap-1.5" aria-label="Open tabs">
+      <nav className="touch-targets flex flex-wrap gap-1.5 compact:flex-nowrap compact:overflow-x-auto" aria-label="Open tabs">
         {tabs.map((t) => (
           <Button
             key={t.name}
@@ -48,15 +48,15 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
       </nav>
       {open && (
         <div className="bg-card overflow-hidden rounded-xl border shadow-xs">
-          <div className="text-muted-foreground flex items-center gap-2 border-b px-3 py-1.5 text-xs">
-            <SquareTerminal className="size-3.5" />
-            {open.tab.label}
-            {open.tab.cwd && <span>· {shortPath(open.tab.cwd)}</span>}
+          <div className="touch-targets text-muted-foreground flex items-center gap-2 border-b px-3 py-1.5 text-xs pointer-coarse:py-0">
+            <SquareTerminal className="size-3.5 shrink-0" />
+            <span className="truncate">{open.tab.label}</span>
+            {open.tab.cwd && <span className="truncate">· {shortPath(open.tab.cwd)}</span>}
             <span className="flex-1" />
             {open.term && (
               <button
                 type="button"
-                className="hover:text-foreground inline-flex items-center gap-1"
+                className="hover:text-foreground inline-flex shrink-0 items-center gap-1"
                 title="Open in a window of its own — the drawer closes, since a share admits one browser"
                 onClick={() => {
                   const tab = open.tab;
@@ -78,7 +78,11 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
                 title="Terminal"
                 onBroken={() => {
                   const tab = open.tab;
-                  mint(tab.name, true).then((term) => setOpen((o) => (o?.tab.name === tab.name && o.term?.url !== term.url ? { tab, term } : o)), () => {});
+                  mint(tab.name, true).then(
+                    (term) => setOpen((o) => (o?.tab.name === tab.name && o.term?.url !== term.url ? { tab, term } : o)),
+                    // The dead frame goes, or it would hide the error.
+                    (e) => setOpen((o) => (o?.tab.name === tab.name ? { tab, error: String((e as Error).message || e) } : o)),
+                  );
                 }}
               />
             ) : (

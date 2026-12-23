@@ -1103,7 +1103,7 @@ A schedule is a [[schedule]] in cctop's config.toml:
 name = \"deps\"
 when = \"Mon..Fri 08:00\"     # systemd calendar time
 dir = \"~/src/app\"
-harness = \"claude\"          # claude, codex, devin or opencode
+harness = \"claude\"          # claude, codex, devin, opencode or agy
 prompt = \"Bump outdated dependencies and run the tests\"
 # account = \"work\", model = \"sonnet\", enabled = false
 

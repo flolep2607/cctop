@@ -189,6 +189,20 @@ fn answer(event: &str, advice: Option<String>) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
+/// What an Antigravity hook with nothing to say prints.
+///
+/// `agy` reads every hook's stdout as JSON, and documents `{}` as the answer
+/// that changes nothing: a tool call carries on to the person's own rules and
+/// prompts, a turn that is ending ends.
+const AGY_NO_OPINION: &str = "{}";
+
+/// Whether a payload is the Antigravity CLI's, the one harness that names its
+/// event in camelCase.
+fn is_agy(payload: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .is_ok_and(|body| body.get("hookEventName").is_some())
+}
+
 /// What to write for this event, or `None` for the silence every other event
 /// gets. Separate from the writing so it can be asserted on.
 fn answer_for(event: &str) -> Option<&'static str> {
@@ -229,7 +243,9 @@ fn forward(args: &[String], advice: &std::sync::mpsc::Sender<Option<String>>) {
     };
 
     let chain = ancestry();
-    let _ = advice.send(crate::advise::consider(&name, &payload, &chain));
+    let said = crate::advise::consider(&name, &payload, &chain)
+        .or_else(|| is_agy(&payload).then(|| AGY_NO_OPINION.to_string()));
+    let _ = advice.send(said);
     let Some(event) = envelope_value(&name, &payload, &chain) else {
         return;
     };
@@ -572,6 +588,75 @@ fn yolo_verdict(
     allows(session).then_some(body)
 }
 
+/// The one thing `cctop agy-yolo-hook` prints besides [`AGY_NO_OPINION`].
+///
+/// `auto_approve`, not `allow`: `allow` only passes the call on to the normal
+/// permission check, and this is what answers that check. It still honours the
+/// person's own `ask` and `deny` rules.
+pub const AGY_APPROVE: &str = r#"{"decision":"auto_approve"}"#;
+
+/// `cctop agy-yolo-hook PreToolUse` — YOLO for the Antigravity CLI.
+///
+/// [`yolo_hook`]'s sibling and as narrow: it approves a tool call only in a
+/// session YOLO is on for and only in the process it was switched on in, by
+/// the same [`crate::yolo::allows`]. Everything else — another event, a
+/// payload that will not parse, a deadline that passed, a panic — is `{}`,
+/// which leaves the call to `agy`'s own rules and prompt. It never denies, and
+/// it exits 0 always.
+///
+/// `agy` has no event for a prompt about to go up, so this one fires on every
+/// tool call, and cannot tell which of them would have asked. So nothing is
+/// added to the list of prompts YOLO allowed: that would count every file read.
+///
+// ponytail: a call bigger than MAX_EVENT — a very large file written whole —
+// does not parse, and so still asks.
+pub fn agy_yolo_hook(args: &[String]) -> i32 {
+    // Not the exit the other two install: `{}` is still owed.
+    std::panic::set_hook(Box::new(|_| {}));
+    let event = args.first().cloned().unwrap_or_default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let verdict = std::panic::catch_unwind(|| {
+            let mut payload = Vec::new();
+            let read = std::io::stdin().take(MAX_EVENT).read_to_end(&mut payload);
+            read.is_ok()
+                && agy_yolo_verdict(&event, &payload, |id| crate::yolo::allows(id, &ancestry()))
+        });
+        let _ = tx.send(verdict.unwrap_or(false));
+    });
+    let answer = match rx.recv_timeout(DEADLINE) {
+        Ok(true) => AGY_APPROVE,
+        _ => AGY_NO_OPINION,
+    };
+    use std::io::Write;
+    // `println!` panics on a closed stdout; see [`answer`].
+    let _ = writeln!(std::io::stdout(), "{answer}");
+    0
+}
+
+/// Whether the payload is a tool call YOLO approves. `allows` is the switch.
+///
+/// A subagent's call names its own conversation and the one it belongs to;
+/// the switch is the latter's, as it is for Claude Code's subagents.
+fn agy_yolo_verdict(event: &str, payload: &[u8], allows: impl FnOnce(&str) -> bool) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let field = |key: &str| {
+        body.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    let tool = body.pointer("/toolCall/name").and_then(|v| v.as_str());
+    event == "PreToolUse"
+        && field("hookEventName") == Some("PreToolUse")
+        // A question is for the person; approving it answers nothing.
+        && tool.is_some_and(|t| !t.is_empty() && t != "ask_question")
+        && field("rootConversationId")
+            .or_else(|| field("conversationId"))
+            .is_some_and(allows)
+}
+
 /// Write one framed event to every cctop that will take it.
 fn deliver(line: &[u8]) {
     let Some(dir) = socket_dir() else { return };
@@ -638,6 +723,12 @@ enum Unreachable {
     Dead,
     /// A peer that is there and did not answer in the time left.
     Wedged,
+}
+
+/// A connection to whatever listens on `path`, never waited for: `None` as well
+/// for one that is stopped with its queue full.
+pub(crate) fn reach(path: &Path) -> Option<std::os::unix::net::UnixStream> {
+    connect(path, DEADLINE).ok()
 }
 
 /// Reach one peer inside `limit`, or say what it was instead of answering.
@@ -871,6 +962,10 @@ fn walk(pid: u32, mut parent: impl FnMut(u32) -> Option<u32>) -> Vec<u32> {
 /// Claude Code's spelling wholesale, while the older `notify` program keeps its
 /// own.
 ///
+/// The Antigravity CLI spells them `hookEventName`, `conversationId` and `cwd`,
+/// with `rootConversationId` for the conversation a subagent belongs to — which
+/// is the one with a row, so it is the session and the subagent's is the agent.
+///
 /// A value rather than the line itself, so the hook can read the facts it
 /// normalised — the event, session and directory a checkpoint needs — without
 /// a second parse of every harness's spelling; [`line_of`] frames it.
@@ -879,20 +974,40 @@ fn envelope_value(name: &str, payload: &[u8], pids: &[u32]) -> Option<serde_json
     let field = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or_default();
     // The first of these keys the payload actually carries.
     let first = |keys: &[&str]| keys.iter().map(|k| field(k)).find(|v| !v.is_empty());
+    let (conversation, root) = (field("conversationId"), field("rootConversationId"));
+    let agy_subagent = !root.is_empty() && root != conversation;
     let event = serde_json::json!({
         // The event name is in the payload, but an installer can also pass it as
         // an argument — taking it from the command line means a harness whose
         // payload spells it differently still lands in the right bin.
         "event": match name.is_empty() {
-            true => first(&["hook_event_name", "type"]).unwrap_or_default(),
+            true => first(&["hook_event_name", "type", "hookEventName"]).unwrap_or_default(),
+            // `agy` ends a subagent with the event it ends a turn with, and
+            // the turn that spawned it is still going. With work of its own
+            // still out the subagent is too, and a finish is never taken back.
+            false if agy_subagent && name == "Stop" => {
+                match body.get("fullyIdle").and_then(|v| v.as_bool()) {
+                    Some(false) => "SubagentStart",
+                    _ => "SubagentStop",
+                }
+            }
+            false if agy_subagent && name == "SessionStart" => "SubagentStart",
             false => name,
         },
-        "session_id": first(&["session_id", "thread-id", "conversation_id", "sessionID"])
-            .unwrap_or_default(),
+        "session_id": first(&[
+            "session_id",
+            "thread-id",
+            "conversation_id",
+            "sessionID",
+            "rootConversationId",
+            "conversationId",
+        ])
+        .unwrap_or_default(),
         // Cursor sends no `cwd` at all: the directory it is working in is the
         // first of its workspace roots, which is an array rather than a string.
         "cwd": first(&["cwd", "directory"]).unwrap_or_else(|| {
             body.get("workspace_roots")
+                .or_else(|| body.get("workspacePaths"))
                 .and_then(|v| v.as_array())
                 .and_then(|roots| roots.first())
                 .and_then(|v| v.as_str())
@@ -901,7 +1016,10 @@ fn envelope_value(name: &str, payload: &[u8], pids: &[u32]) -> Option<serde_json
         // Every event fired inside a subagent carries it, and it is the id
         // cctop's own subagent transcripts are named after. Cursor spells it
         // `subagent_id`.
-        "agent_id": first(&["agent_id", "subagent_id"]).unwrap_or_default(),
+        "agent_id": match agy_subagent {
+            true => conversation,
+            false => first(&["agent_id", "subagent_id"]).unwrap_or_default(),
+        },
         // Which of the many things `Notification` means — see
         // [`notification_signal`]. Absent on every other event, and on a Claude
         // Code old enough not to send it.
@@ -965,6 +1083,11 @@ pub(super) fn envelope(name: &str, payload: &[u8], pids: &[u32]) -> Option<Vec<u
 /// its next tick is a session at rest.
 fn waiting_on(body: &serde_json::Value) -> usize {
     const WAKES: &[&str] = &["workflow", "subagent", "teammate", "cloud session"];
+    // Antigravity counts for itself: a turn can end with work still out that
+    // starts the next one, and `fullyIdle` is whether this one did not.
+    if body.get("fullyIdle").and_then(|v| v.as_bool()) == Some(false) {
+        return 1;
+    }
     body.get("background_tasks")
         .and_then(|v| v.as_array())
         .map_or(0, |tasks| {
@@ -979,12 +1102,28 @@ fn waiting_on(body: &serde_json::Value) -> usize {
         })
 }
 
-/// The longest [`ask_of`] summary kept: enough for a command line or a path,
-/// and bounded so a tool input the size of a file never rides every event.
-pub(crate) const MAX_ASK: usize = 300;
+/// The most characters of an [`ask_of`] kept. All of nearly every command a
+/// person is asked about, since what is left out is approved unseen; and
+/// bounded, so a heredoc the size of a file never rides every event and every
+/// page's copy of the table.
+pub(crate) const MAX_ASK: usize = 4000;
 
-/// One line saying what a `PermissionRequest` wants to do — `Bash: rm -rf
-/// build`, `Edit: src/main.rs` — or `None` for every other event.
+/// `ask` within [`MAX_ASK`], saying so when it is not all there.
+///
+/// In the text itself rather than a flag beside it, so every place that shows
+/// the prompt says it — a page or a peer older than this one included. A bare
+/// `…` would not do: agents write those themselves.
+pub(crate) fn bounded_ask(ask: &str) -> String {
+    let left = ask.chars().count().saturating_sub(MAX_ASK);
+    if left == 0 {
+        return ask.to_string();
+    }
+    let kept: String = ask.chars().take(MAX_ASK).collect();
+    format!("{kept}\n[cut here: {left} more characters — read the rest in its terminal]")
+}
+
+/// What a `PermissionRequest` wants to do — `Bash: rm -rf build`, `Edit:
+/// src/main.rs` — or `None` for every other event.
 ///
 /// Only the permission events, because this is the question a person is being
 /// asked to say yes to; every other event is answered by nobody. The one field
@@ -1053,21 +1192,97 @@ fn ask_of(body: &serde_json::Value) -> Option<String> {
             }
         }
     };
-    // One line, because it is shown on one: a heredoc's body is not what the
-    // person needs to see to recognise the command.
+    // Every line of it: the second line of a command runs as surely as the
+    // first, and this is shown beside an Allow button.
     let line: String = line
-        .split(['\n', '\r'])
-        .next()
-        .unwrap_or_default()
+        .trim_end()
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
         .collect();
-    Some(crate::util::truncate(&line, MAX_ASK))
+    Some(bounded_ask(&line))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agy(event: &str, conversation: &str, root: &str, extra: serde_json::Value) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "hookEventName": event,
+            "cwd": "",
+            "workspacePaths": ["/w"],
+            "conversationId": conversation,
+            "rootConversationId": root,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    #[test]
+    fn an_agy_event_lands_on_the_row_it_is_about() {
+        let read = |event: &str, payload: &[u8]| {
+            let line = envelope(event, payload, &[7]).unwrap();
+            parse(std::str::from_utf8(&line).unwrap()).unwrap()
+        };
+        let none = serde_json::json!({});
+        let turn = read(
+            "PreInvocation",
+            &agy("PreInvocation", "c", "c", none.clone()),
+        );
+        assert_eq!(turn.session_id, "c");
+        assert_eq!(turn.agent, None);
+        assert_eq!(turn.reported.signal, Signal::Busy);
+        assert_eq!(turn.reported.cwd, "/w");
+
+        for (idle, signal) in [(true, Signal::Idle), (false, Signal::Busy)] {
+            let extra = serde_json::json!({ "fullyIdle": idle });
+            let stop = read("Stop", &agy("Stop", "c", "c", extra));
+            assert_eq!(stop.reported.signal, signal, "fullyIdle: {idle}");
+        }
+
+        // A subagent finishing is not the session finishing.
+        let extra = serde_json::json!({ "fullyIdle": true });
+        let sub = read("Stop", &agy("Stop", "child", "c", extra));
+        assert_eq!(sub.session_id, "c");
+        assert_eq!(sub.finished_agent.as_deref(), Some("child"));
+        assert_eq!(sub.reported.signal, Signal::Busy);
+
+        // Nor is one waiting on its own background work finished at all.
+        let extra = serde_json::json!({ "fullyIdle": false });
+        let sub = read("Stop", &agy("Stop", "child", "c", extra));
+        assert_eq!(sub.finished_agent, None);
+        assert_eq!(sub.agent.as_deref(), Some("child"));
+        assert_eq!(sub.reported.signal, Signal::Busy);
+
+        assert!(is_agy(&agy("Stop", "c", "c", none)));
+        assert!(!is_agy(br#"{"hook_event_name":"Stop"}"#));
+    }
+
+    /// Yes to a tool call of the session the switch is on for, its subagents'
+    /// included, and to nothing else.
+    #[test]
+    fn agy_yolo_approves_only_a_tool_call_of_its_own_session() {
+        let on = |id: &str| id == "on";
+        let tool = |name: &str| serde_json::json!({ "toolCall": { "name": name } });
+        let run = || tool("run_command");
+        let pre = "PreToolUse";
+        let ask = |event: &str, payload: Vec<u8>| agy_yolo_verdict(event, &payload, on);
+        assert!(ask(pre, agy(pre, "on", "on", run())));
+        assert!(ask(pre, agy(pre, "child", "on", run())));
+        // Older than `rootConversationId`.
+        assert!(ask(pre, agy(pre, "on", "", run())));
+
+        assert!(!ask(pre, agy(pre, "off", "off", run())));
+        assert!(!ask(pre, agy(pre, "on", "off", run())));
+        assert!(!ask(pre, agy(pre, "", "", run())));
+        assert!(!ask(pre, agy(pre, "on", "on", tool("ask_question"))));
+        assert!(!ask(pre, agy(pre, "on", "on", serde_json::json!({}))));
+        assert!(!ask("Stop", agy(pre, "on", "on", run())));
+        assert!(!ask(pre, agy("Stop", "on", "on", run())));
+        assert!(!ask(pre, b"{".to_vec()));
+    }
 
     /// The chain stops where it stops being about an agent: init is nobody's
     /// parent worth reporting, and a table read while it changes must not be
@@ -1127,7 +1342,8 @@ mod tests {
         let ask = |raw: &str| ask_of(&serde_json::from_str(raw).unwrap());
         assert_eq!(
             ask(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build\necho done"}}"#).as_deref(),
-            Some("Bash: rm -rf build")
+            Some("Bash: rm -rf build\necho done"),
+            "the second line runs too"
         );
         assert_eq!(
             ask(r#"{"hook_event_name":"PermissionRequest","tool_name":"Edit","tool_input":{"file_path":"/w/src/main.rs","old_string":"a"}}"#).as_deref(),
@@ -1145,9 +1361,13 @@ mod tests {
         );
         let long = format!(
             r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"{}"}}}}"#,
-            "x".repeat(2000)
+            "x".repeat(MAX_ASK)
         );
-        assert_eq!(ask(&long).unwrap().chars().count(), MAX_ASK);
+        let long = ask(&long).unwrap();
+        assert!(
+            long.ends_with("x\n[cut here: 6 more characters — read the rest in its terminal]"),
+            "{long}"
+        );
     }
 
     /// The line shown beside an Allow button, which is the whole reason to read
@@ -1172,7 +1392,7 @@ mod tests {
             Some("Which database should this use?"),
             "the agent's own sentence beats an assembled one"
         );
-        // A path, and a prompt long enough to need cutting down to one line.
+        // A path, and a command longer than anything shown used to be.
         let path = ask_of(&serde_json::json!({
             "type": "permission.asked",
             "tool_name": "edit",
@@ -1182,10 +1402,9 @@ mod tests {
         let long = ask_of(&serde_json::json!({
             "type": "permission.asked",
             "tool_name": "shell",
-            "tool_input": { "command": format!("echo {}\nsecond line", "x".repeat(MAX_ASK)) },
+            "tool_input": { "command": format!("echo {}\nsecond line", "x".repeat(900)) },
         }));
-        assert_eq!(long.as_ref().map(|l| l.chars().count()), Some(MAX_ASK));
-        assert!(!long.unwrap_or_default().contains('\n'));
+        assert!(long.unwrap_or_default().ends_with("x\nsecond line"));
         // Not a permission event, so no line at all.
         assert!(ask_of(&serde_json::json!({ "type": "session.idle" })).is_none());
     }

@@ -444,7 +444,7 @@ impl Request {
     ///
     /// Compared weakly, as RFC 9110 says `If-None-Match` is: a `W/` on either
     /// side is ignored. Every tag here is weak anyway — see [`Packed`].
-    fn holds(&self, etag: &str) -> bool {
+    pub fn holds(&self, etag: &str) -> bool {
         let bare = |t: &str| t.trim().trim_start_matches("W/").to_string();
         let etag = bare(etag);
         self.if_none_match
@@ -508,6 +508,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -759,7 +760,7 @@ impl Packed {
 /// A weak ETag naming `body`. Not a security property — a tag only ever
 /// decides whether to resend bytes the browser could ask for anyway — so a
 /// fast 64-bit hash with the length beside it is plenty.
-fn etag_of(body: &[u8]) -> String {
+pub fn etag_of(body: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut h);
@@ -880,7 +881,8 @@ pub fn respond_revalidated(
     content_type: &str,
     body: &[u8],
 ) {
-    respond_tagged(stream, request, content_type, body, REVALIDATE, "");
+    let etag = etag_of(body);
+    respond_tagged(stream, request, content_type, &etag, body, REVALIDATE, "");
 }
 
 /// A body tagged like [`respond_revalidated`]'s but never kept: `no-store`, so
@@ -891,30 +893,32 @@ pub fn respond_revalidated(
 /// getting through. The table carries titles and prompts, so it stays out of
 /// the browser's disk cache as every transcript-bearing route does; the page
 /// holds the copy it already parsed, and an unchanged table costs it a `304`
-/// rather than the whole body again.
+/// rather than the whole body again. `etag` is the caller's, because what is
+/// sent may be only the part of the table that moved.
 ///
 /// `extra` is more headers, each ending in CRLF, sent on a `304` too.
 pub fn respond_tagged_unkept(
     stream: &mut TcpStream,
     request: &Request,
     content_type: &str,
+    etag: &str,
     body: &[u8],
     extra: &str,
 ) {
-    respond_tagged(stream, request, content_type, body, NO_STORE, extra);
+    respond_tagged(stream, request, content_type, etag, body, NO_STORE, extra);
 }
 
 fn respond_tagged(
     stream: &mut TcpStream,
     request: &Request,
     content_type: &str,
+    etag: &str,
     body: &[u8],
     cache: &str,
     extra: &str,
 ) {
-    let etag = etag_of(body);
-    if request.holds(&etag) {
-        return not_modified(stream, request, &etag, cache, extra);
+    if request.holds(etag) {
+        return not_modified(stream, request, etag, cache, extra);
     }
     let worth = body.len() >= COMPRESS_FROM && compressible(content_type);
     let packed = (worth && request.accepts_gzip())
@@ -923,7 +927,7 @@ fn respond_tagged(
     let head = Head {
         content_type,
         cache,
-        etag: Some(&etag),
+        etag: Some(etag),
         encoding: packed.as_ref().map(|_| Encoding::Gzip),
         vary: worth,
         extra,

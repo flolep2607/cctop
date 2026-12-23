@@ -3,7 +3,8 @@
 [← back to the README](../README.md)
 
 A rate-limit window is use-it-or-lose-it. Claude gives an account five hours and
-seven days; Codex gives it five. When one resets, whatever was not spent is gone
+seven days; Codex gives it whichever its plan has, from five hours to thirty
+days. When one resets, whatever was not spent is gone
 — nobody is billed for it and nobody mentions it, so the most expensive thing
 about a subscription is invisible: the weeks that used a third of it.
 

@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://code.claude.com/docs/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://code.claude.com/docs/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -10,87 +18,110 @@
 
 Several products share the Claude Code name. This page covers the `claude-code-action` workflow integration, which you configure with workflow files in your repository. For the related products, see:
 
-* [Code Review](/docs/en/code-review): automatic review on every pull request, without writing a workflow
-* [Claude Code in the cloud](/docs/en/claude-code-on-the-web): Claude Code sessions that run on cloud infrastructure instead of your machine
-* [Claude Agent SDK](/docs/en/agent-sdk/overview): custom automation outside GitHub Actions. The Claude Code GitHub Action is built on the SDK
-* [GitHub Enterprise Server](/docs/en/github-enterprise-server): Claude Code with self-hosted GitHub
+* [Code Review](https://code.claude.com/docs/en/code-review.md): automatic review on every pull request, without writing a workflow
+* [Claude Code in the cloud](https://code.claude.com/docs/en/claude-code-on-the-web.md): Claude Code sessions that run on cloud infrastructure instead of your machine
+* [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview.md): custom automation outside GitHub Actions. The Claude Code GitHub Action is built on the SDK
+* [GitHub Enterprise Server](https://code.claude.com/docs/en/github-enterprise-server.md): Claude Code with self-hosted GitHub
 
 ## Setup
 
 You can set up the Claude Code GitHub Action in one of two ways:
 
-* **Quick setup**: run `/install-github-app` from Claude Code. Claude Code installs the GitHub App, adds your authentication secret, and prepares the workflow pull request for you
+* **Quick setup**: run `/install-github-app` from Claude Code, which sets up the authentication secret and workflow files for you
 * **Manual setup**: install the app, add the secret, and copy the workflow file into your repository yourself. Use this path when you don't run Claude Code locally, when the command fails, or when you want full control of the workflow files
 
 For either path, you need admin access to the repository.
 
 ### Quick setup
 
-`/install-github-app` works only with github.com repositories. If your repository's git remote is on gitlab.com or bitbucket.org, the command prints a notice and exits instead of starting setup. To run Claude Code from GitLab pipelines, see [Claude Code GitLab CI/CD](/docs/en/gitlab-ci-cd).
+`/install-github-app` works only with github.com repositories. If your repository's git remote is on gitlab.com or bitbucket.org, the command prints a notice and exits instead of starting setup. To run Claude Code from GitLab pipelines, see [Claude Code GitLab CI/CD](https://code.claude.com/docs/en/gitlab-ci-cd.md).
 
-Before you start, install the [GitHub CLI](https://cli.github.com) and authenticate it with `gh auth login`. Claude Code checks for it and warns you if it's missing.
+During quick setup, you install the Claude GitHub App in your browser, then create and merge a pull request.
 
-Open `claude` in the repository you want to connect, run `/install-github-app`, and follow the prompts. Claude Code installs the Claude GitHub App, then sets up an authentication secret for the workflows:
+**1. Sign in to the GitHub CLI**
 
-* If Claude Code already has an API key, it reuses that key, and offers to keep the repository's existing `ANTHROPIC_API_KEY` secret if one is already set
-* Otherwise, choose between creating a long-lived token with your Claude subscription and pasting in an API key
+Install the [GitHub CLI](https://cli.github.com). If you aren't signed in yet, run `gh auth login` in your shell.
 
-Claude Code saves the credential as a repository secret, named `ANTHROPIC_API_KEY` for an API key or `CLAUDE_CODE_OAUTH_TOKEN` for a subscription token.
+**2. Start setup from Claude Code**
 
-Claude Code then pushes a branch with the workflow files you select, already set to use that secret, and opens GitHub in your browser with a pull request ready to create. Create and merge that pull request, and `@claude` works in the repository.
+In your shell, run `claude` in the repository you want to connect. At the Claude Code prompt, run `/install-github-app`.
 
-To stop setup partway through, press Esc. A step already in progress finishes, and no later step starts. The closing message lists what already happened in the repository, such as a pushed branch or a saved secret.
+If setup reports missing GitHub CLI permissions, run the command it prints and start again.
 
-If you select the review workflow, Claude posts each review on the pull request itself, as an inline comment on each issue it finds or as one summary comment when it finds none. Claude skips some pull requests, such as drafts. The [review workflow example](#run-a-skill) uses the same skill and lists them. Before v2.1.229, Claude wrote its review only to the workflow run log.
+**3. Install the Claude GitHub App**
 
-To update a review workflow that an earlier version generated, do one of the following:
+When the [Claude GitHub App](https://github.com/apps/claude) page opens in your browser, install the app and give it access to your repository. Then return to Claude Code and press Enter.
 
-* Run `/install-github-app` again. When the repository already has a `claude.yml`, select **Update workflow file with latest version**. Claude Code pushes fresh copies of the workflow files to a new branch and opens the pull request, the same as a first install.
-* Add the `--comment` argument and the `claude_args` line from the [review workflow example](#run-a-skill) to the checked-in file yourself, which keeps any other edits you made to it.
+**4. Select the workflows**
 
-After installing the GitHub App, Claude Code asks whether to continue with GitHub Actions setup. Choose **Skip for now** to stop with only the GitHub App installed. Run `/install-github-app` again later to finish the workflow and secret steps.
+Select **Set up GitHub Actions workflows**. To stop with only the app installed, decline the workflow setup and run `/install-github-app` again later.
 
-<Note>
-  * When you install the GitHub App, you grant it several permissions. See [GitHub App permissions](#github-app-permissions) for the full set
-  * Quick setup works with the Claude API and Claude subscriptions. If you use Amazon Bedrock, Google Cloud's Agent Platform, or Microsoft Foundry, see [Use Claude Code GitHub Actions with cloud providers](/docs/en/github-actions-cloud-providers)
-</Note>
+In the workflow list, deselect the `@claude` mentions workflow or the pull request review workflow if you don't want both.
+
+If the repository already has a `claude.yml` workflow file, an update prompt replaces the workflow list. To keep your file, select **Skip workflow update (configure secrets only)**, then skip the pull request step.
+
+**5. Choose a credential for the workflows**
+
+When asked, choose between creating a long-lived token with your Claude subscription and pasting in an API key. If Claude Code already has an API key, you skip this question and use that key.
+
+By default, Claude Code saves the credential as a repository secret, named `ANTHROPIC_API_KEY` for an API key or `CLAUDE_CODE_OAUTH_TOKEN` for a subscription token.
+
+**6. Confirm the changes**
+
+When Claude Code lists the planned changes to your repository, select **Yes, make these changes**.
+
+**7. Create and merge the pull request**
+
+Claude Code pushes a branch with the workflow files, already set to use your secret, and opens GitHub with a pull request ready for you to create. Create and merge that pull request to turn on the workflows. To test mentions, tag `@claude` in an issue comment.
+
+To stop setup partway through, press Esc in Claude Code. Claude Code finishes any change it's already writing to the repository and doesn't start new ones. The closing message lists what already happened in the repository, such as a pushed branch or a saved secret.
+
+If you select the review workflow, Claude posts each review on the pull request. Claude [skips some pull requests](#run-a-skill), such as drafts.
+
+To update a review workflow file made before v2.1.229, add:
+
+* `--comment` to the `prompt` line, as in the [review example](#run-a-skill)
+* The example's `claude_args` line
+
+> [!NOTE]
+>
+> * When you install the GitHub App, you grant it several permissions. See [GitHub App permissions](#github-app-permissions) for the full set
+> * Quick setup works with the Claude API and Claude subscriptions. If you use Amazon Bedrock, Google Cloud's Agent Platform, or Microsoft Foundry, see [Use Claude Code GitHub Actions with cloud providers](https://code.claude.com/docs/en/github-actions-cloud-providers.md)
 
 ### Manual setup
 
 To configure the Claude Code GitHub Action without running `/install-github-app`, install the app, add a secret, and copy a workflow file yourself:
 
-<Steps>
-  <Step title="Install the Claude GitHub App">
-    Install the [Claude GitHub App](https://github.com/apps/claude) to your repository. The Claude Code GitHub Action relies on three of the app's permissions:
+**1. Install the Claude GitHub App**
 
-    * **Contents**: read and write, so Claude can modify repository files
-    * **Issues**: read and write, so Claude can respond to issues
-    * **Pull requests**: read and write, so Claude can create PRs and push changes
+Install the [Claude GitHub App](https://github.com/apps/claude) to your repository. The Claude Code GitHub Action relies on three of the app's permissions:
 
-    During installation, you also grant permissions that other Claude features use. See [GitHub App permissions](#github-app-permissions) for the full set.
-  </Step>
+* **Contents**: read and write, so Claude can modify repository files
+* **Issues**: read and write, so Claude can respond to issues
+* **Pull requests**: read and write, so Claude can create PRs and push changes
 
-  <Step title="Add an authentication secret">
-    Add one of the following secrets to your repository, depending on how you authenticate. See GitHub's guide to [using secrets in GitHub Actions](https://docs.github.com/en/actions/security-guides/using-secrets-in-github-actions).
+During installation, you also grant permissions that other Claude features use. See [GitHub App permissions](#github-app-permissions) for the full set.
 
-    * `ANTHROPIC_API_KEY`: a Claude API key from the [Claude Console](https://platform.claude.com)
-    * `CLAUDE_CODE_OAUTH_TOKEN`: an OAuth token that authenticates with your Claude subscription, available on Pro, Max, Team, and Enterprise plans. Generate one by running `claude setup-token` locally. See [Generate a long-lived token](/docs/en/authentication#generate-a-long-lived-token)
+**2. Add an authentication secret**
 
-    In workflow files, pass the secret to the matching input: `anthropic_api_key` for an API key, or `claude_code_oauth_token` for an OAuth token.
-  </Step>
+Add one of the following secrets to your repository, depending on how you authenticate. See GitHub's guide to [using secrets in GitHub Actions](https://docs.github.com/en/actions/security-guides/using-secrets-in-github-actions).
 
-  <Step title="Copy the workflow file">
-    Copy [examples/claude.yml](https://github.com/anthropics/claude-code-action/blob/main/examples/claude.yml) into your repository's `.github/workflows/` directory. The file is a working workflow, not just an example. As committed, Claude responds whenever someone mentions `@claude` in an issue or pull request, authenticating with the `ANTHROPIC_API_KEY` secret. If you added `CLAUDE_CODE_OAUTH_TOKEN` instead, change the workflow's `anthropic_api_key` line to `claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}`.
-  </Step>
-</Steps>
+* `ANTHROPIC_API_KEY`: a Claude API key from the [Claude Console](https://platform.claude.com)
+* `CLAUDE_CODE_OAUTH_TOKEN`: an OAuth token that authenticates with your Claude subscription, available on Pro, Max, Ultra, Team, and Enterprise plans. Generate one by running `claude setup-token` locally. See [Generate a long-lived token](https://code.claude.com/docs/en/authentication.md#generate-a-long-lived-token)
 
-<Tip>
-  After setup, test the Claude Code GitHub Action by tagging `@claude` in an issue or PR comment.
-</Tip>
+In workflow files, pass the secret to the matching input: `anthropic_api_key` for an API key, or `claude_code_oauth_token` for an OAuth token.
+
+**3. Copy the workflow file**
+
+Copy [examples/claude.yml](https://github.com/anthropics/claude-code-action/blob/main/examples/claude.yml) into your repository's `.github/workflows/` directory. The file is a working workflow, not just an example. As committed, Claude responds whenever someone mentions `@claude` in an issue or pull request, authenticating with the `ANTHROPIC_API_KEY` secret. If you added `CLAUDE_CODE_OAUTH_TOKEN` instead, change the workflow's `anthropic_api_key` line to `claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}`.
+
+> [!TIP]
+>
+> After setup, test the Claude Code GitHub Action by tagging `@claude` in an issue or PR comment.
 
 ### Set up for an organization
 
-With quick setup or manual setup, you configure one repository at a time. To roll the Claude Code GitHub Action out across an organization:
+With quick setup or manual setup, you configure one repository at a time. To roll the Claude Code GitHub Action out across an organization, do the following:
 
 * Install the [Claude GitHub App](https://github.com/apps/claude) once at the organization level, choosing all repositories or a selected list
 * Store the authentication secret as an organization-level Actions secret so each repository doesn't need its own copy
@@ -107,7 +138,7 @@ To avoid storing a long-lived secret entirely, authenticate through workload ide
 
 Grant the workflow the `id-token: write` permission, which the Claude Code GitHub Action needs for the federation exchange even when you pass your own `github_token`. See the [Claude Code GitHub Action's setup guide](https://github.com/anthropics/claude-code-action/blob/main/docs/setup.md) for the Console-side configuration.
 
-For data handling and retention questions in a security review, see [data usage](/docs/en/data-usage) and [security](/docs/en/security).
+For data handling and retention questions in a security review, see [data usage](https://code.claude.com/docs/en/data-usage.md) and [security](https://code.claude.com/docs/en/security.md).
 
 ### Uninstall
 
@@ -117,11 +148,11 @@ To remove the Claude Code GitHub Action, undo each piece of the setup that appli
 * **Secrets**: delete the `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` secret from the repository, and from organization-level Actions secrets if you [shared it across repositories](#set-up-for-an-organization). If you delete a secret, the credential it held stays valid. To retire an API key entirely, also delete the key in the [Claude Console](https://platform.claude.com)
 * **GitHub App**: uninstall the Claude GitHub App in your repository or organization settings under GitHub Apps, but only if you don't use it for another Claude feature, such as Code Review or web auto-fix
 
-If you configured a [cloud provider](/docs/en/github-actions-cloud-providers), also delete the provider secrets, such as `AWS_ROLE_TO_ASSUME`, the `GCP_*` secrets, or the `AZURE_*` secrets, and uninstall the custom GitHub App along with its `APP_ID` and `APP_PRIVATE_KEY` secrets.
+If you configured a [cloud provider](https://code.claude.com/docs/en/github-actions-cloud-providers.md), also delete the provider secrets, such as `AWS_ROLE_TO_ASSUME`, the `GCP_*` secrets, or the `AZURE_*` secrets, and uninstall the custom GitHub App along with its `APP_ID` and `APP_PRIVATE_KEY` secrets.
 
 ### GitHub App permissions
 
-The [Claude GitHub App](https://github.com/apps/claude) is shared by every Claude feature that integrates with GitHub, including the Claude Code GitHub Action, [Code Review](/docs/en/code-review), and [auto-fix for pull requests](/docs/en/claude-code-on-the-web#auto-fix-pull-requests) in cloud sessions. A GitHub App has a single permission set covering all of its features, so the set includes some permissions that the Claude Code GitHub Action doesn't use.
+The [Claude GitHub App](https://github.com/apps/claude) is shared by every Claude feature that integrates with GitHub, including the Claude Code GitHub Action, [Code Review](https://code.claude.com/docs/en/code-review.md), and [auto-fix for pull requests](https://code.claude.com/docs/en/claude-code-on-the-web.md#auto-fix-pull-requests) in cloud sessions. A GitHub App has a single permission set covering all of its features, so the set includes some permissions that the Claude Code GitHub Action doesn't use.
 
 When you install the app, you grant the following permissions:
 
@@ -131,12 +162,14 @@ When you install the app, you grant the following permissions:
 | Administration | Read |
 | Checks | Read and write |
 | Contents | Read and write |
+| Dependabot alerts | Read |
 | Discussions | Read and write |
 | Issues | Read and write |
 | Members | Read |
 | Merge queues | Read |
 | Metadata | Read |
 | Pull requests | Read and write |
+| Repository creation | Read and write |
 | Repository hooks | Read and write |
 | Statuses | Read |
 | Workflows | Read and write |
@@ -152,7 +185,7 @@ For details on how the Claude Code GitHub Action limits what Claude can do with 
 The Claude Code GitHub Action detects how to run from your workflow configuration:
 
 * **Interactive mode**: when the workflow provides no `prompt` input, Claude waits for the trigger phrase, `@claude` by default, in an issue or pull request comment, in a pull request review, or in the body or title of a newly opened issue, then responds to that request. Progress and results appear as a comment on the triggering issue or PR.
-* **Automation mode**: when the workflow provides a `prompt` input, Claude runs without waiting for a mention, subject only to the [checks on who can trigger runs](#who-can-trigger-runs). By default, results appear in the workflow run log rather than a comment. Claude can post to the issue or pull request when the prompt directs it to and it has a tool that can post, as in the [code-review example](#run-a-skill).
+* **Automation mode**: when the workflow provides a `prompt` input, Claude runs without waiting for a mention, subject to the [checks on who can trigger runs](#who-can-trigger-runs). Claude can post to the issue or pull request when the prompt directs it to and it has a tool that can post, as in the [code-review example](#run-a-skill).
 
 ### Who can trigger runs
 
@@ -216,12 +249,12 @@ Claude replies in a comment on the same issue or PR and updates it as it works.
 
 ### Run a skill
 
-The `prompt` input accepts a [skill](/docs/en/skills) invocation as well as plain text:
+The `prompt` input accepts a [skill](https://code.claude.com/docs/en/skills.md) invocation as well as plain text:
 
 * For a skill in your repository's `.claude/skills/` directory, run `actions/checkout` before the `anthropics/claude-code-action` step so the skill files are available on the runner, then pass `/skill-name` as the `prompt`.
-* For a skill packaged in a [plugin](/docs/en/plugins/overview), install the plugin with the `plugin_marketplaces` and `plugins` inputs, then pass the namespaced `/plugin-name:skill-name` as the `prompt`. The `plugins` input takes `plugin-name@marketplace-name`, where the marketplace name comes from the marketplace's own manifest rather than its repository URL.
+* For a skill packaged in a [plugin](https://code.claude.com/docs/en/plugins/overview.md), install the plugin with the `plugin_marketplaces` and `plugins` inputs, then pass the namespaced `/plugin-name:skill-name` as the `prompt`. The `plugins` input takes `plugin-name@marketplace-name`, where the marketplace name comes from the marketplace's own manifest rather than its repository URL.
 
-The following workflow installs the `code-review` plugin and runs its skill when a pull request is opened, updated, reopened, or marked ready for review. It runs the same plugin as the review workflow from quick setup. Use a workflow like this when you want to control the prompt, model, and triggers yourself. For automatic reviews without maintaining a workflow file, see [Code Review](/docs/en/code-review). On public repositories, GitHub withholds secrets from runs triggered by fork pull requests, so the review runs only on pull requests from branches in the same repository.
+The following workflow installs the `code-review` plugin and runs its skill when a pull request is opened, updated, reopened, or marked ready for review. It runs the same plugin as the review workflow from quick setup. Use a workflow like this when you want to control the prompt, model, and triggers yourself. For automatic reviews without maintaining a workflow file, see [Code Review](https://code.claude.com/docs/en/code-review.md). On public repositories, GitHub withholds secrets from runs triggered by fork pull requests, so the review runs only on pull requests from branches in the same repository.
 
 ```yaml theme={null}
 name: Code Review
@@ -243,24 +276,24 @@ jobs:
       - uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          plugin_marketplaces: "https://github.com/anthropics/claude-code.git"
-          plugins: "code-review@claude-code-plugins"
+          plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
+          plugins: "code-review@claude-plugins-official"
           prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
           claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
 ```
 
 Two lines in this workflow control where the review goes:
 
-* **`--comment`**: Claude posts its review on the pull request, as an inline comment on each issue it finds or as one summary comment when it finds none. Without it, Claude posts nothing, and you read the findings in the workflow run log.
+* **`--comment`**: keep this flag to get the review on the pull request, as an inline comment on each issue that Claude finds or one summary comment when it finds none.
 * **`claude_args`**: keep this line even though the skill's own `allowed-tools` frontmatter names the same tool, because the Claude Code GitHub Action starts the MCP server that posts inline comments only when `--allowedTools` in `claude_args` names it.
 
 Claude skips draft and closed pull requests, pull requests it judges not to need a review, such as automated or trivial ones, and pull requests that already have a comment from Claude.
 
 ### Run on a schedule
 
-With a `prompt` input, the Claude Code GitHub Action runs in automation mode on any GitHub event, including a cron schedule. For a plain-text prompt, Claude has no shell or GitHub API access until you grant the tools the prompt needs, with `--allowedTools` in `claude_args` or a [`permissions.allow` rule](/docs/en/permissions#permission-rule-syntax) in the `settings` input. If you invoke a skill instead, Claude can use the tools its [`allowed-tools` frontmatter](/docs/en/skills#pre-approve-tools-for-a-skill) grants. GitHub runs scheduled workflows only from the default branch and, in public repositories, disables the schedule after 60 days without repository activity.
+To run the Claude Code GitHub Action on a cron schedule, add a `schedule` trigger and a `prompt` input. GitHub runs scheduled workflows only from the default branch and disables the schedule in public repositories after 60 days without repository activity.
 
-This workflow generates a report in the workflow run log at 09:00 UTC each day. Its `claude_args` line [passes CLI arguments](#pass-cli-arguments) that select the model and allow two GitHub MCP tools. Claude reads commits and issues through the GitHub API with those tools, so you can omit the checkout step:
+This workflow generates a report at 09:00 UTC each day. If you trust everyone who writes the commits and issues that Claude reads, add `display_report: "true"` under `with:` to see the report in the run's summary. Anyone who can view the run can read it.
 
 ```yaml theme={null}
 name: Daily Report
@@ -284,17 +317,19 @@ jobs:
             --allowedTools "mcp__github__list_commits,mcp__github__list_issues"
 ```
 
+The workflow's `claude_args` line [passes CLI arguments](#pass-cli-arguments) that select the model and allow two GitHub MCP tools. Claude reads commits and issues through the GitHub API with those tools, so you can omit the checkout step.
+
 ## Best practices
 
 ### Define project standards in CLAUDE.md
 
-Create a `CLAUDE.md` file in your repository root to define code style guidelines, review criteria, project-specific rules, and preferred patterns. Claude follows these guidelines when creating PRs and responding to requests. See the [memory documentation](/docs/en/memory) for details.
+Create a `CLAUDE.md` file in your repository root to define code style guidelines, review criteria, project-specific rules, and preferred patterns. Claude follows these guidelines when creating PRs and responding to requests. See the [memory documentation](https://code.claude.com/docs/en/memory.md) for details.
 
 ### Protect your credentials
 
-<Warning>
-  Never commit API keys or OAuth tokens directly to your repository. Always store them as GitHub Secrets and reference them in workflows, for example `anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}`.
-</Warning>
+> [!WARNING]
+>
+> Never commit API keys or OAuth tokens directly to your repository. Always store them as GitHub Secrets and reference them in workflows, for example `anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}`.
 
 Grant the workflow only the permissions it needs, and review Claude's changes before merging.
 
@@ -316,11 +351,11 @@ You can lower both kinds of cost by giving Claude clearer context and by capping
 * Set workflow-level timeouts to avoid runaway jobs
 * Use GitHub's concurrency controls to limit parallel runs
 
-For usage tracking across your organization, see the [analytics dashboard](/docs/en/analytics) and [monitoring](/docs/en/monitoring-usage). For how usage is measured and billed, see [costs](/docs/en/costs).
+For usage tracking across your organization, see the [analytics dashboard](https://code.claude.com/docs/en/analytics.md) and [monitoring](https://code.claude.com/docs/en/monitoring-usage.md). For how usage is measured and billed, see [costs](https://code.claude.com/docs/en/costs.md).
 
 ## Use a cloud provider
 
-By default, the Claude Code GitHub Action calls the Claude API directly with your API key or OAuth token. To route inference through your own cloud account instead, set the input for your provider and follow [Use Claude Code GitHub Actions with cloud providers](/docs/en/github-actions-cloud-providers):
+By default, the Claude Code GitHub Action calls the Claude API directly with your API key or OAuth token. To route inference through your own cloud account instead, set the input for your provider and follow [Use Claude Code GitHub Actions with cloud providers](https://code.claude.com/docs/en/github-actions-cloud-providers.md):
 
 * **Amazon Bedrock**: `use_bedrock: "true"`
 * **Google Cloud's Agent Platform**: `use_vertex: "true"`
@@ -346,7 +381,7 @@ With all three providers, you authenticate through OIDC identity federation inst
 ### Authentication errors
 
 * Confirm the API key or OAuth token is valid by testing it locally with `claude` before debugging the workflow
-* For Bedrock, Agent Platform, and Foundry, see the cloud provider page's [troubleshooting section](/docs/en/github-actions-cloud-providers#troubleshooting)
+* For Bedrock, Agent Platform, and Foundry, see the cloud provider page's [troubleshooting section](https://code.claude.com/docs/en/github-actions-cloud-providers.md#troubleshooting)
 
 For more solutions, see the Claude Code GitHub Action's [FAQ](https://github.com/anthropics/claude-code-action/blob/main/docs/faq.md).
 
@@ -358,9 +393,9 @@ These are the most commonly used inputs. Each maps to a `with:` key in the `anth
 
 | Parameter | Description | Required |
 | - | - | - |
-| `prompt` | Instructions for Claude, as plain text or a [skill](/docs/en/skills) invocation. When omitted, Claude responds to the [trigger phrase](#interactive-and-automation-modes) instead | No |
+| `prompt` | Instructions for Claude, as plain text or a [skill](https://code.claude.com/docs/en/skills.md) invocation. When omitted, Claude responds to the [trigger phrase](#interactive-and-automation-modes) instead | No |
 | `claude_args` | CLI arguments passed to Claude Code | No |
-| `anthropic_api_key` | Claude API key | For the Claude API, unless you use `claude_code_oauth_token` or [workload identity federation](#set-up-for-an-organization). Not used for Bedrock, Agent Platform, or Foundry |
+| `anthropic_api_key` | Claude API key | For the Claude API, unless you use `claude_code_oauth_token` or [workload identity federation](#set-up-for-an-organization). Not needed for Bedrock, Agent Platform, or Foundry. For an [LLM gateway](https://code.claude.com/docs/en/llm-gateway-connect.md#github-actions), set the credential in the step's `env` block |
 | `claude_code_oauth_token` | OAuth token for authenticating with a Claude subscription, generated with `claude setup-token` | No |
 | `github_token` | Token for GitHub operations. When omitted, the Claude Code GitHub Action authenticates as the Claude GitHub App | No |
 | `plugin_marketplaces` | Newline-separated list of plugin marketplace Git URLs | No |
@@ -375,7 +410,7 @@ For the full input list, see the Claude Code GitHub Action's [configuration refe
 
 ### Pass CLI arguments
 
-The `claude_args` parameter accepts any [Claude Code CLI argument](/docs/en/cli-reference):
+The `claude_args` parameter accepts any [Claude Code CLI argument](https://code.claude.com/docs/en/cli-reference.md):
 
 ```yaml theme={null}
 claude_args: "--max-turns 5 --model claude-sonnet-5 --mcp-config /path/to/config.json"
@@ -384,10 +419,12 @@ claude_args: "--max-turns 5 --model claude-sonnet-5 --mcp-config /path/to/config
 Common arguments:
 
 * `--max-turns`: limit the number of conversation turns
-* `--model`: model to use, for example `claude-sonnet-5`. Without this argument, the Claude Code GitHub Action uses the Claude Code [default model](/docs/en/model-config)
-* `--mcp-config`: path to [MCP configuration](/docs/en/mcp)
-* `--allowedTools`: comma-separated list of allowed tools. The `--allowed-tools` alias also works
+* `--model`: model to use, for example `claude-sonnet-5`. Without this argument, Claude Code uses the [default model](https://code.claude.com/docs/en/model-config.md#default-model-setting) for your account type and for the version that the action installs. That version can be older than the latest release
+* `--mcp-config`: path to [MCP configuration](https://code.claude.com/docs/en/mcp.md)
+* `--allowedTools`: comma-separated list of tools to pre-approve. The `--allowed-tools` alias also works
 * `--debug`: enable debug output
+
+To pre-approve built-in tools through settings, add a [`permissions.allow` rule](https://code.claude.com/docs/en/permissions#permission-rule-syntax) to the `settings` input.
 
 ## Upgrade from beta
 
@@ -402,7 +439,7 @@ For the full input mapping and before-and-after examples, see the [migration gui
 
 ## What's next
 
-* [Use Claude Code GitHub Actions with cloud providers](/docs/en/github-actions-cloud-providers): route inference through Amazon Bedrock, Google Cloud's Agent Platform, or Microsoft Foundry
+* [Use Claude Code GitHub Actions with cloud providers](https://code.claude.com/docs/en/github-actions-cloud-providers.md): route inference through Amazon Bedrock, Google Cloud's Agent Platform, or Microsoft Foundry
 * [Configuration reference](https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md#inputs): the full list of action inputs
 * [Examples directory](https://github.com/anthropics/claude-code-action/tree/main/examples): ready-to-use workflows for more scenarios
-* [Code Review](/docs/en/code-review): automatic pull request review without maintaining a workflow file
+* [Code Review](https://code.claude.com/docs/en/code-review.md): automatic pull request review without maintaining a workflow file

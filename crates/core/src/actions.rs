@@ -204,8 +204,11 @@ pub fn answer(session: &Session, choice: &str) -> Result<Done, Failed> {
         ));
     }
     // ponytail: Claude Code and Codex only, the two whose menus were driven and
-    // checked. Gemini and OpenCode report prompts too, but pressing a guessed
-    // key at a menu that means something else by it is how "No" came to allow.
+    // checked. Antigravity documents `y` and `n`, but the person can rebind
+    // them, and its Esc and `2` do not always mean no, so it waits for its
+    // command, edit and create prompts to be driven. Gemini and OpenCode
+    // report prompts too, but pressing a guessed key at a menu that means
+    // something else by it is how "No" came to allow.
     let key = match (session.provider, allow) {
         (crate::pricing::Provider::Claude, true) => Key::Char('1'),
         (crate::pricing::Provider::Codex, true) => Key::Char('y'),
@@ -244,27 +247,49 @@ pub fn answer(session: &Session, choice: &str) -> Result<Done, Failed> {
 ///
 /// On is held to everything [`answer`] is held to, checked now rather than at
 /// the first prompt so the person is told at the switch, not left believing a
-/// session is being waved through when its prompts can never be pressed: a
-/// local row, a harness whose menu cctop knows, and an agent running to press
-/// at. Off is always allowed — it is the way out, and a way out that can be
-/// refused is not one.
+/// session is being waved through when its prompts can never be answered: a
+/// local row, a harness whose menu cctop knows — or, for `agy`, whose hook is
+/// installed — and an agent running to answer. Off is always allowed — it is
+/// the way out, and a way out that can be refused is not one.
 ///
 /// `from` is where the switch was thrown, for the lasting record in
 /// [`crate::yolo_log`].
 pub fn yolo(session: &Session, on: bool, from: crate::yolo_log::Origin) -> Result<Done, Failed> {
     if on {
         yours(session)?;
-        if !matches!(
-            session.provider,
-            crate::pricing::Provider::Claude | crate::pricing::Provider::Codex
-        ) {
-            return Err((
-                409,
-                format!(
-                    "cctop does not know how {} answers a prompt, so it cannot answer them all",
-                    session.provider.as_str()
-                ),
-            ));
+        match session.provider {
+            crate::pricing::Provider::Claude | crate::pricing::Provider::Codex => {}
+            // The hook is the only way in, so a switch without it is a
+            // promise nothing keeps.
+            crate::pricing::Provider::Antigravity => {
+                // That hook knows the session by its conversation's id, which
+                // a row standing for a bare process does not have.
+                if session.process_only() {
+                    return Err((
+                        409,
+                        "this agy has no conversation cctop can see yet — send it its first \
+                         prompt, then switch YOLO on"
+                            .into(),
+                    ));
+                }
+                if !crate::hook::agy_yolo_installed(session.work_dir().as_deref()) {
+                    return Err((
+                        409,
+                        "YOLO for agy needs cctop's hooks — run `cctop --install-hooks`, \
+                         then restart this session"
+                            .into(),
+                    ));
+                }
+            }
+            other => {
+                return Err((
+                    409,
+                    format!(
+                        "cctop does not know how {} answers a prompt, so it cannot answer them all",
+                        other.as_str()
+                    ),
+                ));
+            }
         }
     }
     // The process is what the hook matches on, beside the id: see
@@ -284,6 +309,10 @@ pub fn yolo(session: &Session, on: bool, from: crate::yolo_log::Origin) -> Resul
     };
     match crate::yolo::set(&session.session_id, agent, &how) {
         Ok(()) => done(match on {
+            true if session.provider == crate::pricing::Provider::Antigravity => {
+                "YOLO on — agy asks only where your own rules say so; if it still asks for \
+                 everything, restart it to load cctop's hooks"
+            }
             true => "YOLO on — every prompt in this session will be allowed",
             false => "YOLO off — prompts wait for you again",
         }),
@@ -319,6 +348,9 @@ pub fn resume(session: &Session) -> Result<Done, Failed> {
     // second agent on one conversation, just further apart.
     if let Some(moved) = crate::migrate::moved_to(session.provider, &session.session_id) {
         return Err((409, crate::migrate::moved_refusal(&moved)));
+    }
+    if let Some(why) = session.archived_refusal() {
+        return Err((409, why));
     }
     let Some(argv) = session.resume_argv() else {
         return Err((
@@ -923,7 +955,7 @@ fn launch(argv: &[String], name: &str, cwd: Option<&std::path::Path>) -> Result<
 ///
 /// Every action below signals a pid, opens a directory or writes a file, and all
 /// three are about *this* filesystem. See [`crate::session::Remote`].
-fn local(session: &Session) -> Result<(), Failed> {
+pub fn local(session: &Session) -> Result<(), Failed> {
     match &session.remote {
         Some(remote) => Err((
             409,
@@ -1185,6 +1217,14 @@ mod tests {
                 .unwrap_err()
                 .1
                 .contains("gemini")
+        );
+        // The hook that answers for agy is told a conversation, never a pid.
+        let fresh = Session::new(Provider::Antigravity, "_pid_7".into());
+        assert!(
+            yolo(&fresh, true, crate::yolo_log::Origin::Tui)
+                .unwrap_err()
+                .1
+                .contains("first prompt")
         );
         assert_eq!(
             yolo(&session(), true, crate::yolo_log::Origin::Tui)

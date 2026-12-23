@@ -67,8 +67,26 @@ fn activity_of(provider: Provider, item: &serde_json::Value) -> Option<ActivityS
     if let Some(state) = turn_ended(item) {
         return Some(state);
     }
+    // How Codex records a turn that was interrupted: over, and yours again.
+    if item.pointer("/payload/type").and_then(|t| t.as_str()) == Some("turn_aborted") {
+        return Some(ActivityState::WaitingForInput);
+    }
     if is_api_error_event(item) {
         return Some(ActivityState::ApiError);
+    }
+    if provider == Provider::Antigravity {
+        let field = |key: &str| item.get(key).and_then(serde_json::Value::as_str);
+        match (field("type"), field("status")) {
+            // Newest in the file, so nothing was retried after it.
+            (Some("ERROR_MESSAGE"), _) | (Some("PLANNER_RESPONSE"), Some("ERROR")) => {
+                return Some(ActivityState::ApiError);
+            }
+            // The person stopped the turn.
+            (Some("PLANNER_RESPONSE"), Some("CANCELED")) => {
+                return Some(ActivityState::WaitingForInput);
+            }
+            _ => {}
+        }
     }
     if is_waiting_for_input_event(provider, item) {
         return Some(ActivityState::WaitingForInput);
@@ -141,10 +159,17 @@ fn is_api_error_event(item: &serde_json::Value) -> bool {
     if matches!(kind, "error" | "api_error") || matches!(subtype, "api_error" | "error") {
         return true;
     }
+    // Claude Code writes a refused turn — a spent weekly or session limit, an
+    // unreachable API, an expired login — as an ordinary assistant text
+    // message from model `<synthetic>`, flagged only by this. Unread, the
+    // text block made it a finished answer: the user's turn, not an error.
+    if item["isApiErrorMessage"] == true {
+        return true;
+    }
     let payload = item.get("payload").unwrap_or(item);
     matches!(
         payload.get("type").and_then(serde_json::Value::as_str),
-        Some("error" | "api_error" | "stream_error" | "turn_aborted")
+        Some("error" | "api_error" | "stream_error")
     )
 }
 
@@ -221,13 +246,24 @@ fn is_waiting_for_input_event(provider: Provider, item: &serde_json::Value) -> b
         // neither has a "newest event" this walk could read. Devin never gets
         // here — live_state hands it to its own database read first, as it
         // does Vibe to its journal.
-        // ponytail: no `agy` tool asking the person a question has been seen
-        // in a transcript yet, so there is nothing to match.
-        Provider::OpenCode
-        | Provider::Devin
-        | Provider::Vibe
-        | Provider::Windsurf
-        | Provider::Antigravity => false,
+        Provider::OpenCode | Provider::Devin | Provider::Vibe | Provider::Windsurf => false,
+        // ponytail: a question only. A turn that ended with no tool call is
+        // not proof `agy` is waiting — about half are followed by a background
+        // task or subagent reporting back — so a finished turn is left to the
+        // `Stop` hook, whose `fullyIdle` says which it was.
+        Provider::Antigravity => {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("PLANNER_RESPONSE")
+                && item
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|calls| {
+                        calls.iter().any(|call| {
+                            call.get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(is_input_request_tool)
+                        })
+                    })
+        }
     }
 }
 
@@ -236,6 +272,7 @@ pub fn is_input_request_tool(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "askuserquestion"
             | "ask_user_question"
+            | "ask_question"
             | "ask_user"
             | "askuser"
             | "askquestion"
@@ -265,6 +302,32 @@ mod tests {
     }
 
     #[test]
+    fn an_agy_question_and_a_failed_turn_are_not_work_in_progress() {
+        let state = |item| activity_of(Provider::Antigravity, &item);
+        let call = |tool: &str| json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": tool}]});
+        assert_eq!(
+            state(call("ask_question")),
+            Some(ActivityState::WaitingForInput)
+        );
+        assert_eq!(state(call("run_command")), Some(ActivityState::Working));
+        assert_eq!(
+            state(json!({"type": "PLANNER_RESPONSE", "status": "DONE"})),
+            Some(ActivityState::Working),
+            "a turn's end may only be a pause for background work"
+        );
+        assert_eq!(
+            state(json!({"type": "PLANNER_RESPONSE", "status": "CANCELED"})),
+            Some(ActivityState::WaitingForInput)
+        );
+        for failed in [
+            json!({"type": "ERROR_MESSAGE", "status": "DONE", "error": "503"}),
+            json!({"type": "PLANNER_RESPONSE", "status": "ERROR"}),
+        ] {
+            assert_eq!(state(failed), Some(ActivityState::ApiError));
+        }
+    }
+
+    #[test]
     fn keeps_tool_turns_and_api_errors_distinct() {
         let tool_turn = json!({
             "type": "assistant",
@@ -274,6 +337,34 @@ mod tests {
 
         let error = json!({"type": "system", "subtype": "api_error"});
         assert!(is_api_error_event(&error));
+
+        // The shape Claude Code writes for a spent limit, as found on disk.
+        let limit = json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "error": "rate_limit",
+            "message": {"model": "<synthetic>", "role": "assistant", "content": [
+                {"type": "text", "text": "You've hit your weekly limit · resets Nov 1, 6am (Pacific/Auckland)"}
+            ]}
+        });
+        assert_eq!(
+            activity_of(Provider::Claude, &limit),
+            Some(ActivityState::ApiError)
+        );
+    }
+
+    /// An interrupted Codex turn read as an API error drew the row red, and
+    /// counted towards a provider outage nobody was having.
+    #[test]
+    fn an_interrupted_codex_turn_is_the_users_move() {
+        let aborted = json!({
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted", "reason": "interrupted"}
+        });
+        assert_eq!(
+            activity_of(Provider::Codex, &aborted),
+            Some(ActivityState::WaitingForInput)
+        );
     }
 
     #[test]

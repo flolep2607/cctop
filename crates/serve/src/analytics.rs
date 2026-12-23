@@ -200,9 +200,10 @@ fn row(
 ) -> AnalyticsSession {
     let data = store.session_data(s);
     let included = s.cost_available && plan.includes(s.provider);
+    let mine = s.owner.is_none() && s.remote.is_none();
     let account = match s.provider {
-        Provider::Claude if s.owner.is_none() => claude_account.as_ref(),
-        Provider::Codex if s.owner.is_none() => codex_account.as_ref(),
+        Provider::Claude if mine => claude_account.as_ref(),
+        Provider::Codex if mine => codex_account.as_ref(),
         _ => None,
     }
     .and_then(|a| a.email.clone().or_else(|| a.organization.clone()));
@@ -362,6 +363,25 @@ mod tests {
         claude.tool_errors = 3;
         let claude = row_of(claude, Plan::Retail);
         assert_eq!(claude.tool_errors, Some(3));
+    }
+
+    /// The sign-in read here is this machine's, and says nothing of who a
+    /// session on another one ran as.
+    #[test]
+    fn a_remote_row_is_not_given_this_machines_account() {
+        let store = cctop_core::cache::Store::new();
+        let account = Some(cctop_core::quota::Account {
+            email: Some("here@example.test".into()),
+            organization: None,
+        });
+        let account_of = |s: &Session| row(s, Plan::Retail, &store, &account, &account).account;
+        let mut s = Session::new(Provider::Claude, "r".into());
+        assert_eq!(account_of(&s).as_deref(), Some("here@example.test"));
+        s.remote = Some(Remote {
+            host: "buildbox".into(),
+            ..Default::default()
+        });
+        assert_eq!(account_of(&s), None);
     }
 
     /// A remote session's extraction is the empty default — its transcript is

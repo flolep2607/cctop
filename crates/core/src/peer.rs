@@ -66,6 +66,9 @@ pub const SKEW_SECS: u64 = 60;
 /// slow end this is sized for.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most one answer may hold once unpacked.
+const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// How often the account's tunnels are listed again. Machines join and leave
 /// on a scale of days; a sibling's tunnel going up or down is read off the
 /// same listing, so this also bounds how stale an offline dot can be.
@@ -97,37 +100,58 @@ pub fn sign(secret: &str, ts: u64, method: &str, path: &str) -> String {
     format!("{SCHEME} {ts}.{hex}")
 }
 
+/// What [`verify`] makes of a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signature {
+    /// Made by whoever holds the secret, within [`SKEW_SECS`]. The only one
+    /// that lets anything in.
+    Good,
+    /// Made with the secret, but this many seconds from the receiver's clock.
+    /// Refused like a bad one; told apart so the refusal can name the clocks
+    /// rather than a token that is right.
+    Skewed(u64),
+    Bad,
+}
+
 /// Whether `header` is a signature of `method` and `path` by whoever holds
 /// `secret`, made within [`SKEW_SECS`] of `now`. An empty secret — a serve not
 /// on the account's tunnel — accepts nothing.
-pub fn verify(secret: &str, header: &str, method: &str, path: &str, now: u64) -> bool {
+pub fn verify(secret: &str, header: &str, method: &str, path: &str, now: u64) -> Signature {
     if secret.is_empty() {
-        return false;
+        return Signature::Bad;
     }
     let Some((ts, mac)) = header
         .strip_prefix(SCHEME)
         .and_then(|rest| rest.strip_prefix(' '))
         .and_then(|rest| rest.trim().split_once('.'))
     else {
-        return false;
+        return Signature::Bad;
     };
     let Ok(ts) = ts.parse::<u64>() else {
-        return false;
+        return Signature::Bad;
     };
-    if now.abs_diff(ts) > SKEW_SECS || mac.len() != 64 {
-        return false;
+    if mac.len() != 64 {
+        return Signature::Bad;
     }
     let Some(mac) = (0..mac.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(mac.get(i..i + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()
     else {
-        return false;
+        return Signature::Bad;
     };
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     // `verify` compares in constant time, so the tag cannot be guessed a byte
     // at a time from how long a refusal took.
-    ring::hmac::verify(&key, format!("{ts}{method}{path}").as_bytes(), &mac).is_ok()
+    if ring::hmac::verify(&key, format!("{ts}{method}{path}").as_bytes(), &mac).is_err() {
+        return Signature::Bad;
+    }
+    // Only once the tag has checked out, so a stranger learns nothing of this
+    // machine's clock.
+    match now.abs_diff(ts) {
+        0..=SKEW_SECS => Signature::Good,
+        off => Signature::Skewed(off),
+    }
 }
 
 /// Seconds since the epoch, the clock a signature is stamped with.
@@ -243,8 +267,10 @@ impl Peer {
 
     /// Send one request, signed, and return what came back — any status.
     ///
-    /// A 401 or 403 with a token that was cached is retried once with a fresh
-    /// one: that is what a rotated tunnel token looks like from here.
+    /// A 403 with a token that was cached is retried once with a fresh one:
+    /// that is what a rotated tunnel token looks like from here. Not a 401,
+    /// which is a sibling saying the token is right and the clocks are not
+    /// ([`Signature::Skewed`]) — a fresh token would be refused the same way.
     pub fn send(
         &self,
         method: &str,
@@ -254,7 +280,7 @@ impl Peer {
     ) -> Result<Answer, String> {
         let cached = self.token.lock().is_ok_and(|t| t.is_some());
         let answer = self.attempt(&self.secret(false)?, method, path, query, body)?;
-        if cached && matches!(answer.status, 401 | 403) && self.can_refetch() {
+        if cached && answer.status == 403 && self.can_refetch() {
             return self.attempt(&self.secret(true)?, method, path, query, body);
         }
         Ok(answer)
@@ -273,13 +299,17 @@ impl Peer {
         body: Option<&[u8]>,
     ) -> Result<Answer, String> {
         static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-            ureq::Agent::config_builder()
+            let config = ureq::Agent::config_builder()
                 .timeout_global(Some(HTTP_TIMEOUT))
                 // Every status is an answer to pass on: the page shows the
                 // sibling's own refusal, not a transport error about it.
                 .http_status_as_error(false)
-                .build()
-                .into()
+                .build();
+            ureq::Agent::with_parts(
+                config,
+                ureq::unversioned::transport::DefaultConnector::default(),
+                Remembering::default(),
+            )
         });
         let url = match query {
             "" => format!("{}{}", self.url, encode_path(path)),
@@ -307,12 +337,19 @@ impl Peer {
             .get(VERSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(fleet::parse_version);
+        // The limit is on the unpacked bytes (ureq 3.5.2, the oldest taken), or
+        // a few compressed megabytes could still fill this machine's memory.
         let body = response
             .body_mut()
             .with_config()
-            .limit(64 * 1024 * 1024)
+            .limit(ANSWER_LIMIT)
             .read_to_vec()
-            .map_err(|e| format!("{} stopped answering midway ({e})", self.url))?;
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => {
+                    format!("{} answered with too much to read", self.url)
+                }
+                e => format!("{} stopped answering midway ({e})", self.url),
+            })?;
         Ok(Answer {
             status,
             content_type,
@@ -364,6 +401,24 @@ impl Peer {
             if let Some(fresh) = fresh {
                 entry.by_agent = fresh;
             }
+        }
+    }
+
+    /// Ask this sibling which agents it has, on the route its own page and the
+    /// web launcher ask, `/api/agents` — or why it did not say.
+    ///
+    /// Blocks for up to [`HTTP_TIMEOUT`], so never on the thread that draws.
+    pub fn ask_agents(&self) -> Result<Agents, String> {
+        let answer = self.send("GET", "/api/agents", "", None)?;
+        match answer.status {
+            200 => serde_json::from_slice::<serde_json::Value>(&answer.body)
+                .ok()
+                .as_ref()
+                .and_then(sane_agents)
+                .ok_or_else(|| "its answer does not read".to_string()),
+            404 => Err("its cctop is too old to say".to_string()),
+            // It goes on screen, and is another machine's text.
+            _ => Err(refusal(&answer).replace(char::is_control, " ")),
         }
     }
 
@@ -563,8 +618,6 @@ fn connect_tcp(address: &str) -> std::io::Result<TcpStream> {
 /// back. There are as many entries as there are siblings, which is a handful.
 fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs;
-    static LAST_GOOD: std::sync::LazyLock<Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>>> =
-        std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
     resolve_with(
         address,
         address.to_socket_addrs().map(Iterator::collect),
@@ -572,13 +625,54 @@ fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     )
 }
 
+/// The last good answer for each `host:port`, shared by [`resolve`] and
+/// [`Remembering`].
+static LAST_GOOD: Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>> = Mutex::new(BTreeMap::new());
+
+/// [`resolve`] for the polls and the forwarded requests, which go through ureq:
+/// its own lookup, under its own timeout, with the same fallback.
+///
+/// ureq keeps this trait under `unversioned`, outside its semver promise, so a
+/// ureq update may ask for a change here.
+#[derive(Debug, Default)]
+struct Remembering(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for Remembering {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let looked_up = self.0.resolve(uri, config, timeout);
+        let Some(address) = uri
+            .scheme()
+            .zip(uri.authority())
+            .and_then(|(scheme, authority)| DefaultResolver::host_and_port(scheme, authority))
+        else {
+            return looked_up;
+        };
+        let mut out = self.empty();
+        // What an answer holds; pushing past it panics, and [`resolve`] remembers
+        // a lookup whole.
+        for addr in resolve_with(&address, looked_up.map(|a| a.to_vec()), &LAST_GOOD)?
+            .into_iter()
+            .take(16)
+        {
+            out.push(addr);
+        }
+        Ok(out)
+    }
+}
+
 /// The cache decision behind [`resolve`], with the lookup and the store handed
 /// in so it can be exercised without the system resolver.
-fn resolve_with(
+fn resolve_with<E>(
     address: &str,
-    looked_up: std::io::Result<Vec<std::net::SocketAddr>>,
+    looked_up: Result<Vec<std::net::SocketAddr>, E>,
     cache: &Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>>,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
+) -> Result<Vec<std::net::SocketAddr>, E> {
     match looked_up {
         Ok(addrs) => {
             // An empty answer is not worth remembering, and must not shadow a
@@ -623,9 +717,9 @@ impl Upstream {
                 let roots = rustls::RootCertStore {
                     roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
                 };
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
+                let config = rustls::ClientConfig::builder_with_provider(
+                    cctop_tunnel::crypto_provider().into(),
+                )
                 .with_safe_default_protocol_versions()
                 .ok()?
                 .with_root_certificates(roots)
@@ -794,6 +888,30 @@ fn sane_accounts(named: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<S
         .collect()
 }
 
+/// What a sibling said it can start: see [`Peer::ask_agents`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agents {
+    pub names: Vec<String>,
+    /// Whether it starts anything at all: a `cctop serve` with actions off
+    /// lists its agents and refuses every launch.
+    pub actions: bool,
+}
+
+/// The agents in another machine's `/api/agents` answer: the ones this cctop
+/// knows by name, each once and in its own order, whatever else was said.
+/// `None` when there is no list in it.
+fn sane_agents(said: &serde_json::Value) -> Option<Agents> {
+    let there = said["agents"].as_array()?;
+    Some(Agents {
+        names: crate::alias::AGENTS
+            .split_whitespace()
+            .filter(|known| there.iter().any(|a| a.as_str() == Some(known)))
+            .map(str::to_string)
+            .collect(),
+        actions: said["actions"].as_bool() != Some(false),
+    })
+}
+
 fn accounts_stale(machine: &str) -> bool {
     ACCOUNTS.lock().is_ok_and(|held| {
         held.get(machine)
@@ -955,7 +1073,8 @@ pub mod fake {
                     if let Some((name, value)) = header.split_once(':')
                         && name.eq_ignore_ascii_case("authorization")
                     {
-                        signed = super::verify(SECRET, value.trim(), "GET", &path, super::now());
+                        signed = super::verify(SECRET, value.trim(), "GET", &path, super::now())
+                            == super::Signature::Good;
                     }
                 }
                 log.lock().unwrap().push(target);
@@ -1031,8 +1150,18 @@ fn discover(
             });
             continue;
         }
+        let known = held.iter().find(
+            |p| matches!(&p.source, Source::Api { tunnel_id, .. } if *tunnel_id == tunnel.id),
+        );
         let hosts = match api.ingress_hostnames(account_id, &tunnel.id) {
             Ok(hosts) => hosts,
+            // One failed call is not a machine leaving: the hostname it had
+            // two minutes ago is all but certainly the one it still has, and
+            // its own poll says so if not.
+            Err(_) if let Some(known) = known => {
+                found.push(Arc::clone(known));
+                continue;
+            }
             Err(why) => {
                 skipped.push(Skipped {
                     name: tunnel.name.clone(),
@@ -1056,10 +1185,11 @@ fn discover(
         // A token already fetched for this tunnel is kept across listings:
         // fetching it again every listing would be a call per sibling per
         // listing for an answer that only changes when someone rotates it.
-        let token = held
-            .iter()
-            .find(|p| matches!(&p.source, Source::Api { tunnel_id, .. } if *tunnel_id == tunnel.id))
-            .and_then(|p| p.token.lock().ok().and_then(|t| t.clone()));
+        // What its last poll said is kept too, or an offline machine would
+        // look well from here until it is polled again.
+        let kept = |slot: fn(&Peer) -> &Mutex<Option<String>>| {
+            Mutex::new(known.and_then(|p| slot(p).lock().ok()?.clone()))
+        };
         found.push(Arc::new(Peer {
             machine: machine.to_string(),
             url: format!("https://{host}"),
@@ -1069,9 +1199,9 @@ fn discover(
                 account_id: account_id.to_string(),
                 tunnel_id: tunnel.id.clone(),
             },
-            token: Mutex::new(token),
-            last_error: Mutex::new(None),
-            version: Mutex::new(None),
+            token: kept(|p| &p.token),
+            last_error: kept(|p| &p.last_error),
+            version: kept(|p| &p.version),
         }));
     }
     Ok((found, skipped))
@@ -1174,16 +1304,35 @@ pub fn fleet() -> Result<(Vec<Arc<Peer>>, Vec<Skipped>), FleetError> {
     discover(&api, &account_id, own.as_deref(), &[]).map_err(|e| FleetError::List(e.to_string()))
 }
 
+/// The machines of `held` that a new listing shows have left the account.
+///
+/// One still on it that could only not be read this time joins `found` as it
+/// was: it goes on being polled where it last answered, so its rows are kept
+/// fresh or known to be stale, and a later listing can still say it has gone.
+fn departed(held: &[Arc<Peer>], found: &mut Vec<Arc<Peer>>, skipped: &[Skipped]) -> Vec<String> {
+    let mut gone = Vec::new();
+    for peer in held {
+        if found.iter().any(|f| f.machine == peer.machine) {
+            continue;
+        }
+        match skipped.iter().any(|s| machine_of(&s.name) == peer.machine) {
+            true => found.push(Arc::clone(peer)),
+            false => gone.push(peer.machine.clone()),
+        }
+    }
+    gone
+}
+
 /// Find and poll this account's other cctops on a thread of their own, for as
 /// long as `report` keeps returning `true`, handing it each sibling's
 /// snapshot as it lands. A sibling that leaves the account is reported once
-/// more, as failed, so its rows are not left looking current.
+/// more, as `None`, so its rows are not kept as those of one that is down.
 ///
 /// `false` when there is nothing to find them with — no account, or one
 /// connected by tunnel token alone, which holds no API token to list
 /// anything — and in a test, which must never reach a real account. Once per
 /// process: the dashboard and a server inside it share one poller.
-pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) -> bool {
+pub fn spawn(mut report: impl FnMut(&str, Option<Snapshot>) -> bool + Send + 'static) -> bool {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some((api, account_id, own)) = account_api() else {
         return false;
@@ -1202,17 +1351,9 @@ pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) ->
                 if listed.is_none_or(|at| at.elapsed() >= REDISCOVER) {
                     let held = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                     match discover(&api, &account_id, own.as_deref(), &held) {
-                        Ok((found, skipped)) => {
-                            for gone in held
-                                .iter()
-                                .filter(|p| !found.iter().any(|f| f.machine == p.machine))
-                            {
-                                if !report(
-                                    &gone.machine,
-                                    Snapshot::Failed(
-                                        "its tunnel is no longer on the account".into(),
-                                    ),
-                                ) {
+                        Ok((mut found, skipped)) => {
+                            for machine in departed(&held, &mut found, &skipped) {
+                                if !report(&machine, None) {
                                     return;
                                 }
                             }
@@ -1236,7 +1377,7 @@ pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) ->
                 }
                 let peers = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                 for peer in peers {
-                    if !report(&peer.machine, peer.poll()) {
+                    if !report(&peer.machine, Some(peer.poll())) {
                         return;
                     }
                 }
@@ -1260,7 +1401,7 @@ mod tests {
 
         // A good lookup is remembered.
         assert_eq!(
-            resolve_with("peer:443", Ok(vec![addr]), &cache).unwrap(),
+            resolve_with::<std::io::Error>("peer:443", Ok(vec![addr]), &cache).unwrap(),
             vec![addr]
         );
         // A later failure for the same host reuses it rather than failing.
@@ -1272,7 +1413,7 @@ mod tests {
         assert!(resolve_with("other:443", Err(fail()), &cache).is_err());
         // An empty answer is not cached, so it cannot shadow the good one.
         assert!(
-            resolve_with("peer:443", Ok(vec![]), &cache)
+            resolve_with::<std::io::Error>("peer:443", Ok(vec![]), &cache)
                 .unwrap()
                 .is_empty()
         );
@@ -1282,8 +1423,96 @@ mod tests {
         );
     }
 
+    /// The table is megabytes a poll, so it is asked for compressed: ureq asks
+    /// only when its `gzip` feature is on.
+    #[test]
+    fn a_poll_asks_for_a_compressed_table() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        let _ = Peer::fixed("packed", &url, SECRET).poll();
+        let head = asked.join().unwrap();
+        assert!(head.contains("accept-encoding: gzip"), "{head}");
+    }
+
+    /// A small compressed body that unpacks past the limit is refused rather
+    /// than held.
+    #[test]
+    fn an_answer_is_bounded_once_unpacked() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::copy(&mut std::io::repeat(b' ').take(ANSWER_LIMIT + 1), &mut gz).unwrap();
+        let packed = gz.finish().unwrap();
+        assert!((packed.len() as u64) < ANSWER_LIMIT / 8);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                packed.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            // The reader may hang up once it has seen enough.
+            let _ = stream.write_all(&packed);
+        });
+        let answer = Peer::fixed("bomb", &url, SECRET).send("GET", "/api/sessions", "", None);
+        served.join().unwrap();
+        let why = answer.expect_err("refused");
+        assert!(why.contains("too much"), "{why}");
+    }
+
+    /// The poll goes through ureq, not [`connect_tcp`], and has to survive the
+    /// same hiccup. `.invalid` never resolves, so only the remembered address
+    /// can answer.
+    #[test]
+    fn a_poll_survives_a_failed_lookup() {
+        let (url, _) = fake::sibling(200, "[]");
+        let addr: std::net::SocketAddr = url["http://".len()..].parse().unwrap();
+        let host = format!("cctop-hiccup.invalid:{}", addr.port());
+        let peer = Peer::fixed("hiccup", &format!("http://{host}"), fake::SECRET);
+        assert!(matches!(peer.poll(), Snapshot::Failed(_)));
+        LAST_GOOD.lock().unwrap().insert(host, vec![addr]);
+        assert!(matches!(peer.poll(), Snapshot::Rows(_)));
+    }
+
+    /// A renamed tunnel's old name goes; one whose ingress Cloudflare would
+    /// not read this minute is a machine still there — and still held, so the
+    /// listing it is missing from can say it went.
+    #[test]
+    fn only_a_machine_off_the_account_is_reported_gone() {
+        let peer = |name: &str| Arc::new(Peer::fixed(name, "http://127.0.0.1:1", SECRET));
+        let held = [peer("kept"), peer("renamed"), peer("unread")];
+        let skipped = [Skipped {
+            name: format!("{TUNNEL_PREFIX}unread"),
+            why: "its ingress could not be read".into(),
+        }];
+        let mut second = vec![peer("kept"), peer("new")];
+        assert_eq!(departed(&held, &mut second, &skipped), ["renamed"]);
+        assert!(second.iter().any(|p| Arc::ptr_eq(p, &held[2])));
+
+        let mut third = vec![peer("kept"), peer("new")];
+        assert_eq!(departed(&second, &mut third, &[]), ["unread"]);
+        assert_eq!(third.len(), 2);
+    }
+
     #[test]
     fn a_signature_checks_out_only_for_what_it_signed() {
+        let verify = |secret: &str, header: &str, method: &str, path: &str, now| {
+            super::verify(secret, header, method, path, now) == Signature::Good
+        };
         let header = sign(SECRET, 1_000, "GET", "/api/sessions");
         assert!(header.starts_with("cctop-peer 1000."));
         assert!(verify(SECRET, &header, "GET", "/api/sessions", 1_000));
@@ -1344,6 +1573,33 @@ mod tests {
         assert!(accounts("acct-never", "claude").is_empty());
     }
 
+    /// A sibling's agents are read off its `/api/agents`, cut to the names
+    /// this cctop knows; one that did not say is never one that has none.
+    #[test]
+    fn a_siblings_agents_are_cut_to_the_known_ones() {
+        let ask = |status, body| {
+            let (url, seen) = fake::sibling(status, body);
+            let said = Peer::fixed("agents", &url, fake::SECRET).ask_agents();
+            assert_eq!(seen.lock().unwrap().as_slice(), ["/api/agents"]);
+            said
+        };
+        let said = ask(
+            200,
+            r#"{"actions":true,"agents":["opencode","rm -rf","codex",7,"codex","\u001b[2J"]}"#,
+        )
+        .unwrap();
+        assert!(said.actions);
+        let mut names = said.names;
+        names.sort();
+        assert_eq!(names, ["codex", "opencode"]);
+        let off = ask(200, r#"{"actions":false,"agents":[]}"#).unwrap();
+        assert!(!off.actions && off.names.is_empty());
+        let old = ask(404, "404 Not Found: no such page").unwrap_err();
+        assert!(old.contains("too old"), "{old}");
+        assert!(ask(500, "busy").is_err());
+        assert!(ask(200, r#"{"agents":"claude"}"#).is_err());
+    }
+
     /// A sibling's version is read off its poll's answer, and one too old to
     /// send it is not known rather than taken for old.
     #[test]
@@ -1363,10 +1619,54 @@ mod tests {
     #[test]
     fn a_signature_is_good_for_a_minute_either_way() {
         let header = sign(SECRET, 1_000, "GET", "/api/sessions");
-        assert!(verify(SECRET, &header, "GET", "/api/sessions", 1_060));
-        assert!(verify(SECRET, &header, "GET", "/api/sessions", 940));
-        assert!(!verify(SECRET, &header, "GET", "/api/sessions", 1_061));
-        assert!(!verify(SECRET, &header, "GET", "/api/sessions", 939));
+        let at = |secret, now| verify(secret, &header, "GET", "/api/sessions", now);
+        assert_eq!(at(SECRET, 1_060), Signature::Good);
+        assert_eq!(at(SECRET, 940), Signature::Good);
+        assert_eq!(at(SECRET, 1_061), Signature::Skewed(61));
+        assert_eq!(at(SECRET, 939), Signature::Skewed(61));
+        // Whoever does not hold the secret is not told about the clock.
+        assert_eq!(at("eyJhIjoi-another", 1_061), Signature::Bad);
+    }
+
+    /// A listing in which Cloudflare fails to say one tunnel's hostname keeps
+    /// the machine as it was, and one that succeeds does not forget what the
+    /// last poll said of it.
+    #[test]
+    fn a_failed_ingress_read_keeps_a_sibling_already_known() {
+        use crate::cloudflare::fake::{api as fake_api, ok};
+        use serde_json::json;
+        let listed = || ok(json!([{"id": "t-box", "name": "cctop-box", "status": "healthy"}]));
+        let (good, _seen) = fake_api(move |_method, path, _body| match path {
+            p if p.ends_with("/configurations") => {
+                ok(json!({"config": {"ingress": [{"hostname": "cctop-box.example.test"}]}}))
+            }
+            _ => listed(),
+        });
+        let (flaky, _seen) = fake_api(move |_method, path, _body| match path {
+            p if p.ends_with("/configurations") => (
+                502,
+                json!({"success": false, "errors": [{"code": 1, "message": "try again"}]}),
+            ),
+            _ => listed(),
+        });
+        let list = |base: &str, held: &[Arc<Peer>]| {
+            let api = Arc::new(Api::fake(base, "made-up-api-token"));
+            discover(&api, "acct1", None, held).expect("lists")
+        };
+        let (first, _) = list(&good, &[]);
+        *first[0].last_error.lock().unwrap() = Some("asleep".into());
+        *first[0].version.lock().unwrap() = Some("0.42.0".into());
+
+        let (kept, skipped) = list(&flaky, &first);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(kept[0].url, "https://cctop-box.example.test");
+
+        let (again, _) = list(&good, &kept);
+        assert_eq!(
+            again[0].last_error.lock().unwrap().as_deref(),
+            Some("asleep")
+        );
+        assert_eq!(again[0].version().as_deref(), Some("0.42.0"));
     }
 
     #[test]

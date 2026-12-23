@@ -26,6 +26,14 @@
 //! which is what "this session" means. Nothing needs a cctop to be running for
 //! any of it: the process check is what bounds it, not a live owner.
 //!
+//! # Antigravity: the agent approves its own calls
+//!
+//! The Antigravity CLI has no event for a dialog about to go up, only one
+//! before every tool call, so it has a command of its own there: `cctop
+//! agy-yolo-hook` ([`crate::hook::agy_yolo_hook`]), matched on the same id and
+//! process as above. `agy` still puts up a prompt the person's own `ask` rules
+//! call for, and that one is left to them: no key is ever pressed at it.
+//!
 //! # Switching it on from the session: `/yolo`
 //!
 //! Typed in Claude Code, `/yolo` is answered by the same command,
@@ -43,8 +51,9 @@
 //! presses, through the same [`crate::actions::answer`], with every guard that
 //! has: only while the row says it is asking, never at a question with
 //! choices, never at a harness whose menu cctop has not driven, never at a row
-//! from another machine. Codex is answered this way always; whether it honours
-//! a decision from a hook has not been verified.
+//! from another machine. Codex is answered this way always: it documents the
+//! same decision from a hook, but one background server can run every Codex
+//! session, so the process half of the hook's match would not name one.
 //!
 //! For Claude it is only a fallback, for a hook that did not answer — a Claude
 //! Code too old to take the decision, hooks not reinstalled since an upgrade.
@@ -97,6 +106,9 @@ use std::time::{Duration, Instant};
 /// bounded because the whole file is rewritten on every answer. The event log
 /// has the full record.
 const KEEP: usize = 20;
+
+/// How much of each one's ask is kept, in columns.
+const KEEP_ASK: usize = 300;
 
 /// How long an id may go unseen as a running session before it is dropped.
 ///
@@ -398,7 +410,10 @@ fn record_allowed_in(dir: &Path, session_id: &str, ask: Option<String>, patience
 }
 
 /// Add one answer to an entry's list, keeping the last [`KEEP`].
-fn push_allowed(entry: &mut Entry, answer: Allowed) {
+fn push_allowed(entry: &mut Entry, mut answer: Allowed) {
+    // Shown on a line each and already answered, and twenty of them ride every
+    // copy of the table: the whole call is in the log, `cctop yolo log`.
+    answer.ask = crate::util::truncate(&answer.ask, KEEP_ASK);
     entry.allowed.push(answer);
     let over = entry.allowed.len().saturating_sub(KEEP);
     entry.allowed.drain(..over);
@@ -596,6 +611,11 @@ impl Auto {
                 due(&mut self.seen, &id, false, None, now);
                 continue;
             };
+            // Its hook is the whole of YOLO there: a prompt still up is one
+            // the person's own rules asked for. See the module docs.
+            if session.provider == crate::pricing::Provider::Antigravity {
+                continue;
+            }
             let row_asking =
                 session.activity_state == ActivityState::Asking && !session.asking_question;
             let claude = session.provider == crate::pricing::Provider::Claude;
@@ -1550,6 +1570,25 @@ mod tests {
         );
         assert!(rows[0].yolo.is_some());
         assert!(auto.owner.is_none(), "it competed for the job");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `agy` prompt still up under YOLO is one the person's own rules
+    /// asked for, at a menu whose keys cctop does not know.
+    #[test]
+    fn an_agy_prompt_is_never_pressed() {
+        let dir = scratch("agy");
+        on(&dir, "a");
+        let mut auto = auto_in(&dir, true);
+        let mut rows = vec![asking_as(Provider::Antigravity, "a", Some("rm -rf build"))];
+        auto.tick_with(
+            &mut rows,
+            &silence(),
+            &mut |_| panic!("an agy prompt was pressed"),
+            &mut blind,
+        );
+        assert!(rows[0].yolo.is_some());
+        assert_eq!(rows[0].activity_state, ActivityState::Asking);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

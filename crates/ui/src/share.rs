@@ -8,6 +8,8 @@
 //! shoulder and survives into a screenshot.
 
 use super::*;
+use cctop_core::tunnel::Links;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// A tunnel registration in flight, and when it started.
@@ -42,6 +44,9 @@ pub struct Served {
     pub actions: bool,
     /// Show the page these rows, this usage reading and these status pages.
     pub publish: Publish,
+    /// The links again, each time the tunnel comes up late, is replaced or is
+    /// lost.
+    pub news: Receiver<Links>,
 }
 
 /// How [`Served`] feeds its page, holding the server it feeds.
@@ -179,6 +184,14 @@ pub(super) fn share_rename(
     }
 }
 
+/// An agent's share on its way, and what to say about it when it comes.
+pub(super) struct Minting {
+    rx: Receiver<Result<(cctop_core::rmux::Share, bool), String>>,
+    label: String,
+    session_id: String,
+    name: String,
+}
+
 impl App {
     /// Open the selected agent's terminal in a browser, via the multiplexer.
     ///
@@ -225,15 +238,49 @@ impl App {
         // it has one — see [`crate::address`].
         let session_id = session.session_id.clone();
         let address = cctop_core::tunnel::account().and_then(|a| a.share_host_for(&session_id));
-        let mut reachable = false;
-        let share = cctop_core::rmux::share_link_at(&name, address.as_deref(), false).map(
-            |(share, tunnelled)| {
-                reachable = tunnelled;
-                share
-            },
-        );
-        match share {
-            Ok(share) => {
+        // One at a time, like the page's tunnel.
+        if self.share_minting.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let asked = name.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(cctop_core::rmux::share_link_at(
+                &asked,
+                address.as_deref(),
+                false,
+            ));
+        });
+        self.set_status(format!("Sharing {label}…"));
+        self.share_minting = Some(Minting {
+            rx,
+            label,
+            session_id,
+            name,
+        });
+    }
+
+    /// Take the share `W` asked for from the thread minting it, once it is done.
+    pub(super) fn tick_minting(&mut self) {
+        let Some(minting) = &self.share_minting else {
+            return;
+        };
+        let done = match minting.rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(done) => done,
+            Err(TryRecvError::Disconnected) => Err("it gave no answer".to_string()),
+        };
+        let Some(Minting {
+            label,
+            session_id,
+            name,
+            ..
+        }) = self.share_minting.take()
+        else {
+            return;
+        };
+        match done {
+            Ok((share, reachable)) => {
                 // `web_share` refuses a share with no operator link, so this is
                 // the link or the error above it — never the spectator one.
                 let Some(operator) = share.operator.as_deref() else {
@@ -257,7 +304,9 @@ impl App {
                 self.set_status(format!(
                     "Sharing {label} — operator link copied{pin}{reach}"
                 ));
-                if reachable {
+                // Only over the table `W` was pressed on: anything opened since
+                // has the keyboard, and the link is on the clipboard already.
+                if reachable && self.mode == Mode::List && self.tab == 0 {
                     self.share_qr = Some(ShareQr {
                         label,
                         link: operator.to_string(),
@@ -344,6 +393,9 @@ impl App {
         if tunnel && self.share_opening.is_some() {
             return;
         }
+        // Asked for this machine only: a tunnel still being dialled must not
+        // land on top of that and publish the page.
+        self.share_opening = None;
         // The serve being replaced goes first, not when its successor lands.
         // It holds what the new one needs: the account tunnel's lock, which
         // this process taking twice reads as another cctop holding it — so
@@ -353,7 +405,13 @@ impl App {
         if tunnel {
             let (tx, rx) = channel();
             std::thread::spawn(move || {
-                // The receiver is gone if cctop quit while this was dialling,
+                // ponytail: a dial called off runs to its end, and holds the
+                // account's lock until then: the next waits here rather than
+                // take a quick tunnel instead. A flag down to
+                // `tunnel::start_while` would cut the wait short.
+                static DIALLING: Mutex<()> = Mutex::new(());
+                let _alone = DIALLING.lock().unwrap_or_else(|e| e.into_inner());
+                // The receiver is gone if this was called off while dialling,
                 // and the tunnel then drops here — which unregisters it, which
                 // is the right ending for a link nobody is holding.
                 let _ = tx.send(start(options).map_err(|e| format!("{e}")));
@@ -395,8 +453,13 @@ impl App {
     /// Returns whether the screen has changed — which, while one is in flight,
     /// is every tick: the spinner is the thing saying cctop has not hung.
     pub(super) fn tick_share(&mut self) -> bool {
+        let news = self.serving.as_ref().and_then(|s| s.news.try_iter().last());
+        let moved = news.is_some();
+        if let Some(links) = news {
+            self.follow_links(links);
+        }
         let Some(opening) = &self.share_opening else {
-            return false;
+            return moved;
         };
         let done = match opening.rx.try_recv() {
             Err(TryRecvError::Empty) => return true,
@@ -411,15 +474,14 @@ impl App {
                 // Something to look at immediately: the page's first request
                 // would otherwise find the empty snapshot it was built with.
                 serving.publish_table(&self.sessions, &self.quota, &self.outage.status);
-                match &serving.tunnel_fallback {
-                    // Said in the status line because the link in the panel is
-                    // not the bookmarked one, and nothing else on screen says so.
-                    Some(why) => self.set_status(format!("On a quick tunnel instead: {why}")),
-                    None => self.set_status("On the internet — click the link, or B to copy it"),
-                }
-                self.remember_serving(match serving.public.is_some() {
-                    true => "worldwide",
-                    false => "local",
+                // What was asked for, whether or not the tunnel is up yet: a
+                // launch with no network must not make the next one local.
+                self.remember_serving("worldwide");
+                self.follow_links(Links {
+                    public: serving.public.clone(),
+                    fallback: serving.tunnel_fallback.clone(),
+                    readonly: serving.readonly.clone(),
+                    error: None,
                 });
                 self.serving = Some(serving);
             }
@@ -431,21 +493,44 @@ impl App {
         true
     }
 
+    /// Hand out `links` from now on, and say what became of the tunnel.
+    fn follow_links(&mut self, links: Links) {
+        match (&links.error, &links.fallback, &links.public) {
+            (Some(why), ..) => self.set_status(why.clone()),
+            // Said in the status line because the link in the panel is
+            // not the bookmarked one, and nothing else on screen says so.
+            (_, Some(why), _) => self.set_status(format!("On a quick tunnel instead: {why}")),
+            (_, _, Some(_)) => self.set_status("On the internet — click the link, or B to copy it"),
+            // Not up yet: the reason is the news that follows.
+            _ => {}
+        }
+        self.serve_error = links.error;
+        if let Some(serving) = &mut self.serving {
+            serving.public = links.public;
+            serving.tunnel_fallback = links.fallback;
+            serving.readonly = links.readonly;
+        }
+    }
+
     /// Stop serving. The links stop answering; over the account's tunnel
     /// they answer again on the next serve, since its tokens are kept, and
     /// `r` is what revokes them.
     pub(super) fn stop_serving(&mut self) {
         let kept = self.serving_on_account();
-        if self.serving.take().is_some() {
+        let opening = self.share_opening.take().is_some();
+        if self.serving.take().is_some() || opening {
             // Stopping is a decision about the next launch too: a link that
             // came back by itself after this would be one the user did not ask
             // for. The choice is forgotten, and the corner goes back to
             // `⧉ share`.
             self.prefs.serve = None;
             self.save_prefs();
-            self.set_status(match kept {
-                true => "Stopped serving — the links work again when you serve; r revokes them",
-                false => "Stopped serving — the links no longer answer",
+            self.set_status(match (opening, kept) {
+                (true, _) => "Stopped opening the tunnel",
+                (_, true) => {
+                    "Stopped serving — the links work again when you serve; r revokes them"
+                }
+                _ => "Stopped serving — the links no longer answer",
             });
         }
     }
@@ -467,6 +552,37 @@ mod tests {
     use super::*;
     use crate::tests::test_app;
 
+    /// A share that lands after the user has moved on is copied and said, and
+    /// does not take the keyboard from what they moved on to.
+    #[test]
+    fn a_share_that_lands_late_does_not_open_over_something_else() {
+        for (mode, shown) in [(Mode::List, true), (Mode::Search, false)] {
+            let mut app = test_app();
+            app.mode = mode;
+            let (tx, rx) = channel();
+            app.share_minting = Some(Minting {
+                rx,
+                label: "api".into(),
+                session_id: "s".into(),
+                name: "n".into(),
+            });
+            app.tick_minting();
+            assert!(app.share_minting.is_some(), "still on its way");
+            let share = cctop_core::rmux::Share {
+                operator: Some("https://x.example/#t=1".into()),
+                pin: None,
+                host: None,
+                own_domain: false,
+            };
+            assert!(tx.send(Ok((share, true))).is_ok());
+            app.tick_minting();
+            assert!(app.share_minting.is_none());
+            assert_eq!(app.share_qr.is_some(), shown);
+            assert_eq!(app.mode == Mode::ShareQr, shown);
+            assert!(app.status().is_some_and(|s| s.contains("Sharing api")));
+        }
+    }
+
     /// A loopback serve as the dashboard holds one, with the shape of link a
     /// real one hands out — 32 hex characters of token, which is what decides
     /// how big the panel's QR code comes out — and its token.
@@ -479,6 +595,7 @@ mod tests {
             readonly: "http://127.0.0.1:7777/?t=0b1e5d7a9c3f6e284d17a5c09b3f8e61".into(),
             actions: true,
             publish: Box::new(|_, _, _| {}),
+            news: channel().1,
         };
         (served, token)
     }
@@ -539,6 +656,52 @@ mod tests {
         );
         assert!(app.serving.is_some(), "nothing is serving after the resume");
         assert_eq!(app.prefs.serve.as_deref(), Some("worldwide"));
+    }
+
+    /// A launch with no network serves this machine and takes the public link
+    /// when the tunnel comes up — still remembered as on the internet, and a
+    /// tunnel lost later takes its link off the screen.
+    #[test]
+    fn a_tunnel_that_comes_up_late_is_shown_when_it_does() {
+        let mut app = test_app();
+        let (tell, news) = channel();
+        let (mut offline, _) = served();
+        offline.news = news;
+        let (tx, rx) = channel();
+        app.share_opening = Some(Opening {
+            rx,
+            since: Instant::now(),
+        });
+        tell.send(Links {
+            error: Some("No tunnel yet".into()),
+            ..Links::default()
+        })
+        .unwrap();
+        tx.send(Ok(offline)).unwrap();
+        assert!(app.tick_share());
+        assert_eq!(app.prefs.serve.as_deref(), Some("worldwide"));
+        assert!(app.tick_share());
+        assert_eq!(app.serve_error.as_deref(), Some("No tunnel yet"));
+
+        let public = Some("https://cctop.example.test/?t=abc".to_string());
+        tell.send(Links {
+            public: public.clone(),
+            ..Links::default()
+        })
+        .unwrap();
+        assert!(app.tick_share());
+        assert_eq!(app.serving.as_ref().unwrap().public, public);
+        assert_eq!(app.serve_error, None);
+
+        tell.send(Links {
+            error: Some("refused".into()),
+            ..Links::default()
+        })
+        .unwrap();
+        assert!(app.tick_share());
+        assert_eq!(app.serving.as_ref().unwrap().public, None);
+        assert_eq!(app.serve_error.as_deref(), Some("refused"));
+        assert!(!app.tick_share(), "nothing left to say");
     }
 
     /// Whether the serve being replaced was still alive when its successor
@@ -603,6 +766,59 @@ mod tests {
         assert!(app.serving.is_none());
         assert_eq!(app.prefs.serve, None);
     }
+
+    /// `l` or `x` while a tunnel is being dialled is the later word: the
+    /// tunnel must not land afterwards and publish the page.
+    #[test]
+    fn a_tunnel_called_off_does_not_land() {
+        fn opening(app: &mut App) -> Sender<Result<Served, String>> {
+            let (tx, rx) = channel();
+            app.share_opening = Some(Opening {
+                rx,
+                since: Instant::now(),
+            });
+            app.prefs.serve = Some("worldwide".into());
+            tx
+        }
+        let mut app = test_app();
+        app.start_server = Some(|_| Ok(served().0));
+
+        let tx = opening(&mut app);
+        app.start_serving(false);
+        assert!(tx.send(Ok(served().0)).is_err(), "someone still wants it");
+        app.tick_share();
+        assert!(app.serving.is_some());
+        assert_eq!(app.prefs.serve.as_deref(), Some("local"));
+
+        app.serving = None;
+        let tx = opening(&mut app);
+        app.stop_serving();
+        assert!(tx.send(Ok(served().0)).is_err(), "someone still wants it");
+        app.tick_share();
+        assert!(app.serving.is_none());
+        assert_eq!(app.prefs.serve, None);
+    }
+
+    /// What to do about a refused tunnel is the end of a sentence wider than
+    /// the panel.
+    #[test]
+    fn the_serve_panel_shows_the_whole_of_an_error() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app();
+        app.serve_error = Some(cctop_core::tunnel::REFUSED.into());
+        app.mode = Mode::Serve;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("backend");
+        terminal
+            .draw(|frame| {
+                render::draw(frame, &mut app);
+            })
+            .expect("draw");
+        let screen = crate::hyperlink::visible(terminal.backend().buffer());
+        assert!(screen.contains("cctop tunnel setup"), "{screen}");
+    }
+
     /// Both halves matter. A panel that cannot say where the page is has not
     /// answered the question it was opened to answer; a panel that prints the
     /// token puts a credential into every screenshot of it. The link is drawn

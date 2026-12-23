@@ -188,31 +188,35 @@ impl App {
             // Agents another agent started sit under it, in the sort's order
             // among themselves; one whose parent is filtered out stands alone.
             let spawned = self.spawned_parents(&visible);
+            // Turned round once: asking every row for its children by scanning
+            // the table was a second pass over it per row, on every keystroke.
+            let mut kids: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for c in &visible {
+                if let Some(&parent) = spawned.get(c) {
+                    kids.entry(parent).or_default().push(*c);
+                }
+            }
             let mut ordered: Vec<(usize, String)> = Vec::with_capacity(visible.len());
             fn walk(
                 i: usize,
                 rail: &str,
-                visible: &[usize],
-                spawned: &std::collections::HashMap<usize, usize>,
+                kids: &std::collections::HashMap<usize, Vec<usize>>,
                 out: &mut Vec<(usize, String)>,
                 lead: String,
             ) {
                 out.push((i, lead));
-                let kids: Vec<usize> = visible
-                    .iter()
-                    .copied()
-                    .filter(|c| spawned.get(c) == Some(&i))
-                    .collect();
-                for (n, &c) in kids.iter().enumerate() {
-                    let last = n + 1 == kids.len();
+                let mine = kids.get(&i).map_or(&[][..], Vec::as_slice);
+                for (n, &c) in mine.iter().enumerate() {
+                    let last = n + 1 == mine.len();
                     let glyph = format!("{rail}{}", if last { "└─ " } else { "├─ " });
                     let next = format!("{rail}{}", if last { "   " } else { "│  " });
-                    walk(c, &next, visible, spawned, out, glyph);
+                    walk(c, &next, kids, out, glyph);
                 }
             }
             for &i in &visible {
                 if !spawned.contains_key(&i) {
-                    walk(i, "", &visible, &spawned, &mut ordered, String::new());
+                    walk(i, "", &kids, &mut ordered, String::new());
                 }
             }
             // Parents that name each other in a loop have no root to be

@@ -171,7 +171,7 @@ impl App {
     }
 
     /// Put the table's selection on the session `key`, if the filters show it.
-    fn select_session_row(&mut self, key: &str) -> bool {
+    pub(super) fn select_session_row(&mut self, key: &str) -> bool {
         self.reveal(key);
         match self
             .visible

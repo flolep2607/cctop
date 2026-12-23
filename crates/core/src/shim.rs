@@ -61,9 +61,14 @@ pub fn run_in(
     );
 
     // Bind before entering raw mode: a failure here should print normally.
-    let (listener, path) = listen(pid)?;
+    // And only a warning: the agent is what was asked for, and all it loses
+    // without the socket is cctop typing into it from elsewhere.
+    let control = listen(pid)
+        .inspect_err(|e| eprintln!("cctop: {e}; cctop cannot type into this session"))
+        .ok();
+    let path = control.as_ref().map(|(_, path)| path.clone());
     // Held to the end of the function, so every `?` below unlinks it too.
-    let _socket = Bound(Some(path.clone()));
+    let _socket = Bound(path.clone());
 
     let raw = crossterm::terminal::enable_raw_mode().is_ok();
     // Backgrounded (`setsid cctop claude </dev/null >/dev/null &`), there is no
@@ -88,14 +93,18 @@ pub fn run_in(
         let fan = Arc::clone(&fan);
         std::thread::spawn(move || watch_resize(fan));
     }
-    let listener = Arc::new(listener);
-    {
+    if let Some((listener, _)) = control {
+        let listener = Arc::new(listener);
         let (listener, fan, stop) = (Arc::clone(&listener), Arc::clone(&fan), Arc::clone(&stop));
         std::thread::spawn(move || serve(listener, fan, stop));
     }
     // The shim's teardown, so the thread waiting for connections and the
     // control socket go with the agent rather than outliving it.
-    let shim = Shim { stop, fan, path };
+    let shim = Shim {
+        stop,
+        fan,
+        path: path.unwrap_or_default(),
+    };
 
     let status = child.wait();
     crate::elog::event(
@@ -304,10 +313,55 @@ pub fn socket_path(pid: u32) -> Option<PathBuf> {
     Some(base_dir()?.join(format!("{pid}.sock")))
 }
 
+/// The socket a shim is serving the agent running as `pid` on, if one is.
+///
+/// Looked for under this process's own runtime directory, then the ones the
+/// agent's cctop may have used: a `cctop serve` started outside a login does
+/// not share it.
+pub fn serving(pid: u32) -> Option<PathBuf> {
+    let listens = |path: &PathBuf| crate::hook::reach(path).is_some();
+    if let Some(own) = socket_path(pid).filter(listens) {
+        return Some(own);
+    }
+    if crate::under_test() {
+        return None;
+    }
+    crate::config::runtimes_of(pid)
+        .into_iter()
+        .map(|dir| dir.join("cctop").join(format!("{pid}.sock")))
+        .find(listens)
+}
+
 /// Runtime dir when there is one (cleaned on logout, already user-private),
-/// otherwise the cache dir.
+/// otherwise the cache dir — and a short directory in `/tmp` when that path is
+/// longer than a socket's address can be, which a deep home without a runtime
+/// directory is enough for. Decided here so that whoever binds and whoever looks
+/// for the socket agree.
 fn base_dir() -> Option<PathBuf> {
-    Some(crate::config::runtime_base().join("cctop"))
+    let dir = crate::config::runtime_base().join("cctop");
+    match fits_a_socket(&dir) {
+        true => Some(dir),
+        false => short_dir(std::path::Path::new("/tmp")),
+    }
+}
+
+/// Whether `dir` leaves room for `/<pid>.sock` in the 107 bytes the kernel
+/// takes; no Linux pid is longer than seven digits.
+fn fits_a_socket(dir: &std::path::Path) -> bool {
+    dir.as_os_str().len() + "/4194304.sock".len() <= 107
+}
+
+/// This user's own directory under `tmp`, or `None` when something else is
+/// there. `/tmp` is everyone's, so the name may have been taken by another user
+/// or pointed elsewhere with a link, and what goes in it types into an agent.
+fn short_dir(tmp: &std::path::Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // SAFETY: always succeeds and touches no memory.
+    let uid = unsafe { libc::geteuid() };
+    let dir = tmp.join(format!("cctop-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    let found = std::fs::symlink_metadata(&dir).ok()?;
+    (found.is_dir() && found.uid() == uid && found.mode() & 0o077 == 0).then_some(dir)
 }
 
 /// PIDs of the agents currently reachable through a shim, oldest socket first.
@@ -422,10 +476,8 @@ pub fn stale_sockets(dir: &std::path::Path) -> Vec<(PathBuf, Stamp)> {
 /// ponytail: the re-check and the unlink are still two calls, since there is no
 /// unlink-if-inode; the window left is a stat's width, not a directory scan's.
 pub fn sweep() -> usize {
-    let mut dirs = vec![
-        crate::config::runtime_base().join("cctop"),
-        crate::config::CACHE_DIR.clone(),
-    ];
+    let mut dirs: Vec<_> = base_dir().into_iter().collect();
+    dirs.push(crate::config::CACHE_DIR.clone());
     dirs.dedup();
     dirs.iter()
         .flat_map(|dir| stale_sockets(dir))
@@ -1263,6 +1315,34 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 mod tests {
     use super::*;
     use crate::test_wait::{PATIENCE, wait_until, waits_for};
+
+    /// A runtime directory too deep for a socket gets a short one, and only one
+    /// that is really this user's.
+    #[test]
+    fn a_path_too_long_for_a_socket_gets_a_short_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("a directory");
+        assert!(fits_a_socket(&PathBuf::from("/run/user/1000/cctop")));
+        let edge = tmp
+            .path()
+            .join("x".repeat(94 - tmp.path().as_os_str().len() - 1));
+        std::fs::create_dir(&edge).expect("a directory");
+        assert!(fits_a_socket(&edge));
+        std::os::unix::net::UnixListener::bind(edge.join("4194304.sock")).expect("it fits");
+        assert!(!fits_a_socket(&edge.join("x")));
+
+        let dir = short_dir(tmp.path()).expect("made");
+        assert_eq!(short_dir(tmp.path()), Some(dir.clone()), "and found again");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(short_dir(tmp.path()), None, "others can read it");
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&edge, &dir).unwrap();
+        assert_eq!(
+            short_dir(tmp.path()),
+            None,
+            "a link is not a directory of ours"
+        );
+    }
 
     /// The thread that waits for connections ends with the shim.
     ///

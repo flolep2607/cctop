@@ -17,7 +17,8 @@ in both, and `list_sessions` keeps the most recently updated copy.
 
 Its *configuration* lives somewhere else — `$OPENCODE_CONFIG_DIR`, the platform
 config directory — which is where `--install-hooks` writes the plugin, and where
-`access.rs` looks for `opencode.json`.
+`access.rs` looks for `opencode.json` and `opencode.jsonc`, beside the project's own
+and those in its `.opencode/`.
 
 ## The format
 
@@ -29,6 +30,12 @@ tables matter:
 | `session` | `id`, `directory`, `title`, `model` (JSON, `.id` inside), `time_created`, `time_updated`, and aggregate `cost` / `tokens_*` columns |
 | `message` | `data`, a JSON blob per message: `role`, `modelID`, `tokens{input,output,cache{read,write},reasoning}`, `cost`, `time.created` |
 | `part` | `data`, a JSON blob per message part: `type: "tool"`, `tool`, `state{input,status,time{start,end}}`, `callID` |
+
+OpenCode 2 keeps sessions in `session_v2` and messages in `session_message`,
+where a row's `type` is its role. A message's text, reasoning and tool calls are
+inline in `data.content[]` up to 2.3 and `session_part` rows since 2.4; an
+upgraded database holds both, so `message_items` asks per message. A turn ends
+with a row of type `idle`, which is where a failed one keeps its error.
 
 Discovery reads the `session` table alone, so it stays a single query per
 database however many sessions are in it.

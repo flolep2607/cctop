@@ -2,7 +2,7 @@
 name = "cctop-tunnel"
 # Its own version, not the release's: bumped only in a release that changes
 # this crate. release-plz bumps it; the rules are in release-plz.toml.
-version = "0.2.1"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Internal to cctop: puts local ports on public URLs, through a Cloudflare quick tunnel or a named tunnel on your own account, speaking the edge's protocol natively. No stable API; use the cctop binary."
@@ -55,7 +55,7 @@ http = "1"
 # older rustls of its own. `tls-ring` is the DoT fallback; its roots are set in
 # `cloudflare::edge` from `webpki-roots` rather than by a feature that would
 # pull in an older copy of that crate.
-hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "tls-ring"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "tls-ring"] }
 httparse = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }

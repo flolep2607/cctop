@@ -35,13 +35,7 @@ pub fn locate(dir: &Path) -> Located {
     if git.is_dir() {
         return Some((git, root.to_path_buf()));
     }
-    let pointer = std::fs::read_to_string(&git).ok()?;
-    let target = PathBuf::from(pointer.trim().strip_prefix("gitdir:")?.trim());
-    let target = if target.is_absolute() {
-        target
-    } else {
-        root.join(target)
-    };
+    let target = pointer(root)?;
     let common = match std::fs::read_to_string(target.join("commondir")) {
         Ok(rel) => {
             let joined = target.join(rel.trim());
@@ -50,6 +44,17 @@ pub fn locate(dir: &Path) -> Located {
         Err(_) => target,
     };
     Some((common, root.to_path_buf()))
+}
+
+/// The private git directory a linked worktree's `.git` file names, whether or
+/// not it is still there.
+pub(crate) fn pointer(root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(match target.is_absolute() {
+        true => target,
+        false => root.join(target),
+    })
 }
 
 /// The directory a repository is known by: the one holding its `.git`, or the
@@ -242,6 +247,12 @@ pub fn git_in(dir: &std::path::Path) -> std::process::Command {
     let mut git = std::process::Command::new("git");
     for var in LOCAL {
         git.env_remove(var);
+    }
+    // A test's repository answers to the test: not to the signing key, hooks
+    // path or ignore file of whoever is running it.
+    if crate::under_test() {
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
     }
     git.arg("-C").arg(dir);
     git

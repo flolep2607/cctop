@@ -595,6 +595,7 @@ fn settings_page() {
         readonly: String::new(),
         actions: true,
         publish: Box::new(|_, _, _| {}),
+        news: std::sync::mpsc::channel().1,
     });
     app.cf.qr = Some(super::connect::QrOf::Dashboard);
     snap("settings_tunnel_qr", &mut app);
@@ -921,6 +922,7 @@ fn recall_view() {
         ],
         topical: false,
         sessions_matched: 3,
+        elsewhere: 0,
     });
     view.selected = 1;
     app.recall = Some(view);
@@ -1018,6 +1020,65 @@ fn new_tab_peer() {
     app.launch_cursor = 2;
     app.mode = Mode::Launch;
     snap("new_tab_peer", &mut app);
+}
+
+/// The launcher with launches to start again: each row in full, on as many
+/// lines as that takes — YOLO in the colour of a warning, the account, the
+/// machine and how it is reached — and one that cannot be, with why.
+#[test]
+fn new_tab_recent() {
+    use super::recent::Recent;
+    use cctop_core::recent::{Place, RecentLaunch};
+    let mut app = fixture();
+    let here = RecentLaunch {
+        place: Place::Here,
+        host: None,
+        dir: "/srv/web".into(),
+        agent: "claude".into(),
+        account: Some("work".into()),
+        model: Some("opus".into()),
+        permissions: "bypass".into(),
+        count: 3,
+        last: 0,
+    };
+    let there = RecentLaunch {
+        place: Place::Peer,
+        host: Some("computer36".into()),
+        dir: "/srv/a-long-way-down/to/the/one/folder/where/the/api/lives".into(),
+        agent: "codex".into(),
+        account: None,
+        model: None,
+        permissions: "ask".into(),
+        ..here.clone()
+    };
+    let left = RecentLaunch {
+        dir: "/srv/old".into(),
+        agent: "shell".into(),
+        ..there.clone()
+    };
+    app.launch_offer = vec![
+        tabs::Choice::Start(vec!["codex".into()]),
+        tabs::Choice::Start(vec!["/bin/sh".into()]),
+    ];
+    for (n, (launch, gone)) in [
+        (here, None),
+        (there, None),
+        (left, Some("computer36 is offline".to_string())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.launch_offer
+            .push(tabs::Choice::Recent(Box::new(Recent { n, launch, gone })));
+    }
+    app.launch_into = LaunchInto::Tab;
+    app.launch_cursor = 2;
+    app.mode = Mode::Launch;
+    snap("new_tab_recent", &mut app);
+
+    // Too short for all of it: the last is not whole, so its key is not live.
+    draw(&mut app, (80, 14));
+    assert_eq!(*app.recent_drawn.borrow(), [0]);
 }
 
 /// The directory field with a sibling on the Cloudflare account offered
@@ -1257,7 +1318,7 @@ fn delete_confirm() {
     app.panel_key = app.sessions[2].key();
     app.panel_data = Some(SessionData::default());
     app.bottom_tab = tab("Context");
-    app.mode = Mode::DeleteConfirm;
+    app.confirm_on_selected(Mode::DeleteConfirm);
     snap("delete_confirm", &mut app);
 }
 
@@ -1336,6 +1397,70 @@ fn away_view_and_hint() {
     snap("away_hint", &mut app);
     app.show_away(rows);
     snap("away_view", &mut app);
+}
+
+/// The worktrees view with one of each state, the mark its finished session
+/// wears in the table behind it, and the question before a removal.
+#[test]
+fn worktrees_view() {
+    use crate::worktrees::tests::tree;
+    use cctop_core::worktree_state::{Repair, Row, State};
+    let mut app = fixture();
+    let ended = app.sessions.iter().find(|s| !s.is_running());
+    let ended = ended.expect("a finished session").key();
+    let ago = |age: Age| Some((Utc::now() - age).timestamp());
+    let rows = vec![
+        Row {
+            agent: Some(app.sessions[0].key()),
+            agent_running: true,
+            why: "an agent is running in it; 2 files not committed".into(),
+            changed: 2,
+            touched: ago(Age::seconds(20)),
+            ..tree("checkout-fix", State::InUse)
+        },
+        Row {
+            why: "its link to git broke; its branch old-parser is still there".into(),
+            repair: Some(Repair::Record {
+                branch: "old-parser".into(),
+            }),
+            touched: ago(Age::days(61)),
+            ..tree("old-parser", State::Broken)
+        },
+        Row {
+            agent: Some(ended),
+            why: "4 files not committed".into(),
+            changed: 4,
+            unpushed: 2,
+            unmerged: 2,
+            build: vec!["target".into()],
+            touched: ago(Age::minutes(150)),
+            ..tree("docs-pass", State::Uncommitted)
+        },
+        Row {
+            why: "3 commits the default branch does not have".into(),
+            unmerged: 3,
+            touched: ago(Age::days(3)),
+            ..tree("spike", State::Unmerged)
+        },
+        Row {
+            why: "clean, and its work is in the default branch".into(),
+            touched: ago(Age::days(9)),
+            ..tree("merged", State::Safe)
+        },
+    ];
+    app.got_worktrees(rows);
+    snap("worktrees_mark", &mut app);
+    app.open_worktrees();
+    for (row, mb) in [("checkout-fix", 3100), ("docs-pass", 1800), ("merged", 41)] {
+        let path = format!("/nonexistent/repo/.claude/worktrees/{row}");
+        app.got_worktree_size(path.into(), mb * 1024 * 1024);
+    }
+    app.worktrees.selected = 2;
+    snap("worktrees_view", &mut app);
+    app.worktrees.selected = 4;
+    let x = ratatui::crossterm::event::KeyCode::Char('x');
+    app.on_key(crate::tests::key(x));
+    snap("worktrees_remove", &mut app);
 }
 
 /// `P` over three marked rows: `web` and `api` are live and named on the

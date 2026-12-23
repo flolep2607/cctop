@@ -27,6 +27,7 @@
 
 use crate::pricing::Provider;
 use crate::session::{ActivityState, ContextUsage, Remote, Session, Surface};
+use crate::ssh_master::ssh_dest;
 use crate::util;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -55,6 +56,8 @@ pub const POLL: Duration = Duration::from_secs(15);
 /// ponytail: neither bounds a remote cctop that *is* answering but is slow —
 /// a first run over a corpus of thousands of transcripts can take a while, and
 /// killing it would mean that machine never produced a first snapshot at all.
+/// That is the poll's reasoning only: a browser's request is bounded, by
+/// [`Host::run_within`].
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const ALIVE_INTERVAL_SECS: u64 = 5;
 const ALIVE_RETRIES: u64 = 2;
@@ -88,13 +91,18 @@ pub enum Snapshot {
 impl Host {
     /// Parse `[user@]host[:command]`.
     ///
-    /// The separator is the last colon, so an IPv6 target has to be bracketed
-    /// the way ssh already requires. A spec with no colon takes the default
+    /// The separator is the last colon, so an IPv6 address has to be bracketed
+    /// — `[::1]`, `me@[::1]:/opt/cctop`. The target keeps the brackets, since a
+    /// sandbox still has a path to tell it apart from; ssh itself gets it
+    /// without them: see [`ssh_dest`]. A spec with no colon takes the default
     /// command, which is the overwhelmingly common case.
     pub fn parse(spec: &str) -> Option<Host> {
         let spec = spec.trim();
         if spec.is_empty() {
             return None;
+        }
+        if let Some((target, command)) = bracketed(spec) {
+            return Some(Host { target, command });
         }
         match spec.rsplit_once(':') {
             Some((target, command)) if !target.is_empty() && !command.is_empty() => Some(Host {
@@ -123,12 +131,27 @@ impl Host {
         out
     }
 
+    /// Whether this is the sibling the Cloudflare account calls `machine`: read
+    /// both ways, every session of it is listed and billed twice. The ssh host
+    /// wins, as it does in [`crate::reach`].
+    ///
+    /// ponytail: by name, less the `user@`. An ssh_config alias or an address
+    /// is a name of its own and is not recognised; telling those apart takes
+    /// the far cctop saying which machine it is.
+    pub fn is_sibling(&self, machine: &str) -> bool {
+        let name = self
+            .target
+            .rsplit_once('@')
+            .map_or(&*self.target, |(_, n)| n);
+        name.eq_ignore_ascii_case(machine)
+    }
+
     /// Read this host once.
     pub fn poll(&self) -> Snapshot {
         match self.run(&["--json"]) {
             Ok(json) => match parse(&self.target, &json) {
                 Ok(rows) => Snapshot::Rows(rows),
-                Err(why) => Snapshot::Failed(why),
+                Err(why) => Snapshot::Failed(shell_noise(&json).unwrap_or(why)),
             },
             Err(why) => Snapshot::Failed(why),
         }
@@ -152,6 +175,8 @@ impl Host {
         let mut argv: Vec<String> = [
             "ssh",
             "-T",
+            // The table is megabytes of JSON a poll, and compresses sevenfold.
+            "-C",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -160,7 +185,7 @@ impl Host {
             &format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
             "-o",
             &format!("ServerAliveCountMax={ALIVE_RETRIES}"),
-            &self.target,
+            &ssh_dest(&self.target),
             "--",
             &self.command,
         ]
@@ -178,7 +203,8 @@ impl Host {
     /// the far side. What is shown is what the user would type to do it by
     /// hand.
     pub fn shown_command(&self, args: &[&str]) -> String {
-        let mut words = vec!["ssh", self.target.as_str(), "--", self.command.as_str()];
+        let dest = ssh_dest(&self.target);
+        let mut words = vec!["ssh", &dest, "--", self.command.as_str()];
         words.extend(args);
         words.join(" ")
     }
@@ -211,7 +237,11 @@ impl Host {
     /// `-t` because sudo will want a password and needs a terminal to ask on;
     /// this is for a person at a shell, which is exactly what cctop is not.
     pub fn sudo_update_command(&self) -> String {
-        format!("ssh -t {} sudo {} --update", self.target, self.command)
+        format!(
+            "ssh -t {} sudo {} --update",
+            ssh_dest(&self.target),
+            self.command
+        )
     }
 
     /// Run this host's cctop with `args`, returning its stdout.
@@ -221,12 +251,30 @@ impl Host {
     /// has it. Both are the same `ssh target -- command …` with the same
     /// options — the flag differs, the transport does not.
     pub fn run(&self, args: &[&str]) -> Result<String, String> {
-        let argv = self.ssh_argv(args);
-        let out = Command::new(&argv[0])
-            .args(&argv[1..])
+        let out = self
+            .ssh(args)
             .output()
             .map_err(|e| format!("could not run ssh: {e}"))?;
+        self.answer(out)
+    }
 
+    /// [`Host::run`], given up on after `timeout` — for an answer somebody is
+    /// waiting on. A server's request holds one of its few connections until
+    /// this returns, and a far cctop that hangs behind a live ssh would hold
+    /// it for good.
+    pub fn run_within(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        self.answer(crate::ssh_master::output_within(self.ssh(args), timeout)?)
+    }
+
+    fn ssh(&self, args: &[&str]) -> Command {
+        let argv = self.ssh_argv(args);
+        let mut ssh = Command::new(&argv[0]);
+        ssh.args(&argv[1..]);
+        ssh
+    }
+
+    /// What a finished run says: its stdout, or why there is none.
+    fn answer(&self, out: std::process::Output) -> Result<String, String> {
         if !out.status.success() {
             // ssh's own diagnostics are on stderr and are almost always the
             // actual answer ("Permission denied", "command not found"), so they
@@ -292,6 +340,42 @@ impl Host {
     }
 }
 
+/// `[user@][address][:command]` with the address in brackets, as a target that
+/// keeps them and a command. `None` for any other spec.
+fn bracketed(spec: &str) -> Option<(String, String)> {
+    let at = match spec.starts_with('[') {
+        true => 0,
+        false => spec.find('@')? + 1,
+    };
+    let (address, rest) = spec[at..].strip_prefix('[')?.split_once(']')?;
+    if address.is_empty() {
+        return None;
+    }
+    let command = match rest {
+        "" | ":" => "cctop",
+        _ => rest.strip_prefix(':')?,
+    };
+    Some((format!("{}[{address}]", &spec[..at]), command.to_string()))
+}
+
+/// The reason `--json` could not be read when it is the login shell's: an rc
+/// file that prints even with no terminal puts its line before cctop's answer.
+///
+/// Said rather than worked around, because everything else read from that host
+/// comes through the same shell and would be broken the same way.
+fn shell_noise(out: &str) -> Option<String> {
+    let first = out.lines().find(|l| !l.trim().is_empty())?;
+    if first.starts_with('[') || !out.lines().any(|l| l.starts_with('[')) {
+        return None;
+    }
+    // Quoted with its control characters escaped: a banner is often coloured.
+    Some(format!(
+        "its login shell printed {:?} before cctop's answer — an rc file there should print \
+         only in an interactive shell",
+        util::truncate(first.trim(), 40)
+    ))
+}
+
 /// What the far side's `cctop --version` came back as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
@@ -329,13 +413,20 @@ pub fn skew(probe: &Probe, local: &str) -> Option<Skew> {
     }
 }
 
+/// How every failure to start ssh on this machine begins.
+pub const NO_SSH: &str = "could not run ssh";
+
 /// Whether an ssh failure says the command is not there, rather than that
 /// the machine is not.
 ///
 /// Read off the remote shell's own words, which every shell spells nearly the
 /// same: bash's `cctop: command not found`, zsh's `command not found: cctop`,
 /// and `No such file or directory` for an absolute path that points nowhere.
+/// Not when it is ssh itself that is not here, which reads the same.
 pub fn is_missing(why: &str) -> bool {
+    if why.starts_with(NO_SSH) {
+        return false;
+    }
     let lower = why.to_ascii_lowercase();
     lower.contains("command not found") || lower.contains("no such file or directory")
 }
@@ -404,16 +495,22 @@ fn update_outcome(host: &Host, result: Result<String, String>) -> Result<String,
     }
 }
 
+/// Good polls between two `--version` probes of one host: about five minutes.
+const REPROBE: u32 = 20;
+
 /// When a host's poll thread should ask the far side which cctop it is.
 ///
-/// Once per connection: at the first snapshot, and again at the first one
-/// after the host stopped answering — a machine that went away may well have
-/// come back upgraded, and asking every poll would double the ssh traffic to
-/// learn nothing. A missing binary is reported the first time it is seen,
-/// without a probe, since the poll that failed has already said so.
+/// At the first snapshot, and again at the first one after the host stopped
+/// answering — a machine that went away may well have come back upgraded. In
+/// between only every [`REPROBE`] polls: asking every one would double the ssh
+/// traffic to learn nothing, and never asking again left a host updated by
+/// hand, or whose first probe failed, marked wrong for the whole run. A missing
+/// binary is reported the first time it is seen, without a probe, since the
+/// poll that failed has already said so.
 #[derive(Debug, Default)]
 pub struct Handshake {
-    probed: bool,
+    /// Good polls left before the next probe.
+    settled: u32,
     told_missing: bool,
 }
 
@@ -430,13 +527,19 @@ impl Handshake {
         match snapshot {
             Snapshot::Rows(_) => {
                 self.told_missing = false;
-                match std::mem::replace(&mut self.probed, true) {
-                    true => Ask::Nothing,
-                    false => Ask::Probe,
+                match self.settled {
+                    0 => {
+                        self.settled = REPROBE;
+                        Ask::Probe
+                    }
+                    _ => {
+                        self.settled -= 1;
+                        Ask::Nothing
+                    }
                 }
             }
             Snapshot::Failed(why) => {
-                self.probed = false;
+                self.settled = 0;
                 match is_missing(why) && !std::mem::replace(&mut self.told_missing, true) {
                     true => Ask::Missing,
                     false => Ask::Nothing,
@@ -444,6 +547,72 @@ impl Handshake {
             }
         }
     }
+}
+
+/// Leave one row for a session two machines reported.
+///
+/// It happens when one machine is reached under two names — an ssh alias and
+/// its Cloudflare sibling — and when two hold the same transcript, as synced
+/// homes do. Counted twice it doubles the totals, and a page that tells rows
+/// apart by id shows one of them in both places.
+///
+/// A row from a machine that still answers is kept first: the rows of one that
+/// does not are only its last good ones, and nothing can be read or done
+/// through it. Then the running one, since the others are copies nothing
+/// writes to. Then one that went on elsewhere after the copy here stopped, as a
+/// moved session does: hidden, resuming the row left would continue the stale
+/// copy. Then this machine's own, a sibling's over an ssh host's, because it
+/// can be acted on, and the newest. `down` and `is_ssh` say which a host is.
+///
+/// Two rows of this machine's are never touched: the loader decided on those.
+/// Nor is a [`process_only`](Session::process_only) row, whose id is a pid and
+/// so names a different agent on every machine.
+pub fn dedupe(rows: &mut Vec<Session>, down: impl Fn(&str) -> bool, is_ssh: impl Fn(&str) -> bool) {
+    let mut here: HashMap<(Provider, &str), &str> = HashMap::new();
+    for s in rows.iter().filter(|s| s.remote.is_none()) {
+        let at = here.entry((s.provider, &s.session_id)).or_default();
+        *at = (*at).max(&s.last_active);
+    }
+    let mut best: HashMap<(Provider, &str), &Session> = HashMap::new();
+    let rank = |s: &Session| {
+        let on = |test: &dyn Fn(&str) -> bool| s.remote.as_ref().is_some_and(|r| test(&r.host));
+        let went_on = s.remote.is_some()
+            && here
+                .get(&(s.provider, s.session_id.as_str()))
+                .is_some_and(|at| s.last_active.as_str() > *at);
+        (
+            !on(&down),
+            s.is_running(),
+            went_on,
+            s.remote.is_none(),
+            !on(&is_ssh),
+        )
+    };
+    let host = |s: &Session| s.remote.as_ref().map(|r| r.host.clone());
+    for s in rows.iter().filter(|s| !s.process_only()) {
+        best.entry((s.provider, s.session_id.as_str()))
+            .and_modify(|held| {
+                // The host last, so equals do not swap places with the order
+                // the machines happened to be read in.
+                let newer = (rank(s), &s.last_active, host(held))
+                    > (rank(held), &held.last_active, host(s));
+                if newer {
+                    *held = s;
+                }
+            })
+            .or_insert(s);
+    }
+    let keep: Vec<bool> = rows
+        .iter()
+        .map(|s| {
+            best.get(&(s.provider, s.session_id.as_str()))
+                .is_none_or(|held| {
+                    std::ptr::eq(*held, s) || (s.remote.is_none() && held.remote.is_none())
+                })
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// Turn one host's `--json` output into rows.
@@ -708,6 +877,123 @@ mod tests {
             })
         );
         assert_eq!(Host::parse("   "), None);
+        for (spec, target, command) in [
+            ("[::1]", "[::1]", "cctop"),
+            ("me@[::1]", "me@[::1]", "cctop"),
+            ("[::1]:/path/cctop", "[::1]", "/path/cctop"),
+        ] {
+            let host = Host::parse(spec).expect(spec);
+            assert_eq!((&*host.target, &*host.command), (target, command));
+        }
+    }
+
+    #[test]
+    fn a_host_is_the_sibling_of_its_name_whoever_logs_in() {
+        let host = |spec| Host::parse(spec).expect("a host");
+        assert!(host("me@Box").is_sibling("box"));
+        assert!(host("box:/opt/cctop").is_sibling("box"));
+        assert!(!host("me@box").is_sibling("me"));
+        assert!(!host("box2").is_sibling("box"));
+    }
+
+    /// The brackets tell the address from the command; ssh would look them up
+    /// as part of a host name.
+    #[test]
+    fn a_bracketed_ipv6_host_reaches_ssh_without_its_brackets() {
+        for spec in ["[2001:db8::5]", "[2001:db8::5]:cctop"] {
+            let host = Host::parse(spec).expect("a host");
+            assert_eq!(host.target, "[2001:db8::5]", "{spec}");
+            assert_eq!(host.command, "cctop", "{spec}");
+            let argv = host.ssh_argv(&["--json"]);
+            assert!(argv.ends_with(&["2001:db8::5", "--", "cctop", "--json"].map(String::from)));
+            assert_eq!(
+                host.shown_command(&["--update"]),
+                "ssh 2001:db8::5 -- cctop --update"
+            );
+            assert_eq!(
+                host.sudo_update_command(),
+                "ssh -t 2001:db8::5 sudo cctop --update"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_two_machines_report_is_one_row() {
+        let row = |id: &str, host: Option<&str>, running: bool, at: &str| {
+            let mut s = Session::new(Provider::Claude, id.into());
+            s.inferred_running = running;
+            s.last_active = at.into();
+            s.remote = host.map(|host| Remote {
+                host: host.into(),
+                ..Default::default()
+            });
+            s
+        };
+        let left = |mut rows: Vec<Session>| -> Vec<Option<String>> {
+            dedupe(
+                &mut rows,
+                |host| host.ends_with("down"),
+                |host| host.starts_with("ssh"),
+            );
+            rows.into_iter().map(|s| s.remote.map(|r| r.host)).collect()
+        };
+        let some = |host: &str| Some(host.to_string());
+        // This machine's own over a copy of it.
+        let own = row("a", None, false, "1");
+        assert_eq!(left(vec![row("a", Some("box"), false, "1"), own]), [None]);
+        // Unless it went on there after it stopped here, as a moved one does.
+        let (stale, moved) = (
+            row("a", None, false, "1"),
+            row("a", Some("box"), false, "2"),
+        );
+        assert_eq!(left(vec![moved.clone(), stale.clone()]), [some("box")]);
+        assert_eq!(left(vec![stale, moved]), [some("box")]);
+        // But not a stopped copy here over the one that is running there.
+        let copy = row("a", None, false, "2");
+        assert_eq!(
+            left(vec![copy, row("a", Some("box"), true, "1")]),
+            [some("box")]
+        );
+        // The sibling can be acted on, the ssh host only read.
+        assert_eq!(
+            left(vec![
+                row("a", Some("ssh-box"), true, "2"),
+                row("a", Some("box"), true, "1"),
+            ]),
+            [some("box")]
+        );
+        // A machine that stopped answering loses to one that still does, and
+        // to a stopped copy here, whatever its last rows said.
+        let gone = row("a", Some("box-down"), true, "2");
+        assert_eq!(
+            left(vec![gone.clone(), row("a", Some("ssh-box"), false, "1")]),
+            [some("ssh-box")]
+        );
+        assert_eq!(left(vec![gone, row("a", None, false, "1")]), [None]);
+        // A pid is not a session: the same one on two machines is two agents.
+        assert_eq!(
+            left(vec![
+                row("_pid_42", Some("box"), true, "1"),
+                row("_pid_42", Some("ssh-box"), true, "1"),
+            ]),
+            [some("box"), some("ssh-box")]
+        );
+        // Equals settle the same way whichever came first.
+        let (x, y) = (
+            row("a", Some("ssh-x"), true, "1"),
+            row("a", Some("ssh-y"), true, "1"),
+        );
+        assert_eq!(left(vec![x.clone(), y.clone()]), [some("ssh-x")]);
+        assert_eq!(left(vec![y, x]), [some("ssh-x")]);
+        // Different sessions, and two rows of this machine's, are left alone.
+        assert_eq!(
+            left(vec![
+                row("a", None, true, "1"),
+                row("a", None, false, "1"),
+                row("b", Some("box"), true, "1"),
+            ]),
+            [None, None, some("box")]
+        );
     }
 
     /// A far side in Auckland and one in UTC, ten minutes apart: compared as
@@ -869,6 +1155,10 @@ mod tests {
         ] {
             assert_eq!(probe_from(Err(why.into())), Probe::Missing, "{why}");
         }
+        // Nor is a machine without ssh, which is this one.
+        assert!(!is_missing(
+            "could not run ssh: No such file or directory (os error 2)"
+        ));
         // A host that cannot be reached is not a host without cctop.
         assert!(matches!(
             probe_from(Err(
@@ -899,9 +1189,10 @@ mod tests {
         assert_eq!(skew(&Probe::Unreadable("?".into()), "0.18.1"), None);
     }
 
-    /// Once per connection, and once more after the host comes back.
+    /// Once per connection, once more after the host comes back, and now and
+    /// then while it stays: it may be updated between two polls.
     #[test]
-    fn the_version_is_asked_once_per_connection() {
+    fn the_version_is_asked_per_connection_and_now_and_then() {
         let rows = || Snapshot::Rows(Vec::new());
         let down = || Snapshot::Failed("Connection timed out".into());
         let gone = || Snapshot::Failed("bash: cctop: command not found".into());
@@ -916,6 +1207,9 @@ mod tests {
         assert_eq!(h.after(&gone()), Ask::Missing);
         assert_eq!(h.after(&gone()), Ask::Nothing);
         assert_eq!(h.after(&rows()), Ask::Probe, "installed since");
+
+        let asked = (0..=REPROBE).filter(|_| h.after(&rows()) == Ask::Probe);
+        assert_eq!(asked.count(), 1, "a host that never fails is asked again");
     }
 
     /// What the confirmation shows is the command that runs, less the
@@ -930,6 +1224,7 @@ mod tests {
         let argv = host.ssh_argv(&["--update"]);
         assert_eq!(argv[0], "ssh");
         assert!(argv.contains(&"-T".to_string()), "no pty: {argv:?}");
+        assert!(argv.contains(&"-C".to_string()), "compressed: {argv:?}");
         assert!(argv.contains(&"BatchMode=yes".to_string()));
         assert_eq!(
             &argv[argv.len() - 4..],
@@ -973,5 +1268,11 @@ mod tests {
         assert!(parse("box", "command not found: cctop").is_err());
         assert!(parse("box", "{}").is_err());
         assert!(parse("box", "[]").expect("valid, just empty").is_empty());
+
+        // The shell's greeting is named; anything else keeps its own error.
+        let why = shell_noise("\u{1b}[1mWelcome!\n[]\n").expect("the shell spoke first");
+        assert!(why.contains("Welcome!") && !why.contains('\u{1b}'), "{why}");
+        assert_eq!(shell_noise("command not found: cctop"), None);
+        assert_eq!(shell_noise("[{\"truncated"), None);
     }
 }

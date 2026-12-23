@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://code.claude.com/docs/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://code.claude.com/docs/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -6,15 +14,15 @@
 
 > Learn about integrating Claude Code into your development workflow with GitLab CI/CD
 
-<Info>
-  Claude Code for GitLab CI/CD is currently in beta. Features and functionality may evolve as we refine the experience.
+> [!NOTE]
+>
+> Claude Code for GitLab CI/CD is currently in beta. Features and functionality may evolve as we refine the experience.
+>
+> This integration is maintained by GitLab. For support, see the following [GitLab issue](https://gitlab.com/gitlab-org/gitlab/-/issues/573776).
 
-  This integration is maintained by GitLab. For support, see the following [GitLab issue](https://gitlab.com/gitlab-org/gitlab/-/issues/573776).
-</Info>
-
-<Note>
-  This integration is built on top of the [Claude Code CLI and Agent SDK](/docs/en/agent-sdk/overview), enabling programmatic use of Claude in your CI/CD jobs and custom automation workflows.
-</Note>
+> [!NOTE]
+>
+> This integration is built on top of the [Claude Code CLI and Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview.md), enabling programmatic use of Claude in your CI/CD jobs and custom automation workflows.
 
 ## Why use Claude Code with GitLab?
 
@@ -35,8 +43,6 @@ Claude Code uses GitLab CI/CD to run AI tasks in isolated jobs and commit result
    * Claude API (SaaS)
    * Amazon Bedrock (IAM-based access, cross-region options)
    * Google Cloud's Agent Platform (GCP-native, Workload Identity Federation)
-
-3. **Sandboxed execution**: Each interaction runs in a container with strict network and filesystem rules. Claude Code enforces workspace-scoped permissions to constrain writes. Every change flows through an MR so reviewers see the diff and approvals still apply.
 
 Pick regional endpoints to reduce latency and meet data-sovereignty requirements while using existing cloud agreements.
 
@@ -91,7 +97,7 @@ claude:
     - echo "$AI_FLOW_INPUT for $AI_FLOW_CONTEXT on $AI_FLOW_EVENT"
     - >
       claude
-      -p "${AI_FLOW_INPUT:-'Review this MR and implement the requested changes'}"
+      -p "Task: ${AI_FLOW_INPUT:-'Review this MR and implement the requested changes'}"
       --permission-mode acceptEdits
       --allowedTools "Bash Read Edit Write mcp__gitlab"
       --debug
@@ -99,9 +105,9 @@ claude:
 
 After adding the job and your `ANTHROPIC_API_KEY` variable, test by running the job manually from **CI/CD** → **Pipelines**, or trigger it from an MR to let Claude propose updates in a branch and open an MR if needed.
 
-<Note>
-  To run on Amazon Bedrock or Google Cloud's Agent Platform instead of the Claude API, see the [Using with Amazon Bedrock and Google Cloud](#using-with-amazon-bedrock-and-google-cloud) section below for authentication and environment setup.
-</Note>
+> [!NOTE]
+>
+> To run on Amazon Bedrock or Google Cloud's Agent Platform instead of the Claude API, see the [Using with Amazon Bedrock and Google Cloud](#using-with-amazon-bedrock-and-google-cloud) section below for authentication and environment setup.
 
 ### Manual setup (recommended for production)
 
@@ -158,61 +164,59 @@ Claude locates the bug, implements a fix, and updates the branch or opens a new 
 
 For enterprise environments, you can run Claude Code entirely on your cloud infrastructure with the same developer experience.
 
-<Tabs>
-  <Tab title="Amazon Bedrock">
-    ### Prerequisites
+> [tab] Amazon Bedrock
+>
+> ### Prerequisites
+>
+> Before setting up Claude Code with Amazon Bedrock, you need:
+>
+> 1. An AWS account with Amazon Bedrock access to the desired Claude models
+> 2. GitLab configured as an OIDC identity provider in AWS IAM
+> 3. An IAM role with Amazon Bedrock permissions and a trust policy restricted to your GitLab project/refs
+> 4. GitLab CI/CD variables for role assumption:
+>    * `AWS_ROLE_TO_ASSUME` (role ARN)
+>    * `AWS_REGION` (Amazon Bedrock region)
+>
+> ### Setup instructions
+>
+> Configure AWS to allow GitLab CI jobs to assume an IAM role via OIDC (no static keys).
+>
+> **Required setup:**
+>
+> 1. Enable Amazon Bedrock and request access to your target Claude models
+> 2. Create an IAM OIDC provider for GitLab if not already present
+> 3. Create an IAM role trusted by the GitLab OIDC provider, restricted to your project and protected refs
+> 4. Attach least-privilege permissions for Amazon Bedrock invoke APIs
+>
+> Use the [Amazon Bedrock job example](#configuration-examples) to exchange the job's OIDC token for temporary AWS credentials at runtime.
 
-    Before setting up Claude Code with Amazon Bedrock, you need:
-
-    1. An AWS account with Amazon Bedrock access to the desired Claude models
-    2. GitLab configured as an OIDC identity provider in AWS IAM
-    3. An IAM role with Amazon Bedrock permissions and a trust policy restricted to your GitLab project/refs
-    4. GitLab CI/CD variables for role assumption:
-       * `AWS_ROLE_TO_ASSUME` (role ARN)
-       * `AWS_REGION` (Amazon Bedrock region)
-
-    ### Setup instructions
-
-    Configure AWS to allow GitLab CI jobs to assume an IAM role via OIDC (no static keys).
-
-    **Required setup:**
-
-    1. Enable Amazon Bedrock and request access to your target Claude models
-    2. Create an IAM OIDC provider for GitLab if not already present
-    3. Create an IAM role trusted by the GitLab OIDC provider, restricted to your project and protected refs
-    4. Attach least-privilege permissions for Amazon Bedrock invoke APIs
-
-    Use the [Amazon Bedrock job example](#configuration-examples) to exchange the job's OIDC token for temporary AWS credentials at runtime.
-  </Tab>
-
-  <Tab title="Google Cloud's Agent Platform">
-    ### Prerequisites
-
-    Before setting up Claude Code with Google Cloud's Agent Platform, you need:
-
-    1. A Google Cloud project with:
-       * Google Cloud's Agent Platform API enabled
-       * Workload Identity Federation configured to trust GitLab OIDC
-    2. A dedicated service account with only the required Google Cloud's Agent Platform roles
-    3. GitLab CI/CD variables:
-       * `GCP_WORKLOAD_IDENTITY_PROVIDER` (provider resource name without the `//iam.googleapis.com/` prefix, such as `projects/123456789/locations/global/workloadIdentityPools/my-pool/providers/my-provider`)
-       * `GCP_SERVICE_ACCOUNT` (service account email)
-       * `GCP_PROJECT_ID` (Google Cloud project ID)
-
-    ### Setup instructions
-
-    Configure Google Cloud to allow GitLab CI jobs to impersonate a service account via Workload Identity Federation.
-
-    **Required setup:**
-
-    1. Enable IAM Credentials API, STS API, and Google Cloud's Agent Platform API
-    2. Create a Workload Identity Pool and provider for GitLab OIDC
-    3. Create a dedicated service account with Google Cloud's Agent Platform roles
-    4. Grant the WIF principal permission to impersonate the service account
-
-    Use the [Agent Platform job example](#configuration-examples) to authenticate without storing keys.
-  </Tab>
-</Tabs>
+> [tab] Google Cloud's Agent Platform
+>
+> ### Prerequisites
+>
+> Before setting up Claude Code with Google Cloud's Agent Platform, you need:
+>
+> 1. A Google Cloud project with:
+>    * Google Cloud's Agent Platform API enabled
+>    * Workload Identity Federation configured to trust GitLab OIDC
+> 2. A dedicated service account with only the required Google Cloud's Agent Platform roles
+> 3. GitLab CI/CD variables:
+>    * `GCP_WORKLOAD_IDENTITY_PROVIDER` (provider resource name without the `//iam.googleapis.com/` prefix, such as `projects/123456789/locations/global/workloadIdentityPools/my-pool/providers/my-provider`)
+>    * `GCP_SERVICE_ACCOUNT` (service account email)
+>    * `GCP_PROJECT_ID` (Google Cloud project ID)
+>
+> ### Setup instructions
+>
+> Configure Google Cloud to allow GitLab CI jobs to impersonate a service account via Workload Identity Federation.
+>
+> **Required setup:**
+>
+> 1. Enable IAM Credentials API, STS API, and Google Cloud's Agent Platform API
+> 2. Create a Workload Identity Pool and provider for GitLab OIDC
+> 3. Create a dedicated service account with Google Cloud's Agent Platform roles
+> 4. Grant the WIF principal permission to impersonate the service account
+>
+> Use the [Agent Platform job example](#configuration-examples) to authenticate without storing keys.
 
 ## Configuration examples
 
@@ -266,7 +270,7 @@ claude-bedrock:
     - /bin/gitlab-mcp-server || true
     - >
       claude
-      -p "${AI_FLOW_INPUT:-'Implement the requested changes and open an MR'}"
+      -p "Task: ${AI_FLOW_INPUT:-'Implement the requested changes and open an MR'}"
       --permission-mode acceptEdits
       --allowedTools "Bash Read Edit Write mcp__gitlab"
       --debug
@@ -275,9 +279,9 @@ claude-bedrock:
     CLAUDE_CODE_USE_BEDROCK: "1"
 ```
 
-<Note>
-  Model IDs for Amazon Bedrock include region-specific prefixes (for example, `us.anthropic.claude-sonnet-4-6`). Pass the desired model via your job configuration or prompt if your workflow supports it.
-</Note>
+> [!NOTE]
+>
+> Model IDs for Amazon Bedrock include region-specific prefixes (for example, `us.anthropic.claude-sonnet-4-6`). Pass the desired model via your job configuration or prompt if your workflow supports it.
 
 ### Agent Platform job example (Workload Identity Federation)
 
@@ -294,7 +298,7 @@ claude-bedrock:
 * `GCP_PROJECT_ID`: Google Cloud project ID
 * `CLOUD_ML_REGION`: Google Cloud's Agent Platform region (for example, `us-east5`)
 
-GitLab mints the job's OIDC token from the `id_tokens:` block and exposes it as `GITLAB_OIDC_TOKEN`. Set `aud` to the audience value you configured on the Workload Identity Pool provider, for example your GitLab instance URL. The job writes the token to a file, and the credential configuration's `credential_source` entry tells Google's auth libraries to read it from there. Setting `GOOGLE_APPLICATION_CREDENTIALS` to the credential configuration file makes it available to Claude Code through [Application Default Credentials](/docs/en/google-vertex-ai#3-configure-gcp-credentials).
+GitLab mints the job's OIDC token from the `id_tokens:` block and exposes it as `GITLAB_OIDC_TOKEN`. Set `aud` to the audience value you configured on the Workload Identity Pool provider, for example your GitLab instance URL. The job writes the token to a file, and the credential configuration's `credential_source` entry tells Google's auth libraries to read it from there. Setting `GOOGLE_APPLICATION_CREDENTIALS` to the credential configuration file makes it available to Claude Code through [Application Default Credentials](https://code.claude.com/docs/en/google-vertex-ai.md#3-configure-gcp-credentials).
 
 ```yaml theme={null}
 stages:
@@ -339,7 +343,7 @@ claude-vertex:
     - >
       CLOUD_ML_REGION="${CLOUD_ML_REGION:-us-east5}"
       claude
-      -p "${AI_FLOW_INPUT:-'Review and update code as requested'}"
+      -p "Task: ${AI_FLOW_INPUT:-'Review and update code as requested'}"
       --permission-mode acceptEdits
       --allowedTools "Bash Read Edit Write mcp__gitlab"
       --debug
@@ -349,9 +353,9 @@ claude-vertex:
     ANTHROPIC_VERTEX_PROJECT_ID: "$GCP_PROJECT_ID"
 ```
 
-<Note>
-  With Workload Identity Federation, you do not need to store service account keys. Use repository-specific trust conditions and least-privilege service accounts.
-</Note>
+> [!NOTE]
+>
+> With Workload Identity Federation, you do not need to store service account keys. Use repository-specific trust conditions and least-privilege service accounts.
 
 ## Best practices
 
@@ -423,9 +427,9 @@ Control Claude Code runs in your jobs with these CLI flags, GitLab keywords, and
 * `ANTHROPIC_API_KEY`: required for the Claude API (not used for Amazon Bedrock or Google Cloud's Agent Platform)
 * Provider-specific environment: `AWS_REGION`, project/region vars for Google Cloud's Agent Platform
 
-<Note>
-  Exact flags and parameters may vary by version of `@anthropic-ai/claude-code`. Run `claude --help` in your job to see supported options.
-</Note>
+> [!NOTE]
+>
+> Exact flags and parameters may vary by version of `@anthropic-ai/claude-code`. Run `claude --help` in your job to see supported options.
 
 ### Customizing Claude's behavior
 

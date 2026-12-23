@@ -42,7 +42,18 @@ const ROUTES = {
 // key by key: anything not named here is refused, so a field can only start
 // being collected by a change to this file.
 const FEATURES = ["tui", "serve", "workspace", "tunnel", "yolo", "update"];
-const AGENTS = ["claude", "codex", "cursor", "devin", "gemini", "opencode", "pi", "windsurf"];
+const AGENTS = [
+  "antigravity",
+  "claude",
+  "codex",
+  "cursor",
+  "devin",
+  "gemini",
+  "opencode",
+  "pi",
+  "vibe",
+  "windsurf",
+];
 const TELEMETRY_MAX = 4096;
 
 const short = (s, max) => typeof s === "string" && s.length > 0 && s.length <= max;

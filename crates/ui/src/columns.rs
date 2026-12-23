@@ -193,7 +193,7 @@ pub const COLUMNS: &[Column] = &[
         // narrows and the numbers start dropping off.
         priority: 72,
         right_align: false,
-        desc: "How much the session asks before it acts, as its own hooks reported it:\n● BYPASS — or yolo, cctop allowing every prompt it raises (the row menu\nswitches it), ◐ ask or edits, ○ plan (cannot act), each shape filling by\nhow little it asks. ─ when the session has no cctop hooks and cannot say.",
+        desc: "How much the session asks before it acts, as its own hooks reported it:\n● BYPASS — or yolo, cctop allowing every prompt it raises (the row menu\nswitches it), ◐ ask, edits, auto (a model checks each action) or deny\n(refuses instead of asking), ○ plan (cannot act), each shape filling by\nhow little it holds back. ─ when the session has no cctop hooks and cannot say.",
     },
     Column {
         id: ColumnId::Conflict,
@@ -583,7 +583,15 @@ pub fn render_cell<'a>(id: ColumnId, s: &'a Session, now: &DateTime<Utc>) -> Cow
         // rows, and it is the shape that now says which kind of unrestricted.
         ColumnId::Permission => Borrowed(match (&s.yolo, s.permission) {
             (Some(_), _) | (None, Some(Permission::Bypass)) => "●",
-            (None, Some(Permission::Ask | Permission::AcceptEdits)) => "◐",
+            (
+                None,
+                Some(
+                    Permission::Ask
+                    | Permission::AcceptEdits
+                    | Permission::Auto
+                    | Permission::DontAsk,
+                ),
+            ) => "◐",
             (None, Some(Permission::Plan)) => "○",
             (None, None) => "─",
         }),
@@ -732,14 +740,16 @@ pub fn render_subagent_cell(
 fn permission_rank(s: &cctop_core::session::Session) -> u8 {
     use cctop_core::hook::Permission;
     if s.yolo.is_some() {
-        return 5;
+        return 7;
     }
     match s.permission {
         None => 0,
         Some(Permission::Plan) => 1,
-        Some(Permission::Ask) => 2,
-        Some(Permission::AcceptEdits) => 3,
-        Some(Permission::Bypass) => 4,
+        Some(Permission::DontAsk) => 2,
+        Some(Permission::Ask) => 3,
+        Some(Permission::AcceptEdits) => 4,
+        Some(Permission::Auto) => 5,
+        Some(Permission::Bypass) => 6,
     }
 }
 

@@ -324,6 +324,8 @@ fn transcripts(roots: &[PathBuf]) -> Vec<Transcript> {
     all.into_values().collect()
 }
 
+// musl's `f_type` is unsigned and glibc's is not.
+#[allow(clippy::unnecessary_cast)]
 fn filesystem_ok(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -2031,7 +2033,7 @@ mod tests {
 
         let done = restore(&home.session(), None);
         let beside = home.agents[0].with_extension("jsonl.archived");
-        assert_eq!(done.beside, [beside.clone()]);
+        assert_eq!(done.beside, std::slice::from_ref(&beside));
         assert!(
             std::fs::read_to_string(&beside)
                 .unwrap()
@@ -2089,7 +2091,10 @@ mod tests {
         std::fs::remove_dir_all(home.session()).unwrap();
         assert_eq!(found::leftovers(&home.roots[0]), Vec::<PathBuf>::new());
         std::fs::remove_file(&home.main).unwrap();
-        assert_eq!(found::leftovers(&home.roots[0]), [home.main.clone()]);
+        assert_eq!(
+            found::leftovers(&home.roots[0]),
+            std::slice::from_ref(&home.main)
+        );
         let single = home.data();
         let cost = single["costs"]["total"].as_f64().unwrap();
         assert!(cost > 0.0, "{single}");
@@ -2104,7 +2109,7 @@ mod tests {
         let (_, packed) = home.run(31);
         assert!(matches!(packed.as_slice(), [(_, Ok(_))]), "{packed:?}");
         let pack = found::pack_of(&home.session()).unwrap();
-        assert_eq!(home.archived(), [pack.clone()]);
+        assert_eq!(home.archived(), std::slice::from_ref(&pack));
 
         assert_eq!(home.bytes(), bytes);
         assert_eq!(home.data(), single);

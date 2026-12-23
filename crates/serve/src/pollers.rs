@@ -47,6 +47,15 @@ pub(crate) fn remember(remotes: &Mutex<Remotes>, host: &str, snapshot: fleet::Sn
     }
 }
 
+/// Drop a machine that has left the account: there is nothing to keep its rows
+/// for, and a renamed one would be listed and billed under both names.
+pub(crate) fn forget(remotes: &Mutex<Remotes>, host: &str) {
+    if let Ok(mut remotes) = remotes.lock() {
+        remotes.rows.remove(host);
+        remotes.errors.remove(host);
+    }
+}
+
 /// Poll each provider's usage endpoint on the slow cadence they demand,
 /// storing the rendered `/api/quota` document each time one answers.
 ///
@@ -228,9 +237,8 @@ pub(crate) fn spawn_refresher(
             reports.promote_matured();
             appeared |= watch.as_ref().is_some_and(|w| {
                 w.took_structural_change()
-                    || w.awaiting_discovery(|path| {
-                        rows.iter().any(|s| s.data_file.as_deref() == Some(path))
-                    })
+                    || walked.elapsed() >= cctop_core::watch::PENDING_WALK_INTERVAL
+                        && w.awaiting_discovery(|path| rows.iter().any(|s| s.accounts_for(path)))
             });
             // With no watcher there is nothing to tell us a session appeared,
             // so the timer is the only trigger and has to carry the whole job.
@@ -318,6 +326,11 @@ pub(crate) fn publish(
         }
         Err(_) => (local.to_vec(), Vec::new()),
     };
+    fleet::dedupe(
+        &mut sessions,
+        |host| host_errors.iter().any(|(down, _)| down == host),
+        |host| shared.hosts.contains_key(host),
+    );
     // Newest first, so the page never has to decide what order means. Remote
     // rows arrive on their own schedule and would otherwise land wherever the
     // merge happened to put them.
@@ -365,6 +378,9 @@ pub(crate) fn publish(
         *latest = snapshot;
     }
     shared.updated.notify_all();
+    if let Ok(mut polled) = shared.polled.lock() {
+        polled.retain(|(_, _, at)| at.elapsed() < crate::events::POLLED_FOR);
+    }
     for (event, session) in crossed {
         if let Some(hook) = &shared.notify {
             hook.post(event, &session);

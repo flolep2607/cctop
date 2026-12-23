@@ -1,7 +1,12 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { Component, memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { getJson } from "@/lib/api";
 import { withToken } from "@/lib/config";
-import { altEnter, isShiftEnter } from "@/lib/keys";
+import { frameWindow, freshLinks, swipeToWheel } from "@/lib/frame";
+import { altEnter, CTRL_KEYS, isShiftEnter, press, TOUCH_KEYS, type TouchKey } from "@/lib/keys";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Empty } from "@/components/empty";
+import { windowRoute } from "@/lib/remote";
 
 // A session's terminal, drawn inside the page. rmux's terminal app is served
 // from this origin at /term/ precisely so it can be framed; a share link
@@ -31,8 +36,33 @@ type WindowInfo = { cols: number; rows: number; web?: [number, number][] };
 // Any browser counts — two frames on one agent must not take it in turns.
 const heldByBrowser = (w: WindowInfo) => (w.web ?? []).some(([c, r]) => c === w.cols && r === w.rows);
 
+type FrameProps = {
+  url: string; title: string; name?: string;
+  /** The frame says its link would not connect; the caller mints a fresh one. */
+  onBroken?: () => void;
+};
+
 /**
- * The terminal frame, which also takes the rmux window back when you use it.
+ * The terminal frame, and the end of the road for anything it throws: React
+ * takes the whole page down for an error nobody catches, and the other
+ * terminals and the conversation have nothing to do with this one's.
+ */
+export class TerminalFrame extends Component<FrameProps, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError = () => ({ failed: true });
+  render(): ReactNode {
+    if (!this.state.failed) return <Frame {...this.props} />;
+    return (
+      <Empty on="terminal" bad>
+        This terminal could not be shown. Its agent is still running.
+        <Button size="sm" variant="secondary" onClick={() => this.setState({ failed: false })}>Retry</Button>
+      </Empty>
+    );
+  }
+}
+
+/**
+ * The terminal frame's inside, which also takes the rmux window back when you use it.
  *
  * rmux fits a window to one client — the TUI's or a browser's — and its
  * `latest` setting only moves on attach or resize, never on input. So on the
@@ -47,11 +77,7 @@ const heldByBrowser = (w: WindowInfo) => (w.web ?? []).some(([c, r]) => c === w.
  * size changes. A nudge that does not work, repeated, is a terminal that
  * reflows on every keystroke, which is worse than one at the wrong size.
  */
-export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onBroken }: {
-  url: string; title: string; name?: string;
-  /** The frame says its link would not connect; the caller mints a fresh one. */
-  onBroken?: () => void;
-}) {
+const Frame = memo(function Frame({ url, title, name, onBroken }: FrameProps) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [narrow, setNarrow] = useState(false);
   // rmux's app says so in its own words when its socket is refused or lost —
@@ -64,15 +90,18 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
   useEffect(() => {
     broken.current = onBroken;
   });
+  const asked = useRef(0);
   useEffect(() => {
     let told = false;
     const look = setInterval(() => {
       try {
-        const text = ref.current?.contentDocument?.body?.innerText ?? "";
-        if (!told && broken.current && /connection refused|lost connection|could not connect|handshake/i.test(text)) {
-          told = true;
-          broken.current();
-        }
+        const now = freshLinks(ref.current?.contentDocument, asked.current);
+        const ask = now > asked.current;
+        if (ask && (told || !broken.current)) return;
+        asked.current = now;
+        if (!ask) return;
+        told = true;
+        broken.current?.();
       } catch {
         /* a frame mid-navigation has no document to read */
       }
@@ -90,7 +119,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     const onKey = (e: KeyboardEvent) => {
       // The frame's own realm: an `instanceof` against this window's classes
       // is false for every element in it.
-      const win = frame.contentWindow as (Window & typeof globalThis) | null;
+      const win = frameWindow(frame);
       const target = e.target;
       if (!win || !isShiftEnter(e) || !(target instanceof win.HTMLTextAreaElement)) return;
       if (!target.classList.contains("xterm-helper-textarea")) return;
@@ -98,17 +127,20 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
       e.stopImmediatePropagation();
       target.dispatchEvent(altEnter(win));
     };
-    let wired: Window | null = null;
+    // A signal rather than `removeEventListener`: by then the frame may hold a
+    // document this page may not touch, and asking it anything throws.
+    const off = new AbortController();
     const wire = () => {
-      wired?.removeEventListener("keydown", onKey, true);
-      wired = frame.contentWindow;
-      wired?.addEventListener("keydown", onKey, true);
+      const win = frameWindow(frame);
+      if (!win) return;
+      win.addEventListener("keydown", onKey, { capture: true, signal: off.signal });
+      swipeToWheel(win);
     };
     frame.addEventListener("load", wire);
     wire();
     return () => {
       frame.removeEventListener("load", wire);
-      wired?.removeEventListener("keydown", onKey, true);
+      off.abort();
     };
   }, [url]);
   useEffect(() => {
@@ -118,7 +150,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     let busy = false;
     let gaveUp = false;
     let gone = false;
-    const ask = () => getJson<WindowInfo>("/api/window/" + encodeURIComponent(name));
+    const ask = () => getJson<WindowInfo>(windowRoute(url, name));
     const touched = async () => {
       const now = Date.now();
       const back = now - last >= QUIET_MS;
@@ -152,7 +184,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     // `focus`: it fires on every switch of window and on xterm's own
     // refocusing, which is not someone starting to use this terminal.
     const wire = () => {
-      const win = frame.contentWindow;
+      const win = frameWindow(frame);
       if (!win) return;
       for (const kind of ["keydown", "pointerdown", "wheel"]) win.addEventListener(kind, touched, { capture: true, passive: true });
     };
@@ -165,18 +197,75 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     };
   }, [name, url]);
   return (
-    <iframe
-      ref={ref}
-      className="bg-terminal block h-full min-h-0 flex-1 border-0"
-      // The frame grows to fill a flex row, where a width alone changes
-      // nothing; the nudge has to take the growing away too.
-      style={narrow ? { flex: "0 0 calc(100% - 24px)", width: "calc(100% - 24px)" } : { width: "100%" }}
-      title={title}
-      allow="clipboard-read; clipboard-write"
-      src={termSrc(url)}
-    />
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1">
+        <iframe
+          ref={ref}
+          className="bg-terminal block h-full min-h-0 flex-1 border-0"
+          // The frame grows to fill a flex row, where a width alone changes
+          // nothing; the nudge has to take the growing away too.
+          style={narrow ? { flex: "0 0 calc(100% - 24px)", width: "calc(100% - 24px)" } : { width: "100%" }}
+          title={title}
+          allow="clipboard-read; clipboard-write"
+          src={termSrc(url)}
+        />
+      </div>
+      <TouchKeys frame={ref} />
+    </div>
   );
 });
+
+// The keys a phone's keyboard lacks, under the terminal wherever the pointer
+// is a finger. They act on mousedown's default being refused, not on a
+// pointerdown: that default is what would move the focus out of the frame,
+// and the on-screen keyboard closes with it.
+function TouchKeys({ frame }: { frame: React.RefObject<HTMLIFrameElement | null> }) {
+  const [ctrl, setCtrl] = useState(false);
+  const send = (make: (win: Window & typeof globalThis) => Event) => {
+    const win = frameWindow(frame.current);
+    if (win) win.document.querySelector(".xterm-helper-textarea")?.dispatchEvent(make(win));
+  };
+  const tap = (k: TouchKey) => {
+    send((win) => press(win, k.key, k.keyCode, { ctrlKey: k.ctrlKey }));
+    setCtrl(false);
+  };
+  const paste = async () => {
+    // Only a secure page may read the clipboard. Over plain http on a LAN, or
+    // when the browser refuses, the phone's own paste works in a prompt.
+    const text = await (navigator.clipboard?.readText?.() ?? Promise.reject(new Error("no clipboard"))).catch(() =>
+      window.prompt("Paste here to send it to the terminal"),
+    );
+    if (!text) return;
+    send((win) => {
+      const clipboardData = new win.DataTransfer();
+      clipboardData.setData("text/plain", text);
+      return new win.ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true });
+    });
+  };
+  const key = "text-terminal-muted active:bg-white/15 h-11 min-w-11 flex-1 shrink-0 px-1.5 font-mono text-sm select-none";
+  return (
+    <div
+      role="toolbar"
+      aria-label="Terminal keys"
+      className="bg-terminal hidden shrink-0 touch-pan-x overflow-x-auto border-t border-white/10 [scrollbar-width:none] pointer-coarse:flex"
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <button type="button" className={cn(key, ctrl && "bg-white/15 text-white")} aria-pressed={ctrl} onClick={() => setCtrl(!ctrl)}>
+        Ctrl
+      </button>
+      {(ctrl ? CTRL_KEYS : TOUCH_KEYS).map((k) => (
+        <button key={k.name} type="button" className={key} aria-label={k.name} onClick={() => tap(k)}>
+          {k.label}
+        </button>
+      ))}
+      {!ctrl && (
+        <button type="button" className={key} onClick={paste}>
+          Paste
+        </button>
+      )}
+    </div>
+  );
+}
 
 /**
  * The page a popped-out terminal lives in: the frame, filling the window. The
@@ -190,7 +279,7 @@ export function TerminalWindow({ name }: { name: string }) {
   }, [name]);
   if (!hash) return <div className="m-auto p-10 text-sm text-neutral-400">This window has no terminal link. Open it from cctop's pop-out button.</div>;
   return (
-    <div className="bg-terminal flex h-dvh">
+    <div className="bg-terminal flex h-[var(--app-h,100dvh)]">
       <TerminalFrame url={hash} name={name} title={"Terminal — " + name} />
     </div>
   );

@@ -40,10 +40,26 @@ const FIRST_EVENT_WITHIN = 5_000;
 
 /**
  * How often the table is fetched while the stream is not getting through.
- * `/api/sessions` answers an unchanged table with a `304`, so a quiet table
- * costs a header each time; this is the delay a polled table can lag by.
+ * `/api/sessions` answers an unchanged table with a `304` and one that moved
+ * with the rows that did, so a poll costs little; this is the delay a polled
+ * table can lag by.
  */
 export const POLL_EVERY = 5_000;
+
+/**
+ * How long a session page may be hidden before it gives its stream up.
+ *
+ * A browser opens six HTTP/1.1 connections to one origin for all its tabs
+ * together, and a stream holds one for as long as it is open: six session tabs
+ * in the background, and the seventh page never loaded. Long enough for a tab
+ * opened in the background to be sent its row, which is what names the tab.
+ *
+ * ponytail: the dashboard and the workspace keep theirs, because their titles
+ * count the waiting sessions for a tab nobody is looking at. More than six of
+ * those, or of session pages in view at once, still starve the next page; a
+ * stream shared through a SharedWorker would lift that.
+ */
+const HIDDEN_FOR = 2_000;
 
 /**
  * Where the table on screen comes from: the stream (`live`), a fetch every
@@ -88,6 +104,7 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
     let source: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let firstBy: ReturnType<typeof setTimeout> | undefined;
+    let rest: ReturnType<typeof setTimeout> | undefined;
     let gone = false;
     let heard = Date.now();
     // Polling: its timer, the tag of the table last fetched, and a count that
@@ -106,7 +123,7 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
         // `no-store` and the tag sent by hand: the route is never cached, so
         // the page is what remembers which table it has, and an unchanged one
         // comes back as a `304` with no body to parse.
-        const response = await fetch(withToken("/api/sessions"), {
+        const response = await fetch(withToken("/api/sessions", only ? { session: only } : { rows: "patch" }), {
           cache: "no-store",
           headers: etag ? { "If-None-Match": etag } : {},
         });
@@ -116,10 +133,13 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
           return;
         }
         if (!response.ok) throw new Error(String(response.status));
-        const list = JSON.parse(await response.text());
-        if (gone || mine !== round || !Array.isArray(list)) return;
+        const sent = JSON.parse(await response.text()) as Session[] | RowsDelta;
+        if (gone || mine !== round) return;
         etag = response.headers.get("ETag") ?? "";
-        setSessions(only ? pick(list, only) : list);
+        // An object is what moved since the table `etag` named. Picked again
+        // here: a server from before this page sends every row.
+        if (!Array.isArray(sent)) setSessions((list) => (list ? applyRows(list, sent) : list));
+        else setSessions(only ? pick(sent, only) : sent);
         setFeed("polling");
       } catch {
         // Neither way in is working; the next tick or the stream may.
@@ -141,9 +161,21 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
       poller = undefined;
       round += 1;
     };
-    const onVisible = () => {
+    // `source` is null from here until the page is looked at again.
+    const sleep = () => {
+      clearTimeout(retry);
+      clearTimeout(firstBy);
+      stopPolling();
+      source?.close();
+      source = null;
+    };
+    const onVisibility = () => {
+      clearTimeout(rest);
+      if (document.visibilityState !== "visible") {
+        if (only) rest = setTimeout(sleep, HIDDEN_FOR);
+      } else if (!source) connect();
       // Hidden, the page skipped its polls; shown, it is a table behind.
-      if (document.visibilityState === "visible") poll();
+      else poll();
     };
 
     // Each source's listeners are its own: a stale one being closed must not
@@ -204,6 +236,10 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
       });
       mine.addEventListener("error", () => {
         if (source !== mine) return;
+        // The browser may reopen this same source. Its first event then has to
+        // stop the polling as a new one's would: with both writing the table,
+        // a poll's patch lands on rows the stream moved past its tag.
+        spoke = false;
         // Polling covers the gap; it says `polling` itself once it lands.
         if (poller === undefined) setFeed("down");
         startPolling();
@@ -211,26 +247,33 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
       });
     };
     const watchdog = setInterval(() => {
-      if (gone || Date.now() - heard < STALE_AFTER) return;
+      if (gone || !source || Date.now() - heard < STALE_AFTER) return;
       if (poller === undefined) setFeed("down");
       connect();
     }, 5000);
     const onNotAsking = (event: Event) => {
       const id = (event as CustomEvent<string>).detail;
       setSessions((list) => (list ? settleAsking(list, id) : list));
-      connect();
+      // No longer the table the tag names, so the next poll asks for it whole
+      // and one already asked for is not laid over it.
+      etag = "";
+      round += 1;
+      if (source) connect();
     };
     window.addEventListener(NOT_ASKING, onNotAsking);
-    document.addEventListener("visibilitychange", onVisible);
+    document.addEventListener("visibilitychange", onVisibility);
     connect();
+    // A tab opened in the background starts hidden and hears of no change.
+    if (document.visibilityState !== "visible") onVisibility();
     return () => {
       gone = true;
       clearTimeout(retry);
       clearTimeout(firstBy);
+      clearTimeout(rest);
       clearInterval(watchdog);
       stopPolling();
       window.removeEventListener(NOT_ASKING, onNotAsking);
-      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("visibilitychange", onVisibility);
       source?.close();
     };
   }, [only]);

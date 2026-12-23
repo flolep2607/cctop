@@ -719,6 +719,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Layout {
         Mode::Hooks => modals::draw_hooks(frame, area, app),
         Mode::ProviderStatus => super::outage::draw(frame, area, app),
         Mode::Away => super::away::draw(frame, area, app),
+        Mode::Worktrees => super::worktrees::draw(frame, area, app, &mut layout),
         Mode::Insight => modals::draw_insight(frame, area, app),
         Mode::Wrapped => super::wrapped::draw(frame, area, app),
         Mode::Conversation => super::reader::draw(frame, area, app),

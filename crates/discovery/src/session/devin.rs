@@ -59,9 +59,9 @@ fn list_in(db_path: &Path, transcripts: &Path, sessions: &mut Vec<Discovered>) {
             continue;
         };
         let transcript = transcripts.join(format!("{session_id}.json"));
-        // Without the transcript there is nothing to extract; the row would be
-        // a name with no metrics, which is worse than not listing it.
-        if !transcript.exists() {
+        // Devin does not write a transcript for every session. The database is
+        // enough for a row, so only a session with nothing in either is skipped.
+        if !transcript.exists() && !has_messages(&db, &session_id) {
             continue;
         }
 
@@ -72,9 +72,20 @@ fn list_in(db_path: &Path, transcripts: &Path, sessions: &mut Vec<Discovered>) {
         session.started_at = crate::time::ms_to_rfc3339(created_at * 1000);
         session.last_active = crate::time::ms_to_rfc3339(last_activity_at * 1000);
         session.title = title.filter(|t| !t.is_empty());
+        // Kept even when the file is not there: `db_for` finds the database
+        // from it.
         session.data_file = Some(transcript);
         sessions.push(session);
     }
+}
+
+fn has_messages(db: &Connection, session_id: &str) -> bool {
+    db.query_row(
+        "SELECT 1 FROM message_nodes WHERE session_id = ?1 LIMIT 1",
+        [session_id],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 /// The database that goes with `transcript`: `transcripts/<id>.json` sits
@@ -163,5 +174,35 @@ pub fn permission_mode(db: &Connection, session_id: &str) -> Option<Permission> 
         "plan" => Some(Permission::Plan),
         "dangerous" | "yolo" | "bypass" | "autonomous" => Some(Permission::Bypass),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Half the sessions of one real database had no transcript file and were
+    /// left out of the table for it. One that never got a message still is.
+    #[test]
+    fn a_session_without_a_transcript_is_listed_when_it_has_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT, working_directory TEXT, model TEXT, \
+             created_at INTEGER, last_activity_at INTEGER, title TEXT, hidden INTEGER);
+             CREATE TABLE message_nodes (session_id TEXT);
+             INSERT INTO sessions VALUES
+               ('spoken', '/w', 'swe', 1, 2, NULL, 0), ('empty', '/w', 'swe', 1, 1, NULL, 0);
+             INSERT INTO message_nodes VALUES ('spoken');",
+        )
+        .unwrap();
+        drop(db);
+
+        let mut found = Vec::new();
+        list_in(&db_path, &dir.path().join("transcripts"), &mut found);
+        let ids: Vec<&str> = found.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, ["spoken"]);
+        assert_eq!(db_for(found[0].data_file.as_deref()), db_path);
     }
 }

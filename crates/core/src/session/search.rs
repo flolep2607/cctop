@@ -467,22 +467,26 @@ pub fn find_query(session: &Target, query: &Query) -> Option<Hit> {
         // delegated to one is exactly what someone searches for. One `Progress`
         // spans them all: a session is the unit being matched, so a term named
         // in the parent and a term named in a subagent still meet.
-        Provider::Claude => {
+        Provider::Claude | Provider::Codex => {
             for path in super::transcript_files(file) {
                 if scan_file(&path, &mut progress) {
                     break;
                 }
             }
         }
-        // ponytail: an Antigravity row's subagents keep transcripts of their
-        // own that this does not scan; their work is searched from their own
-        // conversation, not their parent's.
-        Provider::Codex
-        | Provider::Cursor
-        | Provider::Devin
-        | Provider::Gemini
-        | Provider::Pi
-        | Provider::Antigravity => {
+        // As for Claude, and an Antigravity subagent has no row of its own to
+        // be found from. The index is only opened when the parent's own
+        // transcript was not enough.
+        Provider::Antigravity => {
+            if !scan_file(file, &mut progress) {
+                for path in super::antigravity::subagent_transcripts(file) {
+                    if scan_file(&path, &mut progress) {
+                        break;
+                    }
+                }
+            }
+        }
+        Provider::Cursor | Provider::Devin | Provider::Gemini | Provider::Pi => {
             scan_file(file, &mut progress);
         }
         // `meta.json` is the session's title and stats; the conversation is
@@ -527,7 +531,9 @@ fn scan_file(path: &Path, progress: &mut Progress) -> bool {
                 continue;
             }
         }
-        if progress.feed(&line) {
+        // The system prompt and tool list of a request hold nearly any word
+        // someone could search for, and are not what the session said.
+        if !super::claude_line::is_request_record(line.as_bytes()) && progress.feed(&line) {
             return true;
         }
         if read >= MAX_SCAN_BYTES {
@@ -658,6 +664,25 @@ fn as_text(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A word only the harness's own request record holds is not a match.
+    #[test]
+    fn request_records_are_not_searched() {
+        let path =
+            std::env::temp_dir().join(format!("cctop-search-record-{}.jsonl", std::process::id()));
+        std::fs::write(
+            &path,
+            "{\"type\":\"api-request-blob\",\"message\":{\"content\":\"harnessword\"}}\n\
+             {\"type\":\"user\",\"message\":{\"content\":\"spokenword\"}}\n",
+        )
+        .unwrap();
+        let mut session = crate::session::Session::new(Provider::Claude, "s".into());
+        session.data_file = Some(path.clone());
+        let target = Target::of(&session);
+        assert!(find(&target, "harnessword").is_none());
+        assert!(find(&target, "spokenword").is_some());
+        std::fs::remove_file(path).ok();
+    }
     use serde_json::json;
     use std::io::Write;
 

@@ -25,8 +25,8 @@
 //! the harness rejected. So this is deliberately phrased as "these are the files
 //! that apply to a session in this directory", which is checkable, rather than
 //! "this is what the agent has loaded", which is not. Where a harness keeps a
-//! setting somewhere cctop cannot read — Windsurf's global rules live in the
-//! editor's own settings UI — the entry says so instead of reporting nothing.
+//! setting somewhere cctop cannot read — Cursor's User Rules live in the app's
+//! own settings — the entry says so instead of reporting nothing.
 
 use crate::hook::{self, Health, Scope};
 use crate::pricing::Provider;
@@ -44,6 +44,9 @@ const MAX_FILE_CHARS: usize = 8 * 1024;
 
 /// The most skills listed.
 const MAX_SKILLS: usize = 60;
+
+/// The most rule files listed out of a directory that nests them.
+const MAX_RULES: usize = 60;
 
 /// The most distinct tools reported as used.
 const MAX_TOOLS: usize = 30;
@@ -256,7 +259,8 @@ fn claude_root(session: &Session) -> PathBuf {
     }
 }
 
-type Layout = (
+/// Instruction files, config files, skill directories, and a note.
+pub type Layout = (
     Vec<(PathBuf, &'static str)>,
     Vec<(PathBuf, &'static str)>,
     Vec<PathBuf>,
@@ -299,16 +303,10 @@ fn layout(session: &Session, root: &Path) -> Layout {
         }
         Provider::OpenCode => {
             instructions.extend(project("AGENTS.md"));
-            configs.push((
-                crate::config::OPENCODE_CONFIG_DIR.join("opencode.json"),
-                "user",
-            ));
+            configs = opencode_configs(&session.label_source);
         }
         Provider::Pi => {
-            instructions.push((crate::config::PI_AGENT_DIR.join("AGENTS.md"), "user"));
-            instructions.extend(project("AGENTS.md"));
-            configs.push((crate::config::PI_AGENT_DIR.join("settings.json"), "user"));
-            skills = vec![crate::config::PI_AGENT_DIR.join("skills")];
+            return pi_layout(&session.label_source);
         }
         Provider::Gemini => {
             instructions.push((crate::config::GEMINI_HOME.join("GEMINI.md"), "user"));
@@ -316,17 +314,35 @@ fn layout(session: &Session, root: &Path) -> Layout {
             configs.push((crate::config::GEMINI_HOME.join("settings.json"), "user"));
             skills = vec![crate::config::GEMINI_HOME.join("skills")];
         }
-        // `agy` reads Gemini CLI's instruction files and global skills, and
-        // keeps its own settings and skills in its own directory.
+        // `agy` reads Gemini CLI's instruction files and global skills, the
+        // shared `config/` beside them, and a project's `.agents/`, and keeps
+        // its own settings and skills in its own directory.
+        //
+        // ponytail: the project's own `.agents/` only. `agy` also walks the
+        // parent folders and reads `skills.json`/`rules.json` manifests.
         Provider::Antigravity => {
-            instructions.push((crate::config::GEMINI_HOME.join("GEMINI.md"), "user"));
+            let gemini = &*crate::config::ANTIGRAVITY_GEMINI_DIR;
+            instructions.push((gemini.join("GEMINI.md"), "user"));
+            instructions.push((gemini.join("AGENTS.md"), "user"));
+            rules_in(
+                &gemini.join("config").join("rules"),
+                "user",
+                &mut instructions,
+            );
             instructions.extend(project("GEMINI.md"));
             instructions.extend(project("AGENTS.md"));
             configs.push((crate::config::ANTIGRAVITY_DIR.join("settings.json"), "user"));
             skills = vec![
-                crate::config::GEMINI_HOME.join("skills"),
+                gemini.join("skills"),
+                gemini.join("config").join("skills"),
                 crate::config::ANTIGRAVITY_DIR.join("skills"),
+                crate::config::HOME.join(".agents").join("skills"),
             ];
+            if !session.label_source.is_empty() {
+                let agents = cwd.join(".agents");
+                rules_in(&agents.join("rules"), "project", &mut instructions);
+                skills.push(agents.join("skills"));
+            }
         }
         Provider::Devin => {
             let files = devin_layout(&session.label_source);
@@ -350,31 +366,128 @@ fn layout(session: &Session, root: &Path) -> Layout {
             skills = vec![crate::config::VIBE_HOME.join("skills")];
         }
         Provider::Cursor => {
-            instructions.extend(project(".cursorrules"));
-            note = Some(
-                "Cursor keeps its rules and its model settings in the editor, \
-                 so only a project's own rules file is readable here",
-            );
+            let files = cursor_layout(&session.label_source);
+            instructions = files.instructions;
+            skills = files.skills_dirs;
+            note = Some(CURSOR_NOTE);
         }
         Provider::Windsurf => {
-            instructions.extend(project(".windsurfrules"));
-            note = Some(
-                "Windsurf's global rules live in the editor's settings UI \
-                 rather than in a file, so only the workspace rules are listed",
-            );
+            let files = windsurf_layout(&session.label_source);
+            instructions = files.instructions;
+            skills = files.skills_dirs;
         }
     }
     (instructions, configs, skills, note)
 }
 
-/// Devin CLI's documented file layout for a session running in `label_source`.
+/// Pi's file layout for a session running in `label_source`, shared by
+/// [`layout`] and the terminal panel.
+///
+/// ponytail: Pi also reads context files in every parent of the working
+/// directory, and a `SYSTEM.md` or `APPEND_SYSTEM.md` beside its settings;
+/// none of those are listed.
+pub fn pi_layout(label_source: &str) -> Layout {
+    let agent = &*crate::config::PI_AGENT_DIR;
+    let mut instructions = vec![(pi_context_file(agent), "user")];
+    let mut configs = vec![(agent.join("settings.json"), "user")];
+    let mut skills = vec![
+        agent.join("skills"),
+        crate::config::HOME.join(".agents").join("skills"),
+    ];
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        instructions.push((pi_context_file(cwd), "project"));
+        configs.push((cwd.join(".pi").join("settings.json"), "project"));
+        skills.extend([
+            cwd.join(".pi").join("skills"),
+            cwd.join(".agents").join("skills"),
+        ]);
+    }
+    (instructions, configs, skills, None)
+}
+
+/// The one context file Pi reads in `dir`: the first of these that exists, or
+/// `AGENTS.md` to report as missing.
+fn pi_context_file(dir: &Path) -> PathBuf {
+    [
+        "AGENTS.override.md",
+        "AGENTS.md",
+        "AGENTS.MD",
+        "CLAUDE.md",
+        "CLAUDE.MD",
+    ]
+    .iter()
+    .map(|name| dir.join(name))
+    .find(|path| path.is_file())
+    .unwrap_or_else(|| dir.join("AGENTS.md"))
+}
+
+/// The MCP servers Pi connects to for a session running in `label_source`.
+pub fn pi_mcp_servers(label_source: &str) -> Vec<McpServer> {
+    let project =
+        (!label_source.is_empty()).then(|| Path::new(label_source).join(".pi").join("mcp.json"));
+    pi_mcp_from(
+        &crate::config::PI_AGENT_DIR.join("mcp.json"),
+        project.as_deref(),
+    )
+}
+
+/// Pi's own merge of its two `mcp.json` files. A project entry that says how to
+/// reach a server replaces the person's of that name; one that does not only
+/// adjusts it, and a server switched off is not one the session has.
+///
+/// ponytail: a project's file counts only once the person has trusted the
+/// project, which no file here says, so its servers are listed either way.
+fn pi_mcp_from(user: &Path, project: Option<&Path>) -> Vec<McpServer> {
+    let mut servers: Vec<(McpServer, bool)> = Vec::new();
+    for (path, scope) in [(Some(user), "user"), (project, "project")] {
+        let file = path
+            .and_then(|path| util::read_head(path, 64 * 1024))
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let entries = file
+            .as_ref()
+            .and_then(|file| file.get("mcpServers")?.as_object());
+        for (name, cfg) in entries.into_iter().flatten() {
+            let enabled = cfg.get("enabled").and_then(Value::as_bool);
+            let at = servers.iter().position(|(s, _)| s.name == *name);
+            if ["command", "url", "type"]
+                .iter()
+                .any(|key| cfg.get(key).is_some())
+            {
+                let server = McpServer {
+                    name: name.clone(),
+                    scope,
+                    command: command_of(cfg),
+                };
+                let entry = (server, enabled.unwrap_or(true));
+                match at {
+                    Some(at) => servers[at] = entry,
+                    None => servers.push(entry),
+                }
+            } else if let (Some(at), Some(enabled)) = (at, enabled) {
+                servers[at].1 = enabled;
+            }
+        }
+    }
+    servers
+        .into_iter()
+        .filter_map(|(server, enabled)| enabled.then_some(server))
+        .collect()
+}
+
+/// What of Cursor's configuration is in no file cctop can read.
+pub const CURSOR_NOTE: &str = "Cursor keeps User Rules, Team Rules and its model settings in the app, \
+     so they are not listed here";
+
+/// One harness's documented file layout, for a session in some directory.
 ///
 /// Shared by [`layout`] and the terminal panel — the two surfaces drifted
 /// once already, both pointing at Devin's session-*data* directory
 /// (`~/.local/share/devin/cli`) rather than its config directory
 /// (`~/.config/devin`), which is how the panel came to look for a
 /// `config.toml` that has never existed. One map is how they stay honest.
-pub struct DevinLayout {
+#[derive(Default)]
+pub struct AgentFiles {
     pub instructions: Vec<(PathBuf, &'static str)>,
     pub configs: Vec<(PathBuf, &'static str)>,
     pub skills_dirs: Vec<PathBuf>,
@@ -387,8 +500,71 @@ pub struct DevinLayout {
     pub legacy_mcp_files: Vec<(PathBuf, &'static str)>,
 }
 
-/// The map itself: user scope first, then the project's.
-pub fn devin_layout(label_source: &str) -> DevinLayout {
+/// Cursor's files: user scope first, then the project's.
+///
+/// ponytail: an `AGENTS.md` in a subdirectory also applies while the agent
+/// works in there, and is not listed.
+pub fn cursor_layout(label_source: &str) -> AgentFiles {
+    let home = &*crate::config::CURSOR_HOME;
+    let mut files = AgentFiles {
+        skills_dirs: vec![
+            crate::config::HOME.join(".agents").join("skills"),
+            home.join("skills"),
+        ],
+        mcp_files: vec![(home.join("mcp.json"), "user")],
+        ..AgentFiles::default()
+    };
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        let cursor = cwd.join(".cursor");
+        files.instructions = vec![
+            (cwd.join("AGENTS.md"), "project"),
+            // Deprecated, but still loaded.
+            (cwd.join(".cursorrules"), "project"),
+        ];
+        let mut rules = crate::config::rglob(&cursor.join("rules"), ".mdc");
+        rules.sort();
+        rules.truncate(MAX_RULES);
+        files
+            .instructions
+            .extend(rules.into_iter().map(|path| (path, "project")));
+        files
+            .skills_dirs
+            .extend([cwd.join(".agents").join("skills"), cursor.join("skills")]);
+        files.mcp_files.push((cursor.join("mcp.json"), "project"));
+    }
+    files
+}
+
+/// Windsurf's files: user scope first, then the workspace's.
+pub fn windsurf_layout(label_source: &str) -> AgentFiles {
+    let home = crate::config::HOME.join(".codeium").join("windsurf");
+    let mut files = AgentFiles {
+        instructions: vec![(home.join("memories").join("global_rules.md"), "user")],
+        skills_dirs: vec![
+            home.join("skills"),
+            crate::config::HOME.join(".agents").join("skills"),
+        ],
+        mcp_files: vec![(home.join("mcp_config.json"), "user")],
+        ..AgentFiles::default()
+    };
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        let windsurf = cwd.join(".windsurf");
+        files.instructions.extend([
+            (cwd.join("AGENTS.md"), "project"),
+            (cwd.join(".windsurfrules"), "project"),
+        ]);
+        rules_in(&windsurf.join("rules"), "project", &mut files.instructions);
+        files
+            .skills_dirs
+            .extend([windsurf.join("skills"), cwd.join(".agents").join("skills")]);
+    }
+    files
+}
+
+/// Devin CLI's: user scope first, then the project's.
+pub fn devin_layout(label_source: &str) -> AgentFiles {
     let cfg = &*crate::config::DEVIN_CONFIG_DIR;
     let home_devin = crate::config::HOME.join(".devin");
     let cwd = Path::new(label_source);
@@ -447,7 +623,7 @@ pub fn devin_layout(label_source: &str) -> DevinLayout {
         ]);
     }
 
-    DevinLayout {
+    AgentFiles {
         instructions,
         configs,
         skills_dirs,
@@ -560,7 +736,7 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
         }
         Provider::Antigravity => {
             out.extend(mcp_from_json(
-                &crate::config::GEMINI_HOME
+                &crate::config::ANTIGRAVITY_GEMINI_DIR
                     .join("config")
                     .join("mcp_config.json"),
                 "user",
@@ -572,19 +748,11 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
                 ));
             }
         }
-        Provider::Pi => {
-            out.extend(mcp_from_config(
-                &crate::config::PI_AGENT_DIR.join("settings.json"),
-                "mcpServers",
-                "user",
-            ));
-        }
+        Provider::Pi => out.extend(pi_mcp_servers(&session.label_source)),
         Provider::OpenCode => {
-            out.extend(mcp_from_config(
-                &crate::config::OPENCODE_CONFIG_DIR.join("opencode.json"),
-                "mcp",
-                "user",
-            ));
+            for (path, scope) in opencode_configs(&session.label_source) {
+                out.extend(mcp_from_opencode(&path, scope));
+            }
         }
         Provider::Devin => {
             let files = devin_layout(&session.label_source);
@@ -598,7 +766,17 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
         // ponytail: Vibe lists its servers as an array of tables
         // (`[[mcp_servers]]`, each with a `name`), which `mcp_from_toml`'s
         // Codex-shaped reader does not take; none are listed until one does.
-        Provider::Cursor | Provider::Vibe | Provider::Windsurf => {}
+        Provider::Vibe => {}
+        Provider::Cursor => {
+            for (path, scope) in &cursor_layout(&session.label_source).mcp_files {
+                out.extend(mcp_from_json(path, scope));
+            }
+        }
+        Provider::Windsurf => {
+            for (path, scope) in &windsurf_layout(&session.label_source).mcp_files {
+                out.extend(mcp_from_json(path, scope));
+            }
+        }
     }
     out
 }
@@ -617,8 +795,85 @@ pub fn mcp_from_json(path: &Path, scope: &'static str) -> Vec<McpServer> {
     servers_from(value.get("mcpServers").unwrap_or(&value), scope)
 }
 
-/// Servers out of one key of a general config file — `mcpServers` for Claude,
-/// Gemini and Pi settings, `mcp` for OpenCode's `opencode.json`.
+/// The config files OpenCode merges for a session running in `label_source`:
+/// the user's `opencode.json`, there or not, then whichever others exist.
+pub fn opencode_configs(label_source: &str) -> Vec<(PathBuf, &'static str)> {
+    let mut dirs = vec![(crate::config::OPENCODE_CONFIG_DIR.to_path_buf(), "user")];
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        dirs.push((cwd.to_path_buf(), "project"));
+        dirs.push((cwd.join(".opencode"), "project"));
+    }
+    dirs.into_iter()
+        .flat_map(|(dir, scope)| {
+            ["opencode.json", "opencode.jsonc"].map(|name| (dir.join(name), scope))
+        })
+        .enumerate()
+        .filter(|(i, (path, _))| *i == 0 || path.is_file())
+        .map(|(_, config)| config)
+        .collect()
+}
+
+/// Servers out of an OpenCode config, which may hold comments whatever its
+/// extension. Version 1 lists them under `mcp` itself, each with a `type`;
+/// version 2 under `mcp.servers`, with settings such as `timeout` beside it, and
+/// still reads the old ones there.
+pub fn mcp_from_opencode(path: &Path, scope: &'static str) -> Vec<McpServer> {
+    let Some(value) = util::read_head(path, 64 * 1024)
+        .and_then(|text| serde_json::from_str::<Value>(&without_comments(&text)).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(mcp) = value.get("mcp").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let old: Value = mcp
+        .iter()
+        .filter(|(_, cfg)| cfg.get("type").is_some_and(Value::is_string))
+        .map(|(name, cfg)| (name.clone(), cfg.clone()))
+        .collect();
+    let mut out = servers_from(&old, scope);
+    out.extend(servers_from(
+        mcp.get("servers").unwrap_or(&Value::Null),
+        scope,
+    ));
+    out
+}
+
+/// JSONC as JSON: comments and trailing commas taken out, strings — a URL holds
+/// a `//` — left alone.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let taken = if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|c| {
+                let closes = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                closes
+            });
+            let len = end.map_or(rest.len(), |end| end + 2);
+            out.push_str(&rest[..len]);
+            len
+        } else if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if rest.starts_with("/*") {
+            rest.find("*/").map_or(rest.len(), |end| end + 2)
+        } else {
+            if matches!(c, '}' | ']') && out.trim_end().ends_with(',') {
+                out.truncate(out.trim_end().len() - 1);
+            }
+            out.push(c);
+            c.len_utf8()
+        };
+        rest = &rest[taken..];
+    }
+    out
+}
+
+/// Servers out of one key of a general config file — `mcpServers` for Claude and
+/// Gemini settings.
 pub fn mcp_from_config(path: &Path, key: &str, scope: &'static str) -> Vec<McpServer> {
     let Some(text) = util::read_head(path, 64 * 1024) else {
         return Vec::new();
@@ -752,13 +1007,8 @@ fn harness_for(provider: Provider) -> Option<hook::Harness> {
         // Devin has its own hooks.v1.json, but `cctop hook` does not speak its
         // event dialect yet — registering it would install hooks that decode
         // nothing, which is worse than installing none.
-        // `agy` has hooks, but reads a hook's stdout as a decision and names
-        // the session `conversationId`; `cctop hook` speaks neither yet.
-        Provider::Devin
-        | Provider::Pi
-        | Provider::Vibe
-        | Provider::Windsurf
-        | Provider::Antigravity => None,
+        Provider::Devin | Provider::Pi | Provider::Vibe | Provider::Windsurf => None,
+        Provider::Antigravity => Some(hook::Harness::Antigravity),
     }
 }
 
@@ -772,6 +1022,8 @@ fn describe_permission(permission: hook::Permission) -> &'static str {
         hook::Permission::Ask => "asks before anything it is not already allowed to do",
         hook::Permission::AcceptEdits => "writes files without asking; everything else still asks",
         hook::Permission::Plan => "reading and planning only — it cannot act yet",
+        hook::Permission::Auto => "runs commands without asking; a model checks each one first",
+        hook::Permission::DontAsk => "never asks; what is not already allowed is refused",
         hook::Permission::Bypass => "asks about nothing at all",
     }
 }
@@ -904,6 +1156,53 @@ mod tests {
         assert!(mcp_from_config(&settings, "mcpServers", "user").is_empty());
     }
 
+    /// Pi's project file replaces a server, adjusts one, or switches one off;
+    /// an adjustment to a server nobody defined is not a server.
+    #[test]
+    fn pis_two_mcp_files_are_merged_as_pi_merges_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, project) = (dir.path().join("user.json"), dir.path().join("p.json"));
+        fs::write(
+            &user,
+            r#"{"mcpServers":{"kept":{"command":"a"},"replaced":{"command":"b"},"off":{"url":"https://c"},"on":{"command":"d","enabled":false}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &project,
+            r#"{"$schema":"s","mcpServers":{"replaced":{"url":"https://e"},"kept":{"exposure":"direct"},"off":{"enabled":false},"on":{"enabled":true},"stray":{"exposure":"direct"}}}"#,
+        )
+        .unwrap();
+        let listed = |project: Option<&Path>| -> Vec<(String, &str, String)> {
+            pi_mcp_from(&user, project)
+                .into_iter()
+                .map(|s| (s.name, s.scope, s.command.unwrap_or_default()))
+                .collect()
+        };
+        assert_eq!(
+            listed(Some(&project)),
+            [
+                ("kept".into(), "user", "a".into()),
+                ("replaced".into(), "project", "https://e".into()),
+                ("on".into(), "user", "d".into()),
+            ]
+        );
+        assert_eq!(listed(None).len(), 3, "`on` is off without the project");
+    }
+
+    #[test]
+    fn pi_reads_one_context_file_per_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = || {
+            let (files, ..) = pi_layout(&dir.path().to_string_lossy());
+            files[1].0.file_name().unwrap().to_owned()
+        };
+        assert_eq!(project(), "AGENTS.md", "named as missing");
+        fs::write(dir.path().join("CLAUDE.md"), "x").unwrap();
+        assert_eq!(project(), "CLAUDE.md");
+        fs::write(dir.path().join("AGENTS.override.md"), "x").unwrap();
+        assert_eq!(project(), "AGENTS.override.md");
+    }
+
     /// OpenCode keeps its servers under `mcp`, not `mcpServers`, and spells a
     /// command as an argv array rather than a string.
     #[test]
@@ -915,12 +1214,64 @@ mod tests {
             r#"{"agent":{},"mcp":{"docs":{"type":"local","command":["docker","run","docs-mcp"]},"web":{"type":"remote","url":"https://mcp.example.dev"}}}"#,
         )
         .unwrap();
-        let servers = mcp_from_config(&config, "mcp", "user");
+        let servers = mcp_from_opencode(&config, "user");
         assert_eq!(servers.len(), 2);
         let docs = servers.iter().find(|s| s.name == "docs").unwrap();
         assert_eq!(docs.command.as_deref(), Some("docker run docs-mcp"));
         let web = servers.iter().find(|s| s.name == "web").unwrap();
         assert_eq!(web.command.as_deref(), Some("https://mcp.example.dev"));
+    }
+
+    #[test]
+    fn an_agy_project_lists_its_agents_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join(".agents").join("rules");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(rules.join("style.md"), "x").unwrap();
+        let mut session = Session::new(Provider::Antigravity, "x".into());
+        session.label_source = dir.path().to_string_lossy().into_owned();
+        let (instructions, _, skills, _) = layout(&session, dir.path());
+        assert!(instructions.contains(&(rules.join("style.md"), "project")));
+        assert!(skills.contains(&dir.path().join(".agents").join("skills")));
+    }
+
+    /// OpenCode 2 nests its servers one level down with settings beside them,
+    /// reads the old spelling next to the new, and takes a commented file from
+    /// the project as well as the user.
+    #[test]
+    fn opencode_two_servers_are_read_from_a_commented_project_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".opencode")).unwrap();
+        fs::write(
+            dir.path().join(".opencode").join("opencode.jsonc"),
+            r#"{
+              // the "new" spelling
+              "mcp": {
+                "timeout": { "startup": 1000 },
+                "old": { "type": "local", "command": ["a", "say \"//hi\""], },
+                /* and the servers */
+                "servers": { "web": { "type": "remote", "url": "https://mcp.example.dev" } },
+              },
+            }"#,
+        )
+        .unwrap();
+        let mut servers: Vec<McpServer> = opencode_configs(&dir.path().to_string_lossy())
+            .iter()
+            .filter(|(_, scope)| *scope == "project")
+            .flat_map(|(path, scope)| mcp_from_opencode(path, scope))
+            .collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+        let read: Vec<_> = servers
+            .iter()
+            .map(|s| (s.name.as_str(), s.command.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("old", "a say \"//hi\""),
+                ("web", "https://mcp.example.dev")
+            ]
+        );
     }
 
     /// Devin's files live under `~/.config/devin` and `.devin/` — for a while
@@ -1045,13 +1396,58 @@ mod tests {
         assert_eq!(access.tools[1].name, "Read");
     }
 
-    /// Cursor and Windsurf keep most of this where cctop cannot read it, and
-    /// saying so is better than an empty panel that looks like a bug.
+    fn write(path: PathBuf, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn present(access: &Access, name: &str) -> bool {
+        access
+            .instructions
+            .iter()
+            .any(|f| f.present && f.path.ends_with(name))
+    }
+
+    /// Cursor's rules, skills and MCP servers are files, and the panel used to
+    /// say they were not. What really is only in the app it still says.
     #[test]
-    fn a_harness_that_hides_its_rules_says_where_they_are() {
+    fn cursor_rules_skills_and_servers_are_read_from_their_files() {
         let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write(at("AGENTS.md"), "be brief");
+        write(at(".cursor/rules/web/react.mdc"), "use hooks");
+        write(at(".cursor/skills/cursor-one/SKILL.md"), "");
+        write(at(".agents/skills/shared-one/SKILL.md"), "");
+        write(
+            at(".cursor/mcp.json"),
+            r#"{"mcpServers":{"cursor-test-server":{"command":"npx x"}}}"#,
+        );
+        let access = build(&session_in(dir.path(), Provider::Cursor), None);
+        assert!(present(&access, "/AGENTS.md"));
+        assert!(present(&access, "/.cursor/rules/web/react.mdc"));
+        for skill in ["cursor-one", "shared-one"] {
+            assert!(access.skills.iter().any(|s| s.name == skill), "{skill}");
+        }
+        assert!(access.mcp.iter().any(|s| s.name == "cursor-test-server"));
+        assert!(access.note.is_some_and(|n| n.contains("User Rules")));
+    }
+
+    #[test]
+    fn windsurf_rules_and_skills_are_read_from_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write(at(".windsurf/rules/style.md"), "tabs");
+        write(at(".windsurf/skills/surf-one/SKILL.md"), "");
         let access = build(&session_in(dir.path(), Provider::Windsurf), None);
-        assert!(access.note.is_some_and(|n| n.contains("settings UI")));
+        assert!(present(&access, "/.windsurf/rules/style.md"));
+        assert!(
+            access
+                .instructions
+                .iter()
+                .any(|f| f.scope == "user" && f.path.ends_with("memories/global_rules.md"))
+        );
+        assert!(access.skills.iter().any(|s| s.name == "surf-one"));
+        assert!(access.note.is_none());
         // And no hook lines, since cctop does not install into Windsurf at all.
         assert!(access.hooks.is_empty());
     }

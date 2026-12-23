@@ -41,7 +41,7 @@ case $p in "~"|"") p=$HOME ;; "~/"*) p=$HOME/${p#"~/"} ;; esac"#;
 
 /// `text` as one argument to `sh -c <script> cctop <text>`, as a command line
 /// for the host's login shell.
-fn script_line(script: &str, arg: &str) -> String {
+pub(crate) fn script_line(script: &str, arg: &str) -> String {
     use crate::sandbox::sh_quote;
     format!("exec sh -c {} cctop {}", sh_quote(script), sh_quote(arg))
 }
@@ -91,8 +91,10 @@ exit 0"#
 }
 
 fn parse_listing(out: &str) -> Option<Listing> {
+    // An rc file may print before the script does, so the answer is looked for
+    // rather than expected first.
     let mut lines = out.lines();
-    let resolved = lines.next()?.strip_prefix("dir=")?.to_string();
+    let resolved = lines.find_map(|l| l.strip_prefix("dir="))?.to_string();
     let mut dirs: Vec<Entry> = lines
         .filter_map(|line| {
             let (mode, name) = line.split_once('\t')?;
@@ -110,10 +112,11 @@ fn parse_listing(out: &str) -> Option<Listing> {
 /// The agents cctop knows that are installed on `host` — the ones a tab can
 /// start there, rather than here.
 ///
-/// Asked of a login shell, because that is the PATH a tab gets: an agent
-/// installed by a version manager or into `~/.local/bin` is on the profile's
-/// PATH and nowhere else, and asking a bare `sh -c` would report a host as
-/// having none. One round trip, whatever the number of names.
+/// Asked with the login shell's PATH, which is the one the launch uses
+/// ([`LOGIN_PATH`](crate::remote_launch::LOGIN_PATH)): an agent installed by a
+/// version manager or into `~/.local/bin` is on the profile's PATH and nowhere
+/// else, and a bare `sh -c` would report a host as having none. The loop itself
+/// runs in `sh`, since the login shell may be fish. One round trip, whatever the number of names.
 pub fn agents(runner: &dyn Runner, host: &str) -> Result<Vec<String>, String> {
     let names: Vec<&str> = crate::alias::AGENTS.split_whitespace().collect();
     let out = runner.run(host, &agents_script(&names), LIST_TIMEOUT)?;
@@ -124,6 +127,7 @@ pub fn agents(runner: &dyn Runner, host: &str) -> Result<Vec<String>, String> {
 /// finds printed. A name that is not there says nothing rather than failing,
 /// so a host with one agent of five answers about that one.
 fn agents_script(names: &[&str]) -> String {
+    use crate::remote_launch::LOGIN_PATH;
     use crate::sandbox::sh_quote;
     let list = names
         .iter()
@@ -131,12 +135,13 @@ fn agents_script(names: &[&str]) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let script = format!(
-        r#"for a in {list}; do
+        r#"{LOGIN_PATH}
+for a in {list}; do
   command -v "$a" >/dev/null 2>&1 && printf '%s\n' "$a"
 done
 exit 0"#
     );
-    format!("exec \"${{SHELL:-sh}}\" -lc {}", sh_quote(&script))
+    script_line(&script, "")
 }
 
 /// What the host said it has, in the order [`crate::alias::AGENTS`] lists
@@ -267,12 +272,12 @@ pub fn parse_check(out: &str) -> RemoteFacts {
 /// The host's home directory, which is also the first thing asked over a new
 /// master — the proof that commands run there, not only that ssh connected.
 pub fn home(runner: &dyn Runner, host: &str) -> Result<String, String> {
-    let out = runner.run(host, "printf '%s\\n' \"$HOME\"", LIST_TIMEOUT)?;
-    let home = out.lines().next().unwrap_or_default().trim().to_string();
-    match home.starts_with('/') {
-        true => Ok(home),
-        false => Err("the host did not say where its home is".to_string()),
-    }
+    let out = runner.run(host, "printf 'home=%s\\n' \"$HOME\"", LIST_TIMEOUT)?;
+    out.lines()
+        .filter_map(|l| l.strip_prefix("home="))
+        .find(|home| home.starts_with('/'))
+        .map(|home| home.trim().to_string())
+        .ok_or_else(|| "the host did not say where its home is".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -667,6 +672,36 @@ mod tests {
         assert_eq!(list(&sh, "box", "~/nope").expect("ran"), None);
         std::fs::set_permissions(&ro, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod back");
+    }
+
+    /// A host whose rc file prints a line before every command is still one
+    /// that answers.
+    #[test]
+    fn a_banner_before_the_answer_is_not_the_answer() {
+        struct Banner(LocalSh);
+        impl Runner for Banner {
+            fn run(&self, host: &str, command: &str, t: Duration) -> Result<String, String> {
+                self.0.run(host, &format!("echo Welcome; {command}"), t)
+            }
+        }
+        let (_keep, sh) = fake_home();
+        std::fs::create_dir(sh.home.join("src")).expect("mkdir");
+        let want = sh.home.to_string_lossy().into_owned();
+        let sh = Banner(sh);
+        assert_eq!(home(&sh, "box"), Ok(want.clone()));
+        let listing = list(&sh, "box", "~").expect("ran").expect("there");
+        assert_eq!(listing.resolved, want);
+        assert_eq!(listing.dirs[0].name, "src");
+        assert_eq!(list(&sh, "box", "~/nope").expect("ran"), None);
+    }
+
+    /// fish cannot read a POSIX loop or `${…}`, so the line it is handed has
+    /// to be a plain command with quoted words.
+    #[test]
+    fn the_agent_scan_asks_nothing_of_the_login_shells_syntax() {
+        let line = agents_script(&["claude"]);
+        let rest = line.strip_prefix("exec sh -c '").expect("run by sh");
+        assert!(rest.ends_with("' cctop ''"), "{line}");
     }
 
     /// Set a path's mtime, so repositories can be told apart by when they

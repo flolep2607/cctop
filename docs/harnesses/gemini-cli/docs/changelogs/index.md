@@ -18,6 +18,285 @@ on GitHub.
 | [Preview](preview.md) | Experimental features ready for early feedback. |
 | [Stable](latest.md)   | Stable, recommended for general use.            |
 
+## Announcements: v0.74.0 - 2026-12-15
+
+- **Web Search Timeout & Abort Handling:** Added a strict time limit to web
+  search requests and prevented retries upon abort or cancellation to avoid
+  stalled operations
+  ([#30415](https://github.com/google-gemini/gemini-cli/pull/30415) by
+  @sanvisasanapuri).
+- **Container Sandbox Modernization:** Shipped the bundled CLI on a clean
+  multi-stage Node 22 runtime and streamlined default sandbox container images
+  with opt-in support for global package managers
+  ([#30601](https://github.com/google-gemini/gemini-cli/pull/30601) by
+  @DavidAPierce,
+  [#30672](https://github.com/google-gemini/gemini-cli/pull/30672) by
+  @DavidAPierce).
+- **Workspace Environment & MCP Security:** Required HTTPS for Google credential
+  providers and excluded sensitive proxy and TLS variables from workspace `.env`
+  loading ([#30836](https://github.com/google-gemini/gemini-cli/pull/30836) by
+  @gemini-cli-robot).
+
+## Announcements: v0.73.0 - 2026-12-08
+
+- **Extension Consent & Safety:** Covered all extension content, signatures, and
+  hooks in install and update consent prompts to ensure complete user review
+  ([#30441](https://github.com/google-gemini/gemini-cli/pull/30441) by
+  @luisfelipe-alt).
+- **MCP OAuth & Shell Policy Hardening:** Enforced origin consistency and
+  endpoint display in MCP OAuth flows while inspecting shell wrapper variants
+  for nested command substitutions in policy checks
+  ([#30454](https://github.com/google-gemini/gemini-cli/pull/30454) by
+  @jvargassanchez-dot,
+  [#30451](https://github.com/google-gemini/gemini-cli/pull/30451) by
+  @duvanka-prasad).
+- **ACP Session Management & Cloud Project Fallback:** Implemented ACP
+  `session/close` capability and standardized fallback support for
+  `GOOGLE_CLOUD_PROJECT_ID` across CLI configuration and runtime services
+  ([#30568](https://github.com/google-gemini/gemini-cli/pull/30568) by
+  @urielefrenvirtusa,
+  [#30493](https://github.com/google-gemini/gemini-cli/pull/30493) by
+  @azarmajd).
+
+## Announcements: v0.71.0 - 2026-11-24
+
+- **Asynchronous PowerShell Parsing & UI Responsiveness:** Parsed PowerShell
+  commands asynchronously and introduced scoped parse caching to eliminate
+  redundant shell spawns and prevent UI spinner freezes
+  ([#30334](https://github.com/google-gemini/gemini-cli/pull/30334) by
+  @tadipavan).
+- **Development Infrastructure & Artifact Registry:** Pushed development worker
+  images to a private Artifact Registry to improve container builds and release
+  workflows ([#30319](https://github.com/google-gemini/gemini-cli/pull/30319) by
+  @DavidAPierce).
+
+## Announcements: v0.70.0 - 2026-11-19
+
+- **Policy Engine Hardening & Shell Safety:** Evaluated policy regex patterns
+  with re2js for linear-time evaluation and matched prefix and regex rules
+  against top-level command arguments
+  ([#30282](https://github.com/google-gemini/gemini-cli/pull/30282) by
+  @diegogodinezr,
+  [#30355](https://github.com/google-gemini/gemini-cli/pull/30355) by
+  @luisfelipe-alt).
+- **System MCP & IDE Security Isolation:** Skipped system MCP servers with
+  insecure command permissions and isolated IDE companion discovery using
+  per-user directories with atomic port writes
+  ([#30283](https://github.com/google-gemini/gemini-cli/pull/30283) by
+  @elberthc-byte,
+  [#30340](https://github.com/google-gemini/gemini-cli/pull/30340) by
+  @villahernandez-coder).
+- **Model Token Limits & HTTP Timeout Scaling:** Reported accurate output token
+  limits in model listings and dynamically scaled HTTP client body timeouts for
+  long-running requests
+  ([#30253](https://github.com/google-gemini/gemini-cli/pull/30253) by
+  @tadipavan, [#30258](https://github.com/google-gemini/gemini-cli/pull/30258)
+  by @tadipavan).
+
+## Announcements: v0.69.0 - 2026-11-19
+
+- **Daily Token Heatmap & Custom Themes:** Added a `/stats heatmap` subcommand
+  for daily token usage analysis and supported standalone `theme.json`
+  configurations for custom themes
+  ([#30135](https://github.com/google-gemini/gemini-cli/pull/30135) by
+  @jvargassanchez-dot,
+  [#30119](https://github.com/google-gemini/gemini-cli/pull/30119) by
+  @jesussamuel-byte).
+- **API Timeout Overrides & Network Resilience:** Enabled custom API header
+  timeout configuration across all authentication modes and prevented silent
+  loading hangs during network failures
+  ([#30183](https://github.com/google-gemini/gemini-cli/pull/30183) by
+  @jesussamuel-byte,
+  [#30182](https://github.com/google-gemini/gemini-cli/pull/30182) by
+  @villahernandez-coder).
+- **Multimodal Memory & Sandbox Hardening:** Bounded multi-part tool outputs to
+  evict older inline data and resolved folder trust before entering macOS
+  Seatbelt sandboxes
+  ([#30180](https://github.com/google-gemini/gemini-cli/pull/30180) by
+  @tadipavan, [#30164](https://github.com/google-gemini/gemini-cli/pull/30164)
+  by @diegogodinezr).
+
+## Announcements: v0.68.0 - 2026-11-10
+
+- **Extension Validation & Install Safety:** Added an extension validation
+  command with evaluation tests and serialized concurrent extension installs
+  with per-extension locking
+  ([#29980](https://github.com/google-gemini/gemini-cli/pull/29980) by
+  @tadipavan, [#30039](https://github.com/google-gemini/gemini-cli/pull/30039)
+  by @diegogodinezr).
+- **Rate Limit Visibility & Model State:** Surfaced 429 rate limit cool-down
+  timers in the loading indicator and preserved selected model state across
+  transient fallback, cancel, and rewind
+  ([#30012](https://github.com/google-gemini/gemini-cli/pull/30012) by
+  @urielefrenvirtusa,
+  [#30059](https://github.com/google-gemini/gemini-cli/pull/30059) by
+  @villahernandez-coder).
+- **Hooks & Container Sandboxing:** Added SubagentStop hook event mapping with
+  merged definitions and supplied `--userns=keep-id` for rootless Podman
+  sandboxes ([#30111](https://github.com/google-gemini/gemini-cli/pull/30111) by
+  @diegogodinezr,
+  [#30118](https://github.com/google-gemini/gemini-cli/pull/30118) by
+  @diegogodinezr).
+
+## Announcements: v0.67.0 - 2026-11-04
+
+- **Model Discovery Command:** Added a new `models` command and `--list-models`
+  flag for discovering available models directly from the CLI
+  ([#29880](https://github.com/google-gemini/gemini-cli/pull/29880) by
+  @urielefrenvirtusa).
+- **Container Sandbox IDE Bridging:** Enabled bridging the IDE companion into
+  container sandboxes over exec stdio to improve IDE integration in
+  containerized environments
+  ([#29858](https://github.com/google-gemini/gemini-cli/pull/29858) by
+  @elberthc-byte).
+- **Cancellation & Signal Resilience:** Improved termination signal handling and
+  prevented post-cancellation tool execution and continuation stream processing
+  ([#29849](https://github.com/google-gemini/gemini-cli/pull/29849) by
+  @urielefrenvirtusa,
+  [#29868](https://github.com/google-gemini/gemini-cli/pull/29868) by
+  @jesussamuel-byte).
+
+## Announcements: v0.66.0 - 2026-10-27
+
+- **Terminal UI Rendering & Flicker Prevention:** Implemented synchronized
+  output mode and isolated spinner rendering, eliminated buffer flickering, and
+  preserved terminal scrollback during viewport refreshes
+  ([#29725](https://github.com/google-gemini/gemini-cli/pull/29725) by
+  @diegogodinezr,
+  [#29695](https://github.com/google-gemini/gemini-cli/pull/29695) by
+  @ugorla-dev).
+- **Tool Scheduling & Process Lifecycle:** Emitted tool call groups directly
+  from the scheduler and forwarded process termination signals from bootstrap
+  parent to child processes
+  ([#29736](https://github.com/google-gemini/gemini-cli/pull/29736) by
+  @jesussamuel-byte,
+  [#29790](https://github.com/google-gemini/gemini-cli/pull/29790) by
+  @villahernandez-coder).
+- **Environment & MCP OAuth Security:** Supported opt-in private network
+  endpoints for MCP OAuth flows and preserved user-level git configuration while
+  suppressing interactive prompts
+  ([#29844](https://github.com/google-gemini/gemini-cli/pull/29844) by
+  @luisfelipe-alt,
+  [#29832](https://github.com/google-gemini/gemini-cli/pull/29832) by
+  @jesussamuel-byte).
+
+## Announcements: v0.65.0 - 2026-10-20
+
+- **Custom Telemetry Headers:** Added support for configuring custom OTLP
+  headers in telemetry configuration
+  ([#29641](https://github.com/google-gemini/gemini-cli/pull/29641) by
+  @jesussamuel-byte).
+- **Filesystem & Traversal Performance:** Optimized ignore pattern filtering
+  with subtree pruning and deferred recursive file reads for directory
+  references ([#29582](https://github.com/google-gemini/gemini-cli/pull/29582)
+  by @amelidev, [#29617](https://github.com/google-gemini/gemini-cli/pull/29617)
+  by @jvargassanchez-dot).
+- **Workspace Security & Session Resilience:** Enforced read-only workspace
+  settings in untrusted folders, resolved infinite OAuth retry loops, and
+  prevented session poisoning on rapid Ctrl+C interruptions
+  ([#29583](https://github.com/google-gemini/gemini-cli/pull/29583) by
+  @jvargassanchez-dot,
+  [#29655](https://github.com/google-gemini/gemini-cli/pull/29655) by
+  @villahernandez-coder).
+
+## Announcements: v0.64.0 - 2026-10-13
+
+- **Atomic Operations & State Persistence:** Serialized file tool operations
+  with atomic writes and introduced atomic CLI state persistence with automatic
+  recovery from backup on corruption
+  ([#29499](https://github.com/google-gemini/gemini-cli/pull/29499) by
+  @elberthc-byte,
+  [#29558](https://github.com/google-gemini/gemini-cli/pull/29558) by
+  @urielefrenvirtusa).
+- **Chat Recording Optimization:** Implemented append-only delta patching and
+  bounded history windowing in ChatRecordingService to optimize memory and disk
+  efficiency during long-running sessions
+  ([#29568](https://github.com/google-gemini/gemini-cli/pull/29568) by
+  @jvargassanchez-dot).
+- **CLI Interaction & Input Robustness:** Resolved `@file:line` references,
+  prevented CPU hangs on `@` in code blocks, and ensured Ctrl+C emergency aborts
+  reliably reach cancellation handlers
+  ([#29581](https://github.com/google-gemini/gemini-cli/pull/29581) by
+  @jesussamuel-byte,
+  [#29586](https://github.com/google-gemini/gemini-cli/pull/29586) by
+  @urielefrenvirtusa).
+
+## Announcements: v0.63.0 - 2026-10-06
+
+- **Autonomous Plan Execution:** Enabled autonomous plan execution in
+  non-interactive mode to support unattended agent workflows
+  ([#29539](https://github.com/google-gemini/gemini-cli/pull/29539) by
+  @urielefrenvirtusa).
+- **Core Stability and Memory Lifecycle:** Bounded tool output sizes and
+  optimized memory management in long-running agent loops while preventing
+  infinite authentication loops across headless and supervisor environments
+  ([#29451](https://github.com/google-gemini/gemini-cli/pull/29451) by
+  @diegogodinezr,
+  [#29448](https://github.com/google-gemini/gemini-cli/pull/29448) by
+  @villahernandez-coder).
+
+## Announcements: v0.61.0 - 2026-09-23
+
+- **Core Security Hardening:** Prevented indirect prompt injection
+  vulnerabilities via build file modifications and untrusted flags, while
+  hardening filesystem boundaries and isolating runtime state
+  ([#29250](https://github.com/google-gemini/gemini-cli/pull/29250) by
+  @villahernandez-coder,
+  [#29214](https://github.com/google-gemini/gemini-cli/pull/29214) by
+  @diegogodinezr).
+- **Agent Loop and Model Stability:** Ensured AgentLoopContext state
+  preservation across spread operations and preserved explicit versioned Flash
+  model IDs ([#29335](https://github.com/google-gemini/gemini-cli/pull/29335) by
+  @diegogodinezr,
+  [#29252](https://github.com/google-gemini/gemini-cli/pull/29252) by
+  @SandyTao520).
+
+## Announcements: v0.60.0 - 2026-09-15
+
+- **Extension & Tool Safety Hardening:** Prompt for user consent on environment
+  changes and sanitize runtime-altering environment variables, while enforcing
+  envelope metadata provenance for untrusted tool outputs
+  ([#28863](https://github.com/google-gemini/gemini-cli/pull/28863) by
+  @amelidev, [#29215](https://github.com/google-gemini/gemini-cli/pull/29215) by
+  @luisfelipe-alt).
+- **Sandbox Directory Isolation:** Isolated settings and temporary directories
+  inside sandbox containers, including the macOS Seatbelt sandbox
+  ([#29171](https://github.com/google-gemini/gemini-cli/pull/29171),
+  [#29216](https://github.com/google-gemini/gemini-cli/pull/29216) by
+  @jvargassanchez-dot).
+
+## Announcements: v0.59.0 - 2026-09-08
+
+- **MCP OAuth SSRF Mitigation:** Prevented Server-Side Request Forgery (SSRF)
+  during Model Context Protocol (MCP) OAuth metadata discovery and
+  authentication
+  ([#29081](https://github.com/google-gemini/gemini-cli/pull/29081) by
+  @josebalius).
+- **Fail-Closed Workspace Trust:** Enforced a secure, fail-closed workspace
+  trust policy and filtered available `mcpServers` when operating in restricted
+  mode ([#29099](https://github.com/google-gemini/gemini-cli/pull/29099) by
+  @luisfelipe-alt).
+
+## Announcements: v0.58.0 - 2026-09-01
+
+- **Core Security & Path Handling:** Enforced consistent symlink evaluation in
+  ignore path handling and declared top-level safety checkers in write policy
+  configuration
+  ([#28915](https://github.com/google-gemini/gemini-cli/pull/28915),
+  [#28961](https://github.com/google-gemini/gemini-cli/pull/28961) by
+  @luisfelipe-alt).
+- **macOS Seatbelt Sandbox:** Isolated Docker and container runtime sockets and
+  binaries to restrict container runtime access in the macOS sandbox
+  ([#28935](https://github.com/google-gemini/gemini-cli/pull/28935) by
+  @josebalius).
+- **Session & Recovery Optimizations:** Optimized history rollback mechanics,
+  retry nudge prompts, and resolved stale cancellation errors in the
+  Agent-to-Agent server
+  ([#28934](https://github.com/google-gemini/gemini-cli/pull/28934) by
+  @DavidAPierce,
+  [#28940](https://github.com/google-gemini/gemini-cli/pull/28940) by
+  @amelidev).
+
 ## Announcements: v0.54.0 - 2026-08-06
 
 - **PR Automation & Antigravity Agent:** Integrated the Antigravity agent runner

@@ -3,7 +3,7 @@ import { SendHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { act } from "@/lib/api";
-import { CAN_ACT } from "@/lib/config";
+import { CAN_ACT, canAct } from "@/lib/config";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PromptBar } from "@/components/prompt-bar";
@@ -21,10 +21,17 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
         View-only link — replies, Allow/Deny and resume need the “serving on” link <code>cctop serve</code> printed first.
       </div>
     );
+  if (!canAct(live))
+    return (
+      <div className="text-muted-foreground shrink-0 border-t px-4 py-2.5 text-xs">
+        This session is on {live?.host}, which cctop only reads over ssh — reply to it or resume it there.
+      </div>
+    );
   const running = !!live?.running;
   const asking = running && live?.state === "asking";
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     try {
       if (!running) {
@@ -43,18 +50,24 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
     }
   };
   return (
-    <div className="bg-background shrink-0 border-t px-4 py-2.5">
+    // Never taller than the page has room for: the prompt's text gives way, not
+    // the answers or the box.
+    <div data-composer="" className="bg-background flex min-h-0 flex-col overflow-y-auto border-t px-4 py-2.5">
       {asking && live && <PromptBar key={live.asking_for ?? ""} session={live} className="mb-2" />}
-      <form onSubmit={submit} className="flex gap-2">
+      <form onSubmit={submit} className="flex shrink-0 gap-2">
         <Input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          disabled={!running || busy}
+          // Not disabled while it sends: that takes the focus, and a phone's
+          // keyboard goes with it after every message.
+          disabled={!running}
+          readOnly={busy}
+          enterKeyHint="send"
           maxLength={4000}
           placeholder={running ? "Answer this session…" : "Nothing is running this session"}
-          className={cn("h-9", !running && "opacity-60")}
+          className={cn("h-9 pointer-coarse:h-11", !running && "opacity-60")}
         />
-        <Button type="submit" disabled={busy} className="h-9" title={running ? "" : "Start this session's harness back up on this transcript"}>
+        <Button type="submit" disabled={busy} className="h-9 pointer-coarse:h-11" onMouseDown={(e) => e.preventDefault()} title={running ? "" : "Start this session's harness back up on this transcript"}>
           {running ? <SendHorizontal /> : null}
           {running ? "Send" : "Resume"}
         </Button>

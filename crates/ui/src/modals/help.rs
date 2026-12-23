@@ -130,6 +130,19 @@ pub(crate) fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
             "{pull_request}",
             "Push its branch and open a pull request (gh)",
         ),
+        item(
+            "{worktrees}",
+            "Worktrees: what is uncommitted, unpushed or safe to remove",
+        ),
+        item(
+            "  x / r / b",
+            "In it: remove / repair its link / delete build output",
+        ),
+        item("  ↵", "In it: open or resume the agent that worked there"),
+        item(
+            "±",
+            "On a row: it finished and left uncommitted or unpushed work",
+        ),
         item("{move}", "Move it to another machine, files and all"),
         item(
             "  Enter / Space",
@@ -185,6 +198,7 @@ pub(crate) fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
             "{new_tab} or Alt+n",
             "New tab: an agent or a shell, here or on another machine, or one still running",
         ),
+        item("  1-5", "In it: start one of the last launches again"),
         item(
             "  →",
             "In it: the agent's model, account, permissions, worktree",

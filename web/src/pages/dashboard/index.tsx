@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { Bell, BellOff, FileSearch, Play, Search } from "lucide-react";
-import { CAN_ACT, withToken } from "@/lib/config";
+import { CAN_ACT, canAct, withToken } from "@/lib/config";
 import { money } from "@/lib/format";
 import { readSeen } from "@/lib/seen";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,10 @@ import { FindResults, type Find } from "./find-results";
 import { BulkBar } from "./bulk-bar";
 import { searchTranscripts, useTranscriptSearch } from "./use-transcript-search";
 import { useWantingNotifications } from "./use-wanting-notifications";
+
+// How many rows are drawn at once, one chunk more per click: drawing eight
+// hundred is seconds on a phone, on load and again at every filter change.
+const CHUNK = 100;
 
 type Sort = "recent" | "cost" | "tokens" | "context";
 // Every order is descending: each is a "which is the most" question.
@@ -64,6 +68,7 @@ export function DashboardPage() {
   const [find, setFind] = useState<Find | null>(null);
   const [pickedRaw, setPicked] = useState<Set<string>>(new Set());
   const [selId, setSelId] = useState<string | null>(null);
+  const [drawn, setDrawn] = useState(CHUNK);
   const { notify, pushing, toggle: toggleNotify } = useWantingNotifications(sessions);
   const filterRef = useRef<HTMLInputElement>(null);
   const [, navigate] = useLocation();
@@ -103,6 +108,14 @@ export function DashboardPage() {
     return next;
   }), []);
 
+  // One function for the page's life, as `togglePick` is: the rows are memoised
+  // on it. What it does needs the stored prefs, so that part is kept current.
+  const pinNow = useRef<(id: string) => void>(() => {});
+  useEffect(() => {
+    pinNow.current = (id) => update({ pins: pins.has(id) ? p.pins.filter((x) => x !== id) : [...p.pins, id] });
+  });
+  const togglePin = useCallback((id: string) => pinNow.current(id), []);
+
   const openFind = async () => {
     const q = filterText.trim();
     if (!q) return filterRef.current?.focus();
@@ -114,6 +127,12 @@ export function DashboardPage() {
       setFind({ q, hits: [], error: String((e as Error).message || e) });
     }
   };
+
+  // After the render, not in the key handler: the row a key moved to may be one
+  // that same key had drawn.
+  useEffect(() => {
+    if (selId) document.querySelector(`[data-id="${CSS.escape(selId)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [selId]);
 
   // --- keys ------------------------------------------------------------------
   const listed = find ? [] : [...wanting, ...rest];
@@ -131,9 +150,9 @@ export function DashboardPage() {
         e.preventDefault();
         if (!listed.length) return;
         const at = listed.findIndex((s) => s.session_id === selId);
-        const next = at < 0 ? (dir > 0 ? listed[0] : listed[listed.length - 1]) : listed[Math.min(listed.length - 1, Math.max(0, at + dir))];
-        setSelId(next.session_id);
-        document.querySelector(`[data-id="${CSS.escape(next.session_id)}"]`)?.scrollIntoView({ block: "nearest" });
+        const to = at < 0 ? (dir > 0 ? 0 : listed.length - 1) : Math.min(listed.length - 1, Math.max(0, at + dir));
+        setSelId(listed[to].session_id);
+        setDrawn((n) => Math.max(n, to + 1 - wanting.length));
       };
       if (e.key === "j" || e.key === "ArrowDown") move(1);
       else if (e.key === "k" || e.key === "ArrowUp") move(-1);
@@ -141,8 +160,8 @@ export function DashboardPage() {
         e.preventDefault();
         navigate("/session/" + encodeURIComponent(selId));
       } else if (e.key === "p" && selId) {
-        update({ pins: pins.has(selId) ? p.pins.filter((x) => x !== selId) : [...p.pins, selId] });
-      } else if (e.key === "x" && selId && CAN_ACT) togglePick(selId);
+        togglePin(selId);
+      } else if (e.key === "x" && selId && canAct(byId.get(selId))) togglePick(selId);
       else if (e.key === "Escape") {
         if (find) setFind(null);
         else setSelId(null);
@@ -166,17 +185,24 @@ export function DashboardPage() {
       live={{ sessions, tabs }}
       right={
         <div className="hidden items-baseline gap-4 font-mono text-sm md:flex">
-          <span><b className="font-semibold">{money(today)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">today</span></span>
-          <span><b className="font-semibold">{money(hour)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">last 60 min</span></span>
+          <span className="whitespace-nowrap"><b className="font-semibold">{money(today)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">today</span></span>
+          <span className="whitespace-nowrap max-lg:hidden"><b className="font-semibold">{money(hour)}</b> <span className="text-muted-foreground font-sans text-[11px] tracking-wider uppercase">last 60 min</span></span>
         </div>
       }
     >
+      {/* On a compact screen this whole column scrolls, controls and all: held
+          in place, they and an open terminal leave the list no room. */}
+      <div className="flex min-h-0 flex-1 flex-col compact:overflow-y-auto">
       <div className="shrink-0 space-y-2.5 px-3 pt-3 sm:px-4">
+        {/* The header has no room for these below md. */}
+        <div className="text-muted-foreground text-xs md:hidden">
+          <b className="text-foreground font-mono font-semibold">{money(today)}</b> today · <b className="text-foreground font-mono font-semibold">{money(hour)}</b> last 60 min
+        </div>
         <Quota />
         <HostBanners />
         <ProviderStatus />
         <Tabs tabs={tabs} />
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="touch-targets flex flex-wrap items-center gap-2">
           <div className="relative min-w-52 flex-1 max-sm:basis-full">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
             <Input
@@ -226,7 +252,7 @@ export function DashboardPage() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4 sm:px-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4 sm:px-4 compact:flex-none compact:overflow-visible">
         {find ? (
           <FindResults find={find} byId={byId} now={now} onClose={() => setFind(null)} />
         ) : (
@@ -256,7 +282,7 @@ export function DashboardPage() {
                   {all.length ? "Nothing matches that filter." : "No sessions yet."}
                 </div>
               ) : (
-                rest.map((s) => (
+                rest.slice(0, drawn).map((s) => (
                   <SessionRow
                     key={s.session_id}
                     s={s}
@@ -267,17 +293,24 @@ export function DashboardPage() {
                     fresh={isFresh(s)}
                     snippet={searchHits.get(s.session_id)}
                     onPick={togglePick}
+                    onPin={togglePin}
                   />
                 ))
+              )}
+              {rest.length > drawn && (
+                <button type="button" onClick={() => setDrawn(drawn + CHUNK)} className="text-muted-foreground hover:text-primary w-full border-t px-4 py-2.5 text-left text-xs">
+                  Show {Math.min(CHUNK, rest.length - drawn)} more sessions — {rest.length - drawn} not drawn
+                </button>
               )}
             </section>
           </>
         )}
       </div>
+      </div>
 
       {CAN_ACT && picked.size > 0 && <BulkBar picked={picked} byId={byId} onClear={() => setPicked(new Set())} />}
 
-      <footer className="text-muted-foreground flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-1.5 text-xs sm:px-4">
+      <footer className="touch-targets text-muted-foreground flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-1.5 text-xs sm:px-4 pointer-coarse:py-0">
         <span
           className="flex items-center gap-1.5"
           title={

@@ -54,6 +54,7 @@ mod qr;
 mod rave;
 mod reader;
 mod recall;
+mod recent;
 mod remote;
 pub mod render;
 mod runloop;
@@ -78,6 +79,7 @@ mod toast;
 mod torn;
 mod tree;
 mod worker;
+mod worktrees;
 mod wrapped;
 
 pub use runloop::{choose_palette, run};
@@ -171,6 +173,9 @@ pub enum Mode {
     /// What the scheduled agents did, newest first, the runs since the last
     /// look on top. See [`away`].
     Away,
+    /// Every worktree, what is left in it, and what to do about it. See
+    /// [`worktrees`].
+    Worktrees,
     /// The selected session's conversation, read-only — what the report page
     /// shows in a browser, over the table. `i` on a row, or Enter's menu.
     Conversation,
@@ -669,6 +674,8 @@ pub struct App {
     pub schedules: Vec<schedules::ScheduleRow>,
     /// The scheduled runs view, and how many runs it has not shown yet.
     pub away: away::Away,
+    /// The worktrees view, and which sessions left work behind.
+    pub worktrees: worktrees::Worktrees,
     /// Whether the settings page is the body on screen.
     ///
     /// Its own field rather than an index, which is the correction this needed:
@@ -846,6 +853,12 @@ pub struct App {
     /// The machines whose being down has already been said, so the reason is
     /// said once and not on every refresh.
     pub remote_down_told: std::collections::HashSet<String>,
+    /// When each machine last answered, to say how old its rows are once it no
+    /// longer does.
+    pub remote_read_at: HashMap<String, std::time::Instant>,
+    /// The [`Session::key`] a delete or a stop is being confirmed for, held
+    /// for the same reason as [`Self::remote_update`].
+    pub confirming: Option<String>,
     /// The host an update is being confirmed for, in `RemoteUpdateConfirm`.
     /// Held by name rather than read off the selection, which the table's
     /// next refresh is free to move.
@@ -987,6 +1000,21 @@ pub struct App {
     /// reshuffles under a cursor means Enter starts something other than the row
     /// highlighted. It also keeps a `rmux` subprocess out of the draw loop.
     pub launch_offer: Vec<tabs::Choice>,
+    /// The launches the launcher offers to make again, as they were on file
+    /// when it opened. See [`recent`].
+    pub launch_recent: Vec<cctop_core::recent::RecentLaunch>,
+    /// Why one of them, by its place there, was refused since.
+    pub recent_refused: HashMap<usize, String>,
+    /// The one that starts once its host has answered.
+    pub recent_wait: Option<usize>,
+    /// The ones wholly on screen in the last frame, which are the only ones a
+    /// key may start: what a launch may do is read before it is made.
+    /// Written by the draw, which has the app only to read.
+    pub recent_drawn: std::cell::RefCell<Vec<usize>>,
+    /// Launches not yet known to have worked.
+    pub launch_unproven: Vec<recent::Unproven>,
+    /// What each sibling asked said it can start: `None` until it answers.
+    pub peer_agents: HashMap<String, Option<Result<cctop_core::peer::Agents, String>>>,
     /// Where the launcher's pick will go.
     pub launch_into: LaunchInto,
     /// Directory cctop was started in. Fresh tabs start here, rather than in
@@ -1026,6 +1054,9 @@ pub struct App {
     /// keyboard, and nothing on screen saying why. It runs beside the loop
     /// instead, and the corner spins while it does.
     pub share_opening: Option<Opening>,
+    /// An agent's share being minted for `W`, on a thread for the same reason:
+    /// the first one registers a tunnel.
+    share_minting: Option<share::Minting>,
     /// The focused remote tab's link, as its bridge last wrote it. See
     /// [`link`].
     pub link: Option<link::Seen>,
@@ -1108,7 +1139,10 @@ pub struct App {
     pub paste: cctop_core::paste::Debounce,
 
     prefs: UiPrefs,
-    tx: Sender<Request>,
+    /// `prefs` as last read or written, so a save writes only what changed here
+    /// — see [`UiPrefs::save_changes`].
+    prefs_saved: serde_json::Value,
+    tx: worker::ToWorker,
     pub needs_redraw: bool,
     pub should_quit: bool,
 }
@@ -1273,6 +1307,7 @@ impl App {
             settings_stamp: 0,
             schedules: Vec::new(),
             away: away::Away::default(),
+            worktrees: worktrees::Worktrees::default(),
             settings_scroll: 0,
             settings_max_scroll: 0,
             settings_open: false,
@@ -1338,6 +1373,8 @@ impl App {
             remote_versions: HashMap::new(),
             remote_skew_told: std::collections::HashSet::new(),
             remote_down_told: std::collections::HashSet::new(),
+            remote_read_at: HashMap::new(),
+            confirming: None,
             remote_update: None,
             remote_updating: std::collections::HashSet::new(),
             update_available: None,
@@ -1348,8 +1385,9 @@ impl App {
             rave: rave::Rave::default(),
             drunk: drunk::Drunk::new(drunk::CODE),
             high: high::High::new(high::CODE),
+            prefs_saved: serde_json::to_value(&prefs).unwrap_or_default(),
             prefs,
-            tx,
+            tx: tx.into(),
             tabs: Vec::new(),
             recent_tabs: Vec::new(),
             preview: preview::Capture::default(),
@@ -1380,6 +1418,12 @@ impl App {
             listener: None,
             launch_cursor: 0,
             launch_offer: Vec::new(),
+            launch_recent: Vec::new(),
+            recent_refused: HashMap::new(),
+            recent_wait: None,
+            recent_drawn: Default::default(),
+            launch_unproven: Vec::new(),
+            peer_agents: HashMap::new(),
             launch_into: LaunchInto::Tab,
             launch_root: std::env::current_dir().ok(),
             launch_cwd: None,
@@ -1408,6 +1452,7 @@ impl App {
             connected: None,
             serve_error: None,
             share_opening: None,
+            share_minting: None,
             link: None,
             down: link::Down::default(),
             share_arm: false,
@@ -1458,7 +1503,7 @@ impl App {
         self.prefs.codex_profile = self.chosen_profile(Provider::Codex).map(|p| p.name.clone());
         self.prefs.notify = self.notify.enabled;
         self.prefs.search_history = self.search_history.clone();
-        self.prefs.save();
+        self.prefs.save_changes(&mut self.prefs_saved);
     }
 
     /// Say something. It goes up as a toast, alongside whatever else was said

@@ -456,9 +456,20 @@ pub static PI_SESSIONS_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
     env_dir("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| PI_AGENT_DIR.join("sessions"))
 });
 
-/// `$GEMINI_DIR`, falling back to `~/.gemini`.
+/// Gemini CLI's own directory. See [`gemini_home`].
 pub static GEMINI_HOME: LazyLock<PathBuf> =
-    LazyLock::new(|| env_dir("GEMINI_DIR").unwrap_or_else(|| HOME.join(".gemini")));
+    LazyLock::new(|| gemini_home(env_dir("GEMINI_DIR"), env_dir("GEMINI_CLI_HOME")));
+
+/// `$GEMINI_DIR`, else the `.gemini` inside `$GEMINI_CLI_HOME`, else
+/// `~/.gemini`. The second is Gemini CLI's own variable and names the parent.
+fn gemini_home(dir: Option<PathBuf>, cli_home: Option<PathBuf>) -> PathBuf {
+    dir.unwrap_or_else(|| cli_home.unwrap_or_else(|| HOME.clone()).join(".gemini"))
+}
+
+/// The `.gemini` directory `agy` shares with Gemini CLI. Apart from
+/// [`GEMINI_HOME`] because nothing says `agy` honours `$GEMINI_CLI_HOME`.
+pub static ANTIGRAVITY_GEMINI_DIR: LazyLock<PathBuf> =
+    LazyLock::new(|| gemini_home(env_dir("GEMINI_DIR"), None));
 
 /// Gemini CLI files its chats under a scratch directory, one subtree per
 /// project: `tmp/<project>/chats/session-*.json{,l}`. The name reads like
@@ -470,7 +481,7 @@ pub static GEMINI_CHATS_ROOT: LazyLock<PathBuf> = LazyLock::new(|| GEMINI_HOME.j
 /// `conversation_summaries.db` that indexes them. `$ANTIGRAVITY_DIR` overrides
 /// the whole directory.
 pub static ANTIGRAVITY_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    env_dir("ANTIGRAVITY_DIR").unwrap_or_else(|| GEMINI_HOME.join("antigravity-cli"))
+    env_dir("ANTIGRAVITY_DIR").unwrap_or_else(|| ANTIGRAVITY_GEMINI_DIR.join("antigravity-cli"))
 });
 
 /// Windsurf keeps per-workspace editor state where its VS Code base does.
@@ -491,10 +502,19 @@ pub static WINDSURF_WORKSPACE_STORAGE: LazyLock<PathBuf> =
 pub static OPENCODE_DATA_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| env_dir("OPENCODE_DATA_DIR").unwrap_or_else(|| data_base().join("opencode")));
 
-/// Devin CLI stores sessions in the platform data directory.
+/// Devin CLI stores sessions in the platform data directory, or where
+/// `$DEVIN_SESSIONS_DIR` (the documented name, a directory) or
+/// `$CHISEL_SESSION_DB` (the older one, the database file) says.
+///
+/// ponytail: Devin documents the first as moving the database and says nothing
+/// of `transcripts/`. If those stay behind, the rows are read from the database
+/// alone, without tokens; look in both places once that has been seen.
 pub static DEVIN_CLI_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    env_dir("CHISEL_SESSION_DB")
-        .and_then(|db_path| db_path.parent().map(|p| p.to_path_buf()))
+    env_dir("DEVIN_SESSIONS_DIR")
+        .or_else(|| {
+            env_dir("CHISEL_SESSION_DB")
+                .and_then(|db_path| db_path.parent().map(|p| p.to_path_buf()))
+        })
         .unwrap_or_else(|| data_base().join("devin").join("cli"))
 });
 
@@ -864,9 +884,16 @@ pub fn claude_projects_roots() -> Vec<PathBuf> {
     profile_roots(Provider::Claude, "projects")
 }
 
+/// `archived_sessions` too: `codex archive` moves a rollout there to tidy
+/// Codex's own picker, and what it cost was spent all the same.
 pub fn codex_sessions_roots() -> Vec<PathBuf> {
-    profile_roots(Provider::Codex, "sessions")
+    let mut roots = profile_roots(Provider::Codex, "sessions");
+    roots.extend(profile_roots(Provider::Codex, CODEX_ARCHIVE));
+    roots
 }
+
+/// Where Codex moves a rollout it has archived, beside `sessions`.
+pub const CODEX_ARCHIVE: &str = "archived_sessions";
 
 pub fn cursor_projects_roots() -> Vec<PathBuf> {
     roots_across_homes(&CURSOR_PROJECTS_ROOT, |h| {
@@ -921,9 +948,32 @@ pub fn cursor_global_dbs() -> Vec<PathBuf> {
 }
 
 pub fn pi_sessions_roots() -> Vec<PathBuf> {
-    roots_across_homes(&PI_SESSIONS_ROOT, |h| {
+    let mut roots = roots_across_homes(&PI_SESSIONS_ROOT, |h| {
         h.join(".pi").join("agent").join("sessions")
-    })
+    });
+    // The variable outranks the setting. Without it, beside the standard root
+    // rather than instead of it: what was written before the setting changed
+    // is still there.
+    if env_dir("PI_CODING_AGENT_SESSION_DIR").is_none() {
+        roots.extend(pi_session_dir(&PI_AGENT_DIR.join("settings.json")));
+    }
+    roots
+}
+
+/// The `sessionDir` Pi's settings name, when it says one place.
+///
+/// ponytail: a relative one is a different directory in every project, and a
+/// project's own settings, `--session-dir` and `--agent-dir` are not looked at
+/// either. `$PI_CODING_AGENT_SESSION_DIR` and `$PI_CODING_AGENT_DIR` are how
+/// to point cctop at any of those.
+fn pi_session_dir(settings: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(settings).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = Path::new(value.get("sessionDir")?.as_str()?);
+    match dir.strip_prefix("~") {
+        Ok(rest) => Some(HOME.join(rest)),
+        Err(_) => dir.is_absolute().then(|| dir.to_path_buf()),
+    }
 }
 
 pub fn gemini_chats_roots() -> Vec<PathBuf> {
@@ -1144,6 +1194,32 @@ fn ms_of(time: std::time::SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pis_session_dir_setting_is_read_when_it_names_one_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = dir.path().join("settings.json");
+        let read = |text: &str| {
+            std::fs::write(&settings, text).expect("write");
+            pi_session_dir(&settings)
+        };
+        assert_eq!(
+            read(r#"{"sessionDir":"/data/pi"}"#),
+            Some("/data/pi".into())
+        );
+        assert_eq!(read(r#"{"sessionDir":"~/pi"}"#), Some(HOME.join("pi")));
+        assert_eq!(read(r#"{"sessionDir":".pi/sessions"}"#), None);
+        assert_eq!(read("{}"), None);
+        assert_eq!(pi_session_dir(&dir.path().join("none.json")), None);
+    }
+
+    #[test]
+    fn gemini_cli_home_is_the_parent_of_the_gemini_directory() {
+        let path = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(gemini_home(None, path("/iso")), Path::new("/iso/.gemini"));
+        assert_eq!(gemini_home(path("/g"), path("/iso")), Path::new("/g"));
+        assert_eq!(gemini_home(None, None), HOME.join(".gemini"));
+    }
 
     /// The bug this closes: the popup logged `~/.claude-work` in while cctop
     /// ran, and its sessions stayed unlabelled until a restart because the

@@ -15,9 +15,11 @@ Each conversation is a directory, `brain/<uuid>/`, and its log is
 root, it also reads the same directory under other users' homes.
 
 The same log is also written in pieces under `logs/chunks/transcript/`, and
-those pieces concatenate byte for byte to `transcript.jsonl`. So only the whole
-file is read. `transcript_full.jsonl` has the same steps with `content`
-untruncated, which none of cctop's figures need.
+those pieces concatenate byte for byte to `transcript.jsonl`, so cctop ignores
+them. `transcript_full.jsonl` has the same steps with nothing truncated.
+`transcript.jsonl` clips a call's arguments at about 2 KB, which loses lines of
+long edits and writes. So the figures and the conversation view read the full
+log, and fall back to `transcript.jsonl` when there is none.
 
 ## Where the directory and title come from
 
@@ -56,11 +58,16 @@ One line per step. Each step has `type` (`USER_INPUT`, `PLANNER_RESPONSE`,
   prompt is the sum of the two: one turn reads 2,520 input and 11,777 cached,
   right after a turn that read 13,834 input and none cached.
 - **Each call is answered in order by a `GENERIC` step.** The call failed when
-  that step's `status` is `ERROR` or `INVALID`. A failed edit's diff is kept
+  that step's `status` is `ERROR` or `INVALID`, or when its `exit_code` is not
+  zero: a command that fails is still `DONE`. A failed edit's diff is kept
   as what the agent attempted, but its lines are not counted as added or
   removed.
-- **Arguments are double-encoded and named in PascalCase.** For example,
-  `"CommandLine": "\"git status\""`. They are decoded and renamed
+- **A `CHECKPOINT` is a compaction.** It is a model call over the whole
+  context, with its own token counts but no `model`, so it is billed as the
+  model used by the turn before it.
+- **Arguments are named in PascalCase, and double-encoded in
+  `transcript.jsonl`.** For example, `"CommandLine": "\"git status\""`. The
+  full log holds plain values. They are decoded where needed and renamed
   (`CommandLine` → `command`, `Path` → `file_path`, and so on), so a command
   or a diff reads the same as it does for every other harness.
 
@@ -75,7 +82,8 @@ choice is marked `ponytail:` in the code.
 ## Context
 
 The newest turn's whole prompt, measured against the window LiteLLM gives for
-the API model. When LiteLLM doesn't know that model, Gemini's default window
+the API model. Neon and Helium are the exception: `agy` gives them 512K tokens,
+half of what the API does. When LiteLLM doesn't know that model, Gemini's default window
 is used.
 
 ## What cctop will not do
@@ -85,8 +93,20 @@ is used.
 copies of all three, and `agy` may hold any of them open. Removing only the
 transcript would leave `agy` listing a conversation with no log.
 
-There is no live-process match yet: an `agy` process is not tied to its row,
-so the row shows no pid. Resume is `agy --conversation <id>`.
+Resume is `agy --conversation <id>`.
+
+## Which process is whose
+
+An `agy` in a terminal is matched to its row by, in order:
+
+1. The lock `agy` holds on `presence/<id>.lock` while it has a conversation
+   open, read from `/proc/locks`.
+2. The conversation id its hooks reported (`cctop --install-hooks`).
+3. `--conversation`, `--resume` or `-r <id>` on its command line.
+4. Its working directory.
+
+A conversation held open only by `agy server` or a headless `agy -p` reads as
+running, with no pid: there is no terminal there to type into.
 
 > *ponytail:* written against `agy` 1.x as found on disk; Google publishes no
 > schema. Unknown fields are ignored and a missing one reads as zero, so a

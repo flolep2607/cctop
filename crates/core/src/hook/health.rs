@@ -23,7 +23,7 @@ pub(super) fn json_health(
     if shape == Shape::Flat && root.get("version").is_none() {
         return Health::Absent;
     }
-    let hooks = root.get("hooks").and_then(|h| h.as_object());
+    let hooks = root.get(shape.key()).and_then(|h| h.as_object());
     let mut missing = Vec::new();
     let mut recorded: Option<String> = None;
     for event in events {
@@ -51,7 +51,7 @@ pub(super) fn json_health(
         if !has(&|e| hook_command(e, event)) {
             missing.push(*event);
         }
-        if deciding.contains(event) && !has(&|e| yolo_hook_command(e, event)) {
+        if deciding.contains(event) && !has(&|e| deciding_command(shape, e, event)) {
             missing.push(yolo_hook_label(event));
         }
         recorded = recorded.or(exe);
@@ -64,7 +64,7 @@ pub(super) fn json_health(
         && recorded.as_deref().is_some_and(|exe| {
             let mut want = root.clone();
             json_merge(&mut want, path, shape, events, deciding, exe).is_ok()
-                && our_entries(&want) != our_entries(&root)
+                && our_entries(&want, shape) != our_entries(&root, shape)
         });
     verdict(recorded, missing, outdated)
 }
@@ -827,7 +827,7 @@ mod tests {
             .map(|e| {
                 let mut commands = vec![hook_command(exe, e)];
                 if CLAUDE_DECIDING.contains(e) {
-                    commands.push(yolo_hook_command(exe, e));
+                    commands.push(deciding_command(Shape::Nested, exe, e));
                 }
                 let entries = commands
                     .into_iter()
@@ -898,7 +898,10 @@ mod tests {
             &own,
         )
         .unwrap();
-        assert_eq!(our_entries(&root), our_entries(&fresh));
+        assert_eq!(
+            our_entries(&root, Shape::Nested),
+            our_entries(&fresh, Shape::Nested)
+        );
         // Every one of the user's survived, the wrapper's matcher included.
         let all: Vec<&str> = root["hooks"]
             .as_object()
@@ -1027,8 +1030,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            our_entries(&read_settings(&path).unwrap()),
-            our_entries(&fresh)
+            our_entries(&read_settings(&path).unwrap(), Shape::Nested),
+            our_entries(&fresh, Shape::Nested)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

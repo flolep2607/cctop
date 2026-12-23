@@ -157,7 +157,9 @@ impl Link {
 /// The TLS configuration for the HTTP/2 edge.
 pub(crate) fn tls_config(edge: &EdgeSource) -> Result<Arc<rustls::ClientConfig>, Error> {
     let roots = edge_roots(edge)?;
-    let tls = rustls::ClientConfig::builder()
+    let tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Internal(format!("edge TLS config: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(tls))

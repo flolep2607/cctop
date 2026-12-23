@@ -31,13 +31,6 @@ const QUOTA_TICK: Duration = Duration::from_secs(10);
 /// new sessions are normally found. `r` still forces one immediately.
 const FULL_WALK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Gap between walks while a created file has yet to become a session.
-///
-/// Short, because this is the window in which a session the user just started is
-/// missing from the table; bounded, because the walk is the expensive one and a
-/// file may sit there for a while before the model first answers.
-const PENDING_WALK_INTERVAL: Duration = Duration::from_secs(3);
-
 /// Choose the palette for this run, on the thread that will draw, and tell the
 /// agents cctop hosts which one it is.
 ///
@@ -107,7 +100,17 @@ pub fn run(
     {
         let tx = res_tx.clone();
         let mut told: HashMap<String, String> = HashMap::new();
+        let hosts = hosts.clone();
         cctop_core::peer::spawn(move |machine, snapshot| {
+            // Its rows are already coming over ssh.
+            if hosts.iter().any(|h| h.is_sibling(machine)) {
+                return true;
+            }
+            let Some(snapshot) = snapshot else {
+                told.remove(machine);
+                let host = machine.to_string();
+                return tx.send(Response::RemoteGone { host }).is_ok();
+            };
             let answered = matches!(snapshot, cctop_core::fleet::Snapshot::Rows(_));
             if tx
                 .send(Response::Remote {
@@ -202,8 +205,30 @@ pub fn run(
     // panic, but it knows nothing about the mouse capture enabled below, nor does
     // its restore path make the cursor visible again. Without this, a panic can
     // leave the user's shell receiving mouse escape sequences or with no cursor.
-    // Installed after `init` so it runs before ratatui's restore hook.
+    //
+    // Ours replaces ratatui's rather than running before it, because the hook is
+    // the whole process's and ratatui's restores the terminal whichever thread
+    // panicked: a parser tripping over one transcript on a background thread
+    // dropped the dashboard's screen while the dashboard went on drawing — and
+    // so did a panic that was caught and dealt with. Only this thread's ends
+    // cctop, so only this thread's gives the terminal back; any other is
+    // recorded, and not printed over the screen.
+    let previous_hook = std::panic::take_hook();
     let mut terminal = ratatui::init();
+    let ui_thread = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == ui_thread {
+            restore_terminal();
+            previous_hook(info);
+        } else {
+            cctop_core::telemetry::record_panic(info);
+            cctop_core::elog::event(
+                "panic",
+                "background",
+                serde_json::json!({ "said": info.to_string() }),
+            );
+        }
+    }));
     // Light mode has to own the terminal's default colours. A Reset cell
     // (Clear, unstyled help text, a column with no hue of its own) otherwise
     // punches through to whatever the emulator was — dark ink on a dark
@@ -217,11 +242,6 @@ pub fn run(
             )),
         );
     }
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        previous_hook(info);
-    }));
     quit_on_signals();
     let _ = execute!(std::io::stdout(), crossterm::style::Print(MOUSE_ON));
     // Bracketed paste, so a paste arrives as one `Event::Paste` instead of as
@@ -299,6 +319,9 @@ pub fn run(
     };
 
     restore_terminal();
+    // Here rather than at the end: it shows the cursor again and prints if it
+    // cannot, and the terminal may close during the wait below.
+    drop(terminal);
 
     // An agent a move left stopped — quit mid-move, or a far side that could
     // not say whether it kept a copy — stays stopped: continuing it here could
@@ -324,17 +347,66 @@ pub fn run(
         );
     }
 
+    // Before the wait, which Ctrl+C may end.
+    app.save_prefs();
     let _ = req_tx.send(Request::Shutdown);
     // The worker persists newly extracted transcript data while shutting down.
     // Joining it matters: returning from main immediately would otherwise kill
     // the detached thread mid-save, forcing every launch to parse all sessions
     // from scratch again.
-    let _ = worker.join();
-    // The ssh masters the directory field started, unless a launch tab is
-    // still working over one — that one lets go of it when it ends.
+    //
+    // Within reason: the save is a cache, and behind a slow request — a cold
+    // first walk of a big history, say — the shell's prompt would wait for all
+    // of it with nothing on screen to say why.
+    wait_for_worker(&worker, &res_rx, &app.tx, WORKER_GRACE);
+    // The ssh masters the directory field started, unless a sandbox still holds
+    // a lease on one. A tab that is plain ssh holds none, and needs none: a
+    // master let go of finishes the sessions it carries before it exits.
     cctop_core::ssh_master::release_all();
-    app.save_prefs();
+    // For whatever main still has to say.
+    forget_dead_terminal();
     result
+}
+
+/// How long quitting waits for the worker to finish and save.
+const WORKER_GRACE: Duration = Duration::from_secs(3);
+
+/// Wait for the worker to end: up to `grace`, and past it for as long as a
+/// delete, a stop or a send the person confirmed is still behind other work.
+/// Only the cache save may be given up on.
+fn wait_for_worker(
+    worker: &std::thread::JoinHandle<()>,
+    answers: &Receiver<Response>,
+    asked: &super::worker::ToWorker,
+    grace: Duration,
+) {
+    let quitting = Instant::now();
+    let mut said = false;
+    while !worker.is_finished() {
+        if let Ok(answer) = answers.recv_timeout(Duration::from_millis(5)) {
+            asked.answered(&answer);
+        }
+        if quitting.elapsed() < grace {
+            continue;
+        }
+        let left = asked.unanswered();
+        if left == 0 {
+            break;
+        }
+        if !std::mem::replace(&mut said, true) {
+            use std::io::Write;
+            // The loop that read the flag has ended, so without this Ctrl+C
+            // would do nothing here.
+            // SAFETY: restores the default action.
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+            // Not `eprintln!`, which panics if the terminal has gone.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Finishing {} you asked for (delete, stop or send) before quitting; Ctrl+C gives up on it.",
+                cctop_core::util::plural(left, "action"),
+            );
+        }
+    }
 }
 
 /// Undo every terminal mode the TUI may have changed.
@@ -422,23 +494,29 @@ fn terminal_waits(fd: libc::c_int, wait: Duration) -> bool {
     !(ready > 0 && probe.revents & (libc::POLLHUP | libc::POLLNVAL) != 0)
 }
 
-/// Point the standard descriptors at /dev/null, for the way out once the
-/// terminal has gone.
+/// Point whichever standard descriptors are a terminal that has gone at
+/// /dev/null, for the way out.
 ///
-/// The restore still runs on the way out, and ratatui reports a restore that
-/// failed with `eprintln!` — onto that same dead terminal, where the write
-/// fails, and a failed `eprintln!` panics, inside the panic hook that
-/// restores again. cctop would end in an abort instead of quitting. Written
-/// to /dev/null, every one of those writes succeeds at doing nothing.
-fn forget_terminal() {
-    if let Ok(null) = std::fs::OpenOptions::new()
+/// ratatui reports a cursor it could not show with `eprintln!`, as others on
+/// the way out say things — onto that same dead terminal, where the write
+/// fails, and a failed `eprintln!` panics, inside the panic hook that restores
+/// again. cctop would end in an abort instead of quitting. Written to
+/// /dev/null, every one of those writes succeeds at doing nothing.
+///
+/// Each asked for itself: standard input may be a pipe that has ended, with
+/// the terminal still there on the other two, or standard error a file.
+fn forget_dead_terminal() {
+    let Ok(null) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/null")
-    {
-        use std::os::fd::AsRawFd;
-        for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-            // SAFETY: both descriptors are open; dup2 replaces the second.
+    else {
+        return;
+    };
+    use std::os::fd::AsRawFd;
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if !terminal_waits(fd, Duration::ZERO) {
+            // SAFETY: `null` is open; dup2 replaces the second.
             unsafe { libc::dup2(null.as_raw_fd(), fd) };
         }
     }
@@ -447,7 +525,10 @@ fn forget_terminal() {
 /// `ratatui::restore` intentionally only disables raw mode and leaves the
 /// alternate screen; it does not restore cursor visibility. Keep this separate
 /// so regular exits, input errors, and panics all use the same cleanup path.
+///
+/// The terminal may have gone by now, with nothing since the loop to notice.
 fn restore_terminal() {
+    forget_dead_terminal();
     // Popped unconditionally: a push that never happened pops nothing, and a
     // terminal left in the protocol would report keys to the user's shell in a
     // form it does not read.
@@ -456,7 +537,8 @@ fn restore_terminal() {
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     let _ = execute!(std::io::stdout(), Show);
     let _ = execute!(std::io::stdout(), ratatui::crossterm::style::ResetColor);
-    ratatui::restore();
+    // Not `ratatui::restore`, which prints a failure: see `forget_dead_terminal`.
+    let _ = ratatui::try_restore();
     // Send Show once more after leaving the alternate screen. Some terminals
     // scope cursor state to the active screen buffer.
     let _ = execute!(std::io::stdout(), Show);
@@ -643,7 +725,11 @@ fn event_loop(
         // rebuild its map five times a second over rows that hadn't moved.
         let mut rows_changed = false;
         loop {
-            match res_rx.try_recv() {
+            let answer = res_rx.try_recv();
+            if let Ok(answer) = &answer {
+                app.tx.answered(answer);
+            }
+            match answer {
                 Ok(Response::Discovered(sessions)) => {
                     app.adopt_local(sessions);
                     app.loaded = true;
@@ -752,6 +838,9 @@ fn event_loop(
                     app.needs_redraw = true;
                 }
                 Ok(Response::AwayDetails(details)) => app.got_away_details(details),
+                Ok(Response::Worktrees(rows)) => app.got_worktrees(rows),
+                Ok(Response::WorktreeSize { path, bytes }) => app.got_worktree_size(path, bytes),
+                Ok(Response::WorktreeDone(result)) => app.got_worktree_done(result),
                 Ok(Response::PullRequest(event)) => app.got_pull_request(event),
                 Ok(Response::Move(event)) => app.got_move(event),
                 Ok(Response::Checkpoints { key, result }) => app.got_checkpoints(key, result),
@@ -843,6 +932,7 @@ fn event_loop(
                             }
                             app.remote_down_told.remove(&host);
                             app.remote_errors.remove(&host);
+                            app.remote_read_at.insert(host.clone(), Instant::now());
                             app.remotes.insert(host, rows);
                         }
                         // The last good snapshot is kept rather than blanked: a
@@ -862,6 +952,10 @@ fn event_loop(
                         }
                     }
                     app.merge_remotes();
+                    rows_changed = true;
+                }
+                Ok(Response::RemoteGone { host }) => {
+                    app.forget_machine(&host);
                     rows_changed = true;
                 }
                 Ok(Response::RemoteVersion { host, probe }) => {
@@ -919,6 +1013,7 @@ fn event_loop(
         }
         if rows_changed {
             app.check_bells();
+            app.tick_worktrees();
         }
         // After everything this pass could have queued a bell for — the rows
         // above, a quota window freed while draining — so a moment that
@@ -943,6 +1038,10 @@ fn event_loop(
         let mut drawn = false;
         for tab in &mut app.tabs {
             drawn |= tab.pump();
+        }
+        let mut panes = app.tabs.iter_mut().flat_map(|tab| &mut tab.panes);
+        if panes.any(|pane| pane.view.take_refused()) {
+            app.set_status("The agent is not reading its input, so some of it was dropped");
         }
         drawn |= app.pump_preview();
         // After the pump, so the verdict is about what was just drawn. A row
@@ -1013,12 +1112,14 @@ fn event_loop(
         // A brief for a just-launched agent comes due on a timer rather than an
         // event, so the loop is the only thing that can notice.
         app.tick_handoff();
+        app.tick_recent();
         app.tick_torn();
 
         // The same is true of a tunnel being registered: the answer arrives on
         // a channel nothing polls but this, and until it does the corner has a
         // spinner to turn.
         app.needs_redraw |= app.tick_share();
+        app.tick_minting();
         app.needs_redraw |= app.tick_address();
         app.needs_redraw |= app.tick_tunnel();
         // A remote tab's link is written by its bridge, another process, so
@@ -1133,15 +1234,17 @@ fn event_loop(
             (false, true) => idle_wait.min(effects::frame_for(app.tab)),
             (false, false) => idle_wait,
         };
-        let wait = refresh_every
-            .checked_sub(last_refresh.elapsed())
-            .unwrap_or(Duration::ZERO)
-            .min(idle_wait);
+        let wait = next_wait(
+            refresh_every,
+            last_refresh.elapsed(),
+            refresh_in_flight,
+            idle_wait,
+        );
         // crossterm reads standard input when it is a terminal; anything else
         // and it opened /dev/tty, which there is no descriptor here to watch.
         match stdin_is_tty {
             true if !terminal_waits(libc::STDIN_FILENO, wait) => {
-                forget_terminal();
+                forget_dead_terminal();
                 break;
             }
             true => {}
@@ -1195,13 +1298,9 @@ fn event_loop(
             // create earned can find nothing. Keep walking, at a cadence between
             // the fast tick and the safety net, until the file becomes a session.
             let awaiting = !watched_change
-                && last_full_walk.elapsed() >= PENDING_WALK_INTERVAL
+                && last_full_walk.elapsed() >= cctop_core::watch::PENDING_WALK_INTERVAL
                 && watch.is_some_and(|w| {
-                    w.awaiting_discovery(|path| {
-                        app.sessions
-                            .iter()
-                            .any(|s| s.data_file.as_deref() == Some(path))
-                    })
+                    w.awaiting_discovery(|path| app.sessions.iter().any(|s| s.accounts_for(path)))
                 });
             let full_due =
                 watched_change || awaiting || last_full_walk.elapsed() >= FULL_WALK_INTERVAL;
@@ -1220,10 +1319,69 @@ fn event_loop(
     Ok(0)
 }
 
+/// How long the loop may sleep: until the next refresh is due, or `idle`.
+///
+/// A refresh still out is not due however late it is, since no second one is
+/// sent behind it. Counting it as due made this zero, and the drawing thread
+/// spun a whole core against the walk it was waiting for.
+fn next_wait(every: Duration, since: Duration, in_flight: bool, idle: Duration) -> Duration {
+    match in_flight {
+        true => idle,
+        false => every.saturating_sub(since).min(idle),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::terminal_waits;
+    use super::super::worker::{Request, Response, ToWorker};
+    use super::{next_wait, terminal_waits, wait_for_worker};
     use std::time::{Duration, Instant};
+
+    /// Regression: quitting while the worker was busy dropped a stop or a
+    /// delete that was still in its queue.
+    #[test]
+    fn quitting_waits_past_the_grace_for_a_stop_but_not_for_the_cache() {
+        let (tx, requests) = std::sync::mpsc::channel();
+        let (responses, answers) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let asked = ToWorker::from(tx);
+        asked
+            .send(Request::Terminate {
+                session_key: "a".into(),
+                pid: 0,
+            })
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            // Busy well past the grace, then the stop, then a save without end.
+            std::thread::sleep(Duration::from_millis(100));
+            drop(requests);
+            let _ = responses.send(Response::Terminated {
+                session_key: "a".into(),
+                result: Err("a test".into()),
+            });
+            let _ = finished.recv();
+        });
+        wait_for_worker(&worker, &answers, &asked, Duration::ZERO);
+        assert_eq!(asked.unanswered(), 0);
+        assert!(!worker.is_finished(), "waited for the save as well");
+        drop(finish);
+        worker.join().unwrap();
+    }
+
+    /// A refresh that outlasts the interval leaves the loop asleep, not
+    /// spinning until it lands.
+    #[test]
+    fn an_overdue_refresh_still_running_is_not_spun_on() {
+        let (every, idle) = (Duration::from_secs(2), Duration::from_millis(200));
+        let late = Duration::from_secs(5);
+        assert_eq!(next_wait(every, late, true, idle), idle);
+        assert_eq!(next_wait(every, late, false, idle), Duration::ZERO);
+        let nearly = Duration::from_millis(1950);
+        assert_eq!(
+            next_wait(every, nearly, false, idle),
+            Duration::from_millis(50)
+        );
+    }
 
     /// A pty whose other end closes reads as gone, at once and with no signal
     /// sent — the closed pane — and one still open is waited on.

@@ -683,3 +683,54 @@ fn the_cli_cannot_switch_yolo_on() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The Antigravity CLI's decider: the approval for the switched-on session in
+/// the process it was switched on in, and `{}` for everything else, whatever
+/// is on stdin or in the switch's file.
+#[test]
+fn agy_is_approved_only_for_the_exact_session_and_process() {
+    let dir = sandbox("agy");
+    let payload = |session: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": session,
+            "rootConversationId": session,
+            "cwd": "/w",
+            "toolCall": {"id": "t", "name": "run_command", "args": {"CommandLine": "ls"}},
+        }))
+        .unwrap()
+    };
+    let fire = |word: &str, event: &str, stdin: &[u8]| {
+        let fired = fire_as(&dir, word, event, stdin);
+        assert_eq!(fired.code, Some(0), "{word} {event}");
+        String::from_utf8(fired.stdout).unwrap()
+    };
+    let decide = |stdin: &[u8]| fire("agy-yolo-hook", "PreToolUse", stdin);
+    const APPROVE: &str = "{\"decision\":\"auto_approve\"}\n";
+    const NOTHING: &str = "{}\n";
+
+    assert_eq!(decide(&payload("on")), NOTHING, "no switch at all");
+    let (pid, start) = me();
+    switch(&dir, "on", Some((pid, start)));
+    assert_eq!(decide(&payload("on")), APPROVE);
+    assert_eq!(decide(&payload("other")), NOTHING);
+    assert_eq!(decide(b"not json"), NOTHING);
+    assert_eq!(decide(b""), NOTHING);
+    assert_eq!(fire("agy-yolo-hook", "Stop", &payload("on")), NOTHING);
+    // The observer never decides, whoever YOLO is on for, and Claude Code's
+    // decider says nothing about an agy call.
+    assert_eq!(fire("hook", "PreToolUse", &payload("on")), NOTHING);
+    assert_eq!(fire("yolo-hook", "PreToolUse", &payload("on")), "");
+
+    switch(&dir, "on", Some((pid, start + 1)));
+    assert_eq!(decide(&payload("on")), NOTHING, "a reused pid");
+    let mut stranger = Command::new("sleep").arg("60").spawn().unwrap();
+    switch(&dir, "on", Some((stranger.id(), start_of(stranger.id()))));
+    let elsewhere = decide(&payload("on"));
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert_eq!(elsewhere, NOTHING, "another process");
+    std::fs::write(state(&dir), "{").unwrap();
+    assert_eq!(decide(&payload("on")), NOTHING, "a torn file");
+    let _ = std::fs::remove_dir_all(&dir);
+}

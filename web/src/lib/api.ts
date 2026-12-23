@@ -1,4 +1,5 @@
 import { withToken } from "./config";
+import { forPage } from "./utils";
 
 // What went wrong, in words worth showing. A cctop error is short text/plain;
 // anything else came from something in between — a tunnel's HTML error page —
@@ -57,7 +58,8 @@ export async function act(verb: string, sessionId: string, body: object = {}): P
   });
   const text = (await response.text()).trim();
   try {
-    return JSON.parse(text);
+    const done = JSON.parse(text);
+    return done.message ? { ...done, message: forPage(done.message) } : done;
   } catch {
     return { message: text };
   }
@@ -67,6 +69,10 @@ export async function act(verb: string, sessionId: string, body: object = {}): P
 // `actions::answer`): Allow presses the first option, Deny presses Esc. For
 // any other, a guessed key could mean the opposite, so no button is offered.
 export const ANSWERABLE = new Set(["claude", "codex"]);
+
+// The harnesses YOLO can be switched on for (see `actions::yolo`). One more
+// than above: Antigravity is answered by a hook, not by a key.
+export const YOLO_ABLE = new Set([...ANSWERABLE, "antigravity"]);
 
 export async function answerPrompt(sessionId: string, choice: "allow" | "deny"): Promise<string> {
   const done = await act("answer", sessionId, { choice });

@@ -91,6 +91,69 @@ pub(crate) fn draw_pull_request_uncommitted(
 
 const PULL_REQUEST_KEYS: &str = " [y] open it anyway    [n / Esc] cancel";
 
+/// `x`, `r` or `b` on a worktree: what is about to happen to which folder.
+pub(crate) fn draw_worktree_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    act: Act,
+    row: &cctop_core::worktree_state::Row,
+    layout: &mut Layout,
+) {
+    use cctop_core::worktree_state::Repair;
+    let path = util::tildify(&row.path.to_string_lossy());
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" {}", util::truncate(&path, 64)),
+            theme::value(),
+        )),
+        Line::default(),
+    ];
+    let (title, hint, said) = match act {
+        Act::Remove => (
+            "Remove this worktree?",
+            " [y] remove    [n / Esc] cancel",
+            vec![
+                match &row.branch {
+                    Some(branch) => format!("Its branch {branch} is kept."),
+                    None => "It is on no branch; its commit is in the default one.".into(),
+                },
+                "Checked again first: anything not committed keeps it.".into(),
+            ],
+        ),
+        Act::Repair => (
+            "Link it to git again?",
+            " [y] repair    [n / Esc] cancel",
+            vec![
+                match &row.repair {
+                    Some(Repair::Record { branch }) => format!("It goes back on {branch}."),
+                    _ => "git still has its record.".into(),
+                },
+                "No file in it is changed.".into(),
+            ],
+        ),
+        Act::DeleteBuild => (
+            "Delete its build output?",
+            " [y] delete    [n / Esc] cancel",
+            row.build
+                .iter()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .collect(),
+        ),
+    };
+    lines.extend(
+        said.iter()
+            .map(|text| Line::from(format!(" {}", util::truncate(text, 64)))),
+    );
+    lines.push(Line::default());
+    Confirm {
+        title,
+        width: 68,
+        hint,
+        keys: &yes_no(),
+    }
+    .draw(frame, area, layout, lines);
+}
+
 /// The key a chip stands for: `[y]` is `y`.
 fn ch(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
@@ -201,7 +264,7 @@ fn session_header(s: &cctop_core::session::Session, with_id: bool) -> Vec<Line<'
 }
 
 pub(crate) fn draw_delete_confirm(frame: &mut Frame, area: Rect, app: &App, layout: &mut Layout) {
-    let Some(s) = app.selected_session() else {
+    let Some(s) = app.confirming_session() else {
         return;
     };
     let mut lines = session_header(s, true);
@@ -248,7 +311,7 @@ pub(crate) fn draw_delete_blocked(frame: &mut Frame, area: Rect, app: &App, layo
 pub(super) const DISMISS_KEYS: &str = "  [any key] dismiss";
 
 pub(crate) fn draw_kill_confirm(frame: &mut Frame, area: Rect, app: &App, layout: &mut Layout) {
-    let Some(s) = app.selected_session() else {
+    let Some(s) = app.confirming_session() else {
         return;
     };
     let mut lines = session_header(s, true);

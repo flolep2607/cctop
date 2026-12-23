@@ -47,7 +47,7 @@ function Code({ text, marks, colours, mark }: { text: string; marks: Marks; colo
   );
 }
 
-const gutter = "text-muted-foreground/70 select-none whitespace-nowrap px-2 text-right align-top tabular-nums";
+const gutter = "text-muted-foreground/70 select-none whitespace-nowrap px-2 max-sm:px-1 text-right align-top tabular-nums";
 const code = "whitespace-pre-wrap break-all pr-3 align-top";
 const addRow = "bg-success/12";
 const delRow = "bg-destructive/12";
@@ -251,7 +251,7 @@ export function GithubDiff({ file, split }: { file: DiffFile; split: boolean }) 
     <div className="overflow-hidden rounded-lg border">
       {header}
       <div className="overflow-x-auto">
-        <table className="diff-code w-full table-fixed border-collapse font-mono text-[12px] leading-[1.5]">
+        <table className="diff-code w-full table-fixed border-collapse font-mono text-[12px] leading-[1.5] max-sm:text-[11px]">
           {split ? (
             <colgroup>
               <col className="w-12" />
@@ -261,8 +261,8 @@ export function GithubDiff({ file, split }: { file: DiffFile; split: boolean }) 
             </colgroup>
           ) : (
             <colgroup>
-              <col className="w-12" />
-              <col className="w-12" />
+              <col className="w-12 max-sm:w-8" />
+              <col className="w-12 max-sm:w-8" />
               <col />
             </colgroup>
           )}
