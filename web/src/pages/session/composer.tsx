@@ -50,9 +50,11 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
     }
   };
   return (
-    <div data-composer="" className="bg-background shrink-0 border-t px-4 py-2.5">
+    // Never taller than the page has room for: the prompt's text gives way, not
+    // the answers or the box.
+    <div data-composer="" className="bg-background flex min-h-0 flex-col overflow-y-auto border-t px-4 py-2.5">
       {asking && live && <PromptBar key={live.asking_for ?? ""} session={live} className="mb-2" />}
-      <form onSubmit={submit} className="flex gap-2">
+      <form onSubmit={submit} className="flex shrink-0 gap-2">
         <Input
           value={text}
           onChange={(e) => setText(e.target.value)}
