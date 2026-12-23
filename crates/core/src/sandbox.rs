@@ -1360,9 +1360,10 @@ pub fn shell(args: &[String]) -> i32 {
                 Some(map) => map.to_remote(&cwd),
                 None => cwd,
             };
-            let line = format!(
-                "cd -- {} 2>/dev/null; exec \"${{SHELL:-sh}}\" -l",
-                sh_quote(&cwd.to_string_lossy())
+            // Through `sh`, as every line for the host is: fish has no `${…}`.
+            let line = crate::remote_fs::script_line(
+                "cd -- \"$1\" 2>/dev/null; exec \"${SHELL:-sh}\" -l",
+                &cwd.to_string_lossy(),
             );
             let mut cmd = Command::new("ssh");
             // `-t` over `mux_args`' `-T`: the last one ssh reads wins, and this
