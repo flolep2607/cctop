@@ -78,7 +78,11 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
                 title="Terminal"
                 onBroken={() => {
                   const tab = open.tab;
-                  mint(tab.name, true).then((term) => setOpen((o) => (o?.tab.name === tab.name && o.term?.url !== term.url ? { tab, term } : o)), () => {});
+                  mint(tab.name, true).then(
+                    (term) => setOpen((o) => (o?.tab.name === tab.name && o.term?.url !== term.url ? { tab, term } : o)),
+                    // The dead frame goes, or it would hide the error.
+                    (e) => setOpen((o) => (o?.tab.name === tab.name ? { tab, error: String((e as Error).message || e) } : o)),
+                  );
                 }}
               />
             ) : (
