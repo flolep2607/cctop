@@ -93,13 +93,13 @@ the time.
 The usual causes, in order of how often they turn out to be it:
 
 - **An environment override.** `ANTIGRAVITY_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_HOME`,
-  `GEMINI_DIR`, `OPENCODE_DATA_DIR`, `PI_CODING_AGENT_DIR`,
-  `PI_CODING_AGENT_SESSION_DIR`, `VIBE_HOME`, `WINDSURF_USER_DIR` and
-  `CHISEL_SESSION_DB` all move where cctop looks. `doctor` lists the ones it knows about that are set —
-  everything above but `CHISEL_SESSION_DB`, which it does not report, so check it
-  yourself with `env | grep CHISEL` if a Devin install is not showing up. That one
-  is the odd shape of the set: it names Devin's database *file*, and the
-  transcripts are read from the directory beside it.
+  `GEMINI_DIR`, `GEMINI_CLI_HOME`, `OPENCODE_DATA_DIR`, `PI_CODING_AGENT_DIR`,
+  `PI_CODING_AGENT_SESSION_DIR`, `VIBE_HOME`, `WINDSURF_USER_DIR`,
+  `DEVIN_SESSIONS_DIR` and `CHISEL_SESSION_DB` all move where cctop looks, and
+  `doctor` lists the ones that are set. Two have an odd shape: `GEMINI_CLI_HOME`
+  names the *parent* of `.gemini`, and `CHISEL_SESSION_DB` names Devin's database
+  *file*, with the transcripts read from the directory beside it. Devin's
+  experimental `DEVIN_SESSION_STORE=files` is not read at all.
 - **The agent has not written a transcript yet.** cctop reads what the harnesses
   leave on disk; a session that has just started may not be there for a moment.
 - **A filter is on.** `Esc` clears one layer at a time, and the table's title

@@ -2066,7 +2066,7 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
             lines.extend(mcp_from_config(&settings, "mcpServers", "user"));
         }
         Provider::Antigravity => {
-            let gemini = &cctop_core::config::GEMINI_HOME;
+            let gemini = &cctop_core::config::ANTIGRAVITY_GEMINI_DIR;
             let own = &cctop_core::config::ANTIGRAVITY_DIR;
             lines.push(Line::from(Span::styled(
                 "── Instructions ──".to_string(),

@@ -9,7 +9,8 @@ depending on the release that wrote them, and the parser reads both as one.
 ## Where it lives
 
 `$GEMINI_DIR/tmp/<project>/chats/session-*.json{,l}`, defaulting to `~/.gemini`
-(`config::GEMINI_HOME`). The `tmp/` reads like something disposable; it is where
+(`config::GEMINI_HOME`). `$GEMINI_CLI_HOME`, Gemini's own variable, is honoured
+too: it names the directory `.gemini` is created in. The `tmp/` reads like something disposable; it is where
 the transcripts actually live.
 
 Discovery descends exactly two levels — project, then `chats/` — rather than
@@ -92,5 +93,5 @@ here, unlike Pi's.
 The title is the `summary` field, which is what Gemini's own `update_topic` tool
 writes; it is the closest thing to a session name the format has.
 
-`--install-hooks` writes `$GEMINI_DIR/settings.json` in the same nested shape
+`--install-hooks` writes `settings.json` in that directory in the same nested shape
 Claude uses, so a live Gemini session can report the states its file cannot.

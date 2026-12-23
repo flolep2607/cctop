@@ -14,7 +14,12 @@ Devin records nowhere, which is the price.
 (`config::DEVIN_CLI_DIR`) — holding `sessions.db` and `transcripts/<id>.json`
 beside it.
 
-`$CHISEL_SESSION_DB` overrides it, and it is the one override that names a
+`$DEVIN_SESSIONS_DIR` moves it. That is Devin's documented name; it promises only
+that the database moves, so if the transcripts stay behind the rows are read
+from the database alone. The experimental `DEVIN_SESSION_STORE=files`, which
+replaces the database, is not read.
+
+`$CHISEL_SESSION_DB` overrides it as well, and it is the one override that names a
 **file** rather than a directory: cctop takes the parent of the database it
 points at as the CLI directory, because the transcript has to sit beside the
 database it belongs to (see `db_for`). Pointing it at a database somewhere else
@@ -59,11 +64,6 @@ and `tool_call_state` records how it ended. `tool_statuses` joins them on
 as unknown — a still-running call is not a failure, and guessing either way would
 put a wrong number in `ERR%`.
 
-**The transcript is one document, so nothing can tail it.** Every other JSONL
-harness here answers "what is it doing" by reading the last 64 KB; a single
-pretty-printed JSON file has no records to walk, and a seek into its middle
-lands in the middle of a string. So `live_state`, `extract_last_tool` and
-`extract_context` all read the database instead, and `session::live_state` hands
 **Not every session has a transcript.** On one real machine four of eight had
 none, with hundreds of messages in the database. Such a session is listed as long
 as `message_nodes` has a row for it, and `extract_from_db` counts its tools,
@@ -72,6 +72,11 @@ the messages carry per-request counts, but on sessions with both stores they do
 not add up to the transcript's totals. The conversation view says there is no
 transcript to show.
 
+**The transcript is one document, so nothing can tail it.** Every other JSONL
+harness here answers "what is it doing" by reading the last 64 KB; a single
+pretty-printed JSON file has no records to walk, and a seek into its middle
+lands in the middle of a string. So `live_state`, `extract_last_tool` and
+`extract_context` all read the database instead, and `session::live_state` hands
 Devin over before the tail walk starts. The conversation reader reads the whole
 document for the same reason, through its own `read_devin` rather than
 `extract::for_each_jsonl`.

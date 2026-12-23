@@ -319,12 +319,15 @@ fn layout(session: &Session, root: &Path) -> Layout {
         // `agy` reads Gemini CLI's instruction files and global skills, and
         // keeps its own settings and skills in its own directory.
         Provider::Antigravity => {
-            instructions.push((crate::config::GEMINI_HOME.join("GEMINI.md"), "user"));
+            instructions.push((
+                crate::config::ANTIGRAVITY_GEMINI_DIR.join("GEMINI.md"),
+                "user",
+            ));
             instructions.extend(project("GEMINI.md"));
             instructions.extend(project("AGENTS.md"));
             configs.push((crate::config::ANTIGRAVITY_DIR.join("settings.json"), "user"));
             skills = vec![
-                crate::config::GEMINI_HOME.join("skills"),
+                crate::config::ANTIGRAVITY_GEMINI_DIR.join("skills"),
                 crate::config::ANTIGRAVITY_DIR.join("skills"),
             ];
         }
@@ -560,7 +563,7 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
         }
         Provider::Antigravity => {
             out.extend(mcp_from_json(
-                &crate::config::GEMINI_HOME
+                &crate::config::ANTIGRAVITY_GEMINI_DIR
                     .join("config")
                     .join("mcp_config.json"),
                 "user",
