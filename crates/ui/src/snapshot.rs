@@ -540,6 +540,26 @@ fn settings_page() {
     app.settings_filter = "alert when".into();
     snap("settings_filtered", &mut app);
 
+    // The daily archive: what it does is said before it is switched on, and
+    // what became of the last run after.
+    let mut app = fixture();
+    app.settings_open = true;
+    app.settings_filter = "archive".into();
+    snap("settings_archive_off", &mut app);
+    app.settings = cctop_core::settings::Settings::parse("[settings]\nauto_archive = true\n");
+    let now = cctop_core::util::now_ms();
+    let run = serde_json::json!({
+        "started_ms": now - 3 * 3_600_000, "finished": true,
+        "archived": 41, "copied": 3, "saved": 96 << 20,
+        "failed": {"not enough free disk space": 2},
+        "at_risk": {"/w/a.jsonl": now + 86_400_000, "/w/b.jsonl": now},
+    });
+    app.archived = Some(std::sync::Arc::new(serde_json::from_value(run).unwrap()));
+    snap("settings_archive_warns", &mut app);
+    // And on the footer, where it is seen without looking for it.
+    app.settings_open = false;
+    snap("dashboard_archive_warns", &mut app);
+
     // The tunnel section with nothing connected: the two ways in.
     let mut app = fixture();
     app.settings_open = true;

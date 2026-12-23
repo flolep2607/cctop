@@ -645,6 +645,8 @@ pub struct App {
     pub month_window: cctop_core::settings::Window,
     /// The user's footer line — a static note, or a command's first line.
     pub footer_extra: note::Extra,
+    /// The last daily `cctop archive`, while `auto_archive` is on.
+    pub archived: Option<std::sync::Arc<cctop_core::archive::auto::Run>>,
     /// The start-up hook repair, while it is still running on its own thread.
     /// See [`App::start_hook_repair`].
     hook_repair: Option<std::sync::mpsc::Receiver<cctop_core::hook::Repair>>,
@@ -1295,6 +1297,7 @@ impl App {
             today_window: cctop_core::settings::Window::default(),
             month_window: cctop_core::settings::Window::default(),
             footer_extra: note::Extra::default(),
+            archived: None,
             hook_repair: None,
             help_scroll: 0,
             help_max_scroll: 0,

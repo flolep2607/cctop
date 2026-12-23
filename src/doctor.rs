@@ -146,6 +146,7 @@ pub fn run(args: &[String]) -> i32 {
         pricing(),
         parsers(),
         cache(),
+        archive(),
         secrets(),
         hooks(),
         typing(),
@@ -312,6 +313,29 @@ fn environment() -> Section {
     }
     Section {
         title: "Environment overrides",
+        checks,
+    }
+}
+
+/// The daily archive: for a machine where only `cctop serve` runs, this is where
+/// what it did is seen.
+fn archive() -> Section {
+    let settings = cctop_core::settings::Settings::load();
+    let mut checks = Vec::new();
+    if settings.auto_archive == Some(true) {
+        let lines = cctop_core::archive::auto::lines();
+        checks.extend(lines.into_iter().map(|(line, bad)| Check {
+            level: if bad { Level::Warn } else { Level::Ok },
+            label: String::new(),
+            detail: line,
+            fix: None,
+        }));
+        if checks.is_empty() {
+            checks.push(ok("", "No run yet."));
+        }
+    }
+    Section {
+        title: "Daily archive",
         checks,
     }
 }

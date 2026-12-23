@@ -617,6 +617,7 @@ fn main() -> anyhow::Result<()> {
 
     cctop_core::telemetry::record(cctop_core::telemetry::Feature::Tui);
     cctop_core::telemetry::start();
+    cctop_core::archive::auto::start();
     let code = ui::run(
         args.plan,
         args.delay,

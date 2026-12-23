@@ -522,6 +522,7 @@ fn settings_lines(
             let Item::Setting(i) = entry else { continue };
             let (name, default, what) = cctop_core::settings::SETTINGS[*i];
             let (value, set) = app.settings.value_of(name);
+            let value_on = value == "true";
             // The schema decides the type: a name with a fixed list of
             // `choices` turns under Enter like a view choice, so it carries the
             // same mark and drops the quotes that would make it read as a field
@@ -565,6 +566,25 @@ fn settings_lines(
                 theme::dim(),
                 mark,
             );
+            // More than a row has room for, and to be read before Enter: this
+            // one runs unattended and cannot be taken back.
+            if name == "auto_archive" {
+                let mut note = |text: &str, style| {
+                    for text in util::wrap(text, width.min(100).saturating_sub(4)) {
+                        lines.push(Line::from(Span::styled(format!("    {text}"), style)));
+                    }
+                };
+                note(cctop_core::archive::auto::NOTICE, theme::dim());
+                match &app.archived {
+                    Some(run) => {
+                        for (text, bad) in run.lines(util::now_ms()) {
+                            note(&text, if bad { theme::failed() } else { theme::dim() });
+                        }
+                    }
+                    None if value_on => note("No run yet.", theme::dim()),
+                    None => {}
+                }
+            }
         }
     }
 
@@ -1029,7 +1049,7 @@ mod tests {
         let mut shape = String::new();
         for named in ["dark", "light", "mono"] {
             theme::set_theme(Some(named));
-            let mut terminal = Terminal::new(TestBackend::new(100, 50)).expect("backend");
+            let mut terminal = Terminal::new(TestBackend::new(100, 60)).expect("backend");
             terminal
                 .draw(|frame| draw_settings(frame, frame.area(), &mut app, &mut Layout::default()))
                 .expect("draw");

@@ -38,7 +38,7 @@ pub fn background() {
     lower_this_thread();
 }
 
-fn lower_this_thread() {
+pub(crate) fn lower_this_thread() {
     // SAFETY: plain syscalls on the calling thread's own id, no pointers.
     unsafe {
         let tid = libc::gettid();

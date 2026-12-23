@@ -352,7 +352,7 @@ footer_command = "date +%H:%M"  # a command; its first line shows, refreshed eve
 ```
 
 `footer_hide` names the badges (`idle`, `age`, `filter`, `cost`, `marked`,
-`follow`, `bell`, `remote`, `conflict`, `provider`, `update`, `quit`, `note`) and the key
+`follow`, `bell`, `remote`, `conflict`, `archive`, `provider`, `update`, `quit`, `note`) and the key
 hints (`Move`, `Actions`, `Filter`, `Mark`, `Sort`, `Quit`, …, as labelled),
 `share` for the corner that publishes the table, and `link` for a remote
 tab's connection beside it (`☁ 118ms · 2↻ · ×4.1`: round trip, reconnects,

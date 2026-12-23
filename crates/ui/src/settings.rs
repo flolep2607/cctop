@@ -435,6 +435,16 @@ impl App {
         );
     }
 
+    /// Take over what the archive's own thread last read. True when it changed.
+    pub(super) fn tick_archived(&mut self) -> bool {
+        let on = self.settings.auto_archive == Some(true);
+        let now = on.then(cctop_core::archive::auto::last).flatten();
+        let at = |run: &Option<_>| run.as_ref().map(std::sync::Arc::as_ptr);
+        let changed = at(&now) != at(&self.archived);
+        self.archived = now;
+        changed
+    }
+
     /// Write one entry of the settings file and read it straight back, saying
     /// in the status line what changed or why it could not.
     fn write_setting(&mut self, table: &str, name: &str, value: Option<toml_edit::Value>) {

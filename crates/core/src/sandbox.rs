@@ -789,7 +789,7 @@ fn reap(mut child: Child) {
 ///
 /// The ssh master and sshfs are what a `kill -9` of cctop would otherwise
 /// leave running, holding a connection and a mount nobody is using.
-fn die_with_parent(cmd: &mut Command) {
+pub(crate) fn die_with_parent(cmd: &mut Command) {
     // SAFETY: between fork and exec; prctl is a raw syscall and allocates
     // nothing.
     unsafe {
