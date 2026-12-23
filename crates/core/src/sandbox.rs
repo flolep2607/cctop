@@ -1843,10 +1843,20 @@ fn refusal(
         _ => return None,
     };
     let cwd = event.get("cwd").and_then(|v| v.as_str()).unwrap_or("/");
-    let full = normalise(&Path::new(cwd).join(&path));
-    if roots.iter().any(|root| full.starts_with(root))
-        || own.iter().any(|dir| is_claude_state(&full, dir))
-    {
+    let asked = Path::new(cwd).join(&path);
+    let full = normalise(&asked);
+    if roots.iter().any(|root| full.starts_with(root)) {
+        // As asked too: `link/../x` is another file to the kernel than to
+        // `normalise`, and which of them the tool will open is its business.
+        return (escapes(&full, roots) || escapes(&asked, roots)).then(|| {
+            format!(
+                "{} leads out of {host}'s mount through a symlink, which a file tool would \
+                 follow on the local machine. To reach it on {host}, use Bash — it runs there.",
+                full.display(),
+            )
+        });
+    }
+    if own.iter().any(|dir| is_claude_state(&full, dir)) {
         return None;
     }
     let roots: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
@@ -1857,6 +1867,35 @@ fn refusal(
         roots.join(", "),
         full.display(),
     ))
+}
+
+/// Whether opening `path`, which is under one of `roots` by name, would land
+/// outside them once this machine's kernel has followed the links in it.
+///
+/// sshfs hands a link over as the host has it, so `.env -> /etc/app/env` in a
+/// project opens *this* machine's `/etc/app/env`. A file that is not there yet
+/// is judged by the directory it would be made in, except where a link is what
+/// is there: writing to one that dangles creates its target.
+///
+/// ponytail: looked at once, before the tool opens the file. A repository's
+/// links are caught; a host that answers differently a moment later is not,
+/// and the mount cannot be made to hold it to its word.
+fn escapes(path: &Path, roots: &[PathBuf]) -> bool {
+    // A root that cannot be resolved is a mount that is down, and the tool's
+    // own error says so better than a refusal.
+    let real: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+    if real.is_empty() {
+        return false;
+    }
+    for at in path.ancestors() {
+        if let Ok(resolved) = at.canonicalize() {
+            return !real.iter().any(|root| resolved.starts_with(root));
+        }
+        if at.symlink_metadata().is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `path` is Claude Code's own: under `~/.claude`, or a `claude-*`
@@ -2193,6 +2232,45 @@ mod tests {
         assert!(deny("Grep", json!({"pattern": "x", "path": "/var/log"})).is_some());
         assert!(deny("Glob", json!({"pattern": "/etc/**/*.conf"})).is_some());
         assert!(deny("Read", json!({"file_path": "/tmp/other"})).is_some());
+    }
+
+    /// A link on the mount is the host's, and this machine's kernel would
+    /// follow it here.
+    #[test]
+    fn a_symlink_does_not_lead_the_file_tools_off_the_mount() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mount = tmp.path().join("mount");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(mount.join("src")).expect("mkdir");
+        std::fs::create_dir_all(outside.join("deep")).expect("mkdir");
+        std::fs::write(mount.join("src/x"), "").expect("file");
+        std::fs::write(outside.join("secret"), "").expect("file");
+        symlink("src/x", mount.join("inside")).expect("link");
+        symlink(outside.join("secret"), mount.join("env")).expect("link");
+        symlink("../outside", mount.join("dir")).expect("link");
+        symlink(outside.join("deep"), mount.join("deep")).expect("link");
+        symlink(outside.join("unmade"), mount.join("dangling")).expect("link");
+        // The mount itself may be reached through a link.
+        let alias = tmp.path().join("alias");
+        symlink(&mount, &alias).expect("link");
+
+        for root in [&mount, &alias] {
+            let roots = [root.clone()];
+            let refused = |tool: &str, path: &str| {
+                let input =
+                    serde_json::json!({"file_path": root.join(path), "path": root.join(path)});
+                refusal(&event(tool, input), &roots, &[], "box")
+            };
+            for ok in ["src/x", "inside", "src/new", "new/dir/file"] {
+                assert_eq!(refused("Edit", ok), None, "{ok}");
+            }
+            for out in ["env", "dir/secret", "dir/new", "dangling", "deep/../secret"] {
+                let why = refused("Write", out).expect(out);
+                assert!(why.contains("symlink") && why.contains("Bash"), "{why}");
+            }
+            assert!(refused("Grep", "dir").is_some());
+        }
     }
 
     #[test]
