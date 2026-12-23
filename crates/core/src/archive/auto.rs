@@ -583,8 +583,11 @@ mod tests {
         let at = written(&home.main);
         std::fs::remove_dir_all(home.main.with_extension("")).unwrap();
         let main = File::options().write(true).open(&home.main).unwrap();
-        // A hole, which takes no space itself.
+        // A hole, which takes no space itself. Unreadable, so that this fails
+        // and does not go on for hours if it is not left alone.
         main.set_len(1 << 43).unwrap();
+        main.set_permissions(std::fs::Permissions::from_mode(0))
+            .unwrap();
         main.set_modified(at).unwrap();
         assert!(go(&home, &daily(28)));
         assert!(!last_of(&home).low_disk);
@@ -722,5 +725,10 @@ mod tests {
         let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         assert!(nice() >= 10);
         assert!(rayon::scope(|_| nice()) >= 10, "where the work is done");
+        // These tests may be run at a low priority themselves, but hardly at
+        // the idle one for the disk.
+        // SAFETY: as above.
+        let disk = || unsafe { libc::syscall(libc::SYS_ioprio_get, 1, 0) } >> 13;
+        assert_eq!((disk(), rayon::scope(|_| disk())), (3, 3));
     }
 }
