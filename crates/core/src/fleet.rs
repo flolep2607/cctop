@@ -486,8 +486,9 @@ const REPROBE: u32 = 20;
 /// answering — a machine that went away may well have come back upgraded. In
 /// between only every [`REPROBE`] polls: asking every one would double the ssh
 /// traffic to learn nothing, and never asking again left a host updated by
-/// hand, or whose first probe failed, marked wrong for the whole run. A missing binary is reported the first time it is seen,
-/// without a probe, since the poll that failed has already said so.
+/// hand, or whose first probe failed, marked wrong for the whole run. A missing
+/// binary is reported the first time it is seen, without a probe, since the
+/// poll that failed has already said so.
 #[derive(Debug, Default)]
 pub struct Handshake {
     /// Good polls left before the next probe.
