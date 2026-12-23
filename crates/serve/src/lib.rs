@@ -139,6 +139,7 @@ use api::{
 };
 use cctop_core::actions;
 use cctop_core::fleet;
+use cctop_core::peer::Signature;
 use cctop_core::pricing::Plan;
 use cctop_core::session::Session;
 use cctop_core::tunnel;
@@ -1440,14 +1441,17 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
     // off nothing but a login comes through. Full, because the hub relays
     // the actions of whoever it already let act; never `handed` and never
     // `admin`, so a sibling cannot carry a token away or change who logs in.
-    let from_peer = !tokens_refused
-        && cctop_core::peer::verify(
+    let signature = match tokens_refused {
+        true => Signature::Bad,
+        false => cctop_core::peer::verify(
             &shared.peer_secret,
             request.header("authorization"),
             &request.method,
             &request.path,
             cctop_core::peer::now(),
-        );
+        ),
+    };
+    let from_peer = signature == Signature::Good;
     let peer = from_peer.then_some(Access::Full);
     // Who may change who logs in: the full token, or the owner's own login.
     // A full invite is not enough — it may act on sessions, not hand out
@@ -1467,6 +1471,16 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
             "request",
             serde_json::json!({"method": request.method, "path": request.path, "access": "denied"}),
         );
+        // Still refused, but the sibling holds the right token: sending its
+        // owner after a link would send them the wrong way.
+        if let Signature::Skewed(off) = signature {
+            return http::respond_error(
+                stream,
+                Some(&request),
+                401,
+                &format!("this machine's clock and yours differ by {off} s — set the wrong one"),
+            );
+        }
         return http::respond_error(
             stream,
             Some(&request),
@@ -3973,12 +3987,20 @@ mod tests {
 
         for refused in [
             signed("GET", "/api/sessions", "eyJhIjoi-another-token", now),
-            signed("GET", "/api/sessions", SIBLING_SECRET, now - 600),
             signed("GET", "/api/config", SIBLING_SECRET, now),
         ] {
             let raw = response_of(&b, "GET", "/api/sessions", &refused);
             assert!(raw.starts_with("HTTP/1.1 403"), "{refused}: {raw}");
         }
+        // The right token and a wrong clock is refused too, and says which.
+        let raw = response_of(
+            &b,
+            "GET",
+            "/api/sessions",
+            &signed("GET", "/api/sessions", SIBLING_SECRET, now - 600),
+        );
+        assert!(raw.starts_with("HTTP/1.1 401"), "{raw}");
+        assert!(raw.contains("clock") && !raw.contains("own-row"), "{raw}");
         // Not on the account's tunnel: no secret, no signature gets in.
         let raw = response_of(&shared("full", "view"), "GET", "/api/sessions", &ok);
         assert!(raw.starts_with("HTTP/1.1 403"), "{raw}");

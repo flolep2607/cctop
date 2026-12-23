@@ -97,37 +97,58 @@ pub fn sign(secret: &str, ts: u64, method: &str, path: &str) -> String {
     format!("{SCHEME} {ts}.{hex}")
 }
 
+/// What [`verify`] makes of a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signature {
+    /// Made by whoever holds the secret, within [`SKEW_SECS`]. The only one
+    /// that lets anything in.
+    Good,
+    /// Made with the secret, but this many seconds from the receiver's clock.
+    /// Refused like a bad one; told apart so the refusal can name the clocks
+    /// rather than a token that is right.
+    Skewed(u64),
+    Bad,
+}
+
 /// Whether `header` is a signature of `method` and `path` by whoever holds
 /// `secret`, made within [`SKEW_SECS`] of `now`. An empty secret — a serve not
 /// on the account's tunnel — accepts nothing.
-pub fn verify(secret: &str, header: &str, method: &str, path: &str, now: u64) -> bool {
+pub fn verify(secret: &str, header: &str, method: &str, path: &str, now: u64) -> Signature {
     if secret.is_empty() {
-        return false;
+        return Signature::Bad;
     }
     let Some((ts, mac)) = header
         .strip_prefix(SCHEME)
         .and_then(|rest| rest.strip_prefix(' '))
         .and_then(|rest| rest.trim().split_once('.'))
     else {
-        return false;
+        return Signature::Bad;
     };
     let Ok(ts) = ts.parse::<u64>() else {
-        return false;
+        return Signature::Bad;
     };
-    if now.abs_diff(ts) > SKEW_SECS || mac.len() != 64 {
-        return false;
+    if mac.len() != 64 {
+        return Signature::Bad;
     }
     let Some(mac) = (0..mac.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(mac.get(i..i + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()
     else {
-        return false;
+        return Signature::Bad;
     };
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     // `verify` compares in constant time, so the tag cannot be guessed a byte
     // at a time from how long a refusal took.
-    ring::hmac::verify(&key, format!("{ts}{method}{path}").as_bytes(), &mac).is_ok()
+    if ring::hmac::verify(&key, format!("{ts}{method}{path}").as_bytes(), &mac).is_err() {
+        return Signature::Bad;
+    }
+    // Only once the tag has checked out, so a stranger learns nothing of this
+    // machine's clock.
+    match now.abs_diff(ts) {
+        0..=SKEW_SECS => Signature::Good,
+        off => Signature::Skewed(off),
+    }
 }
 
 /// Seconds since the epoch, the clock a signature is stamped with.
@@ -243,8 +264,10 @@ impl Peer {
 
     /// Send one request, signed, and return what came back — any status.
     ///
-    /// A 401 or 403 with a token that was cached is retried once with a fresh
-    /// one: that is what a rotated tunnel token looks like from here.
+    /// A 403 with a token that was cached is retried once with a fresh one:
+    /// that is what a rotated tunnel token looks like from here. Not a 401,
+    /// which is a sibling saying the token is right and the clocks are not
+    /// ([`Signature::Skewed`]) — a fresh token would be refused the same way.
     pub fn send(
         &self,
         method: &str,
@@ -254,7 +277,7 @@ impl Peer {
     ) -> Result<Answer, String> {
         let cached = self.token.lock().is_ok_and(|t| t.is_some());
         let answer = self.attempt(&self.secret(false)?, method, path, query, body)?;
-        if cached && matches!(answer.status, 401 | 403) && self.can_refetch() {
+        if cached && answer.status == 403 && self.can_refetch() {
             return self.attempt(&self.secret(true)?, method, path, query, body);
         }
         Ok(answer)
@@ -998,7 +1021,8 @@ pub mod fake {
                     if let Some((name, value)) = header.split_once(':')
                         && name.eq_ignore_ascii_case("authorization")
                     {
-                        signed = super::verify(SECRET, value.trim(), "GET", &path, super::now());
+                        signed = super::verify(SECRET, value.trim(), "GET", &path, super::now())
+                            == super::Signature::Good;
                     }
                 }
                 log.lock().unwrap().push(target);
@@ -1375,6 +1399,9 @@ mod tests {
 
     #[test]
     fn a_signature_checks_out_only_for_what_it_signed() {
+        let verify = |secret: &str, header: &str, method: &str, path: &str, now| {
+            super::verify(secret, header, method, path, now) == Signature::Good
+        };
         let header = sign(SECRET, 1_000, "GET", "/api/sessions");
         assert!(header.starts_with("cctop-peer 1000."));
         assert!(verify(SECRET, &header, "GET", "/api/sessions", 1_000));
@@ -1454,10 +1481,54 @@ mod tests {
     #[test]
     fn a_signature_is_good_for_a_minute_either_way() {
         let header = sign(SECRET, 1_000, "GET", "/api/sessions");
-        assert!(verify(SECRET, &header, "GET", "/api/sessions", 1_060));
-        assert!(verify(SECRET, &header, "GET", "/api/sessions", 940));
-        assert!(!verify(SECRET, &header, "GET", "/api/sessions", 1_061));
-        assert!(!verify(SECRET, &header, "GET", "/api/sessions", 939));
+        let at = |secret, now| verify(secret, &header, "GET", "/api/sessions", now);
+        assert_eq!(at(SECRET, 1_060), Signature::Good);
+        assert_eq!(at(SECRET, 940), Signature::Good);
+        assert_eq!(at(SECRET, 1_061), Signature::Skewed(61));
+        assert_eq!(at(SECRET, 939), Signature::Skewed(61));
+        // Whoever does not hold the secret is not told about the clock.
+        assert_eq!(at("eyJhIjoi-another", 1_061), Signature::Bad);
+    }
+
+    /// A listing in which Cloudflare fails to say one tunnel's hostname keeps
+    /// the machine as it was, and one that succeeds does not forget what the
+    /// last poll said of it.
+    #[test]
+    fn a_failed_ingress_read_keeps_a_sibling_already_known() {
+        use crate::cloudflare::fake::{api as fake_api, ok};
+        use serde_json::json;
+        let listed = || ok(json!([{"id": "t-box", "name": "cctop-box", "status": "healthy"}]));
+        let (good, _seen) = fake_api(move |_method, path, _body| match path {
+            p if p.ends_with("/configurations") => {
+                ok(json!({"config": {"ingress": [{"hostname": "cctop-box.example.test"}]}}))
+            }
+            _ => listed(),
+        });
+        let (flaky, _seen) = fake_api(move |_method, path, _body| match path {
+            p if p.ends_with("/configurations") => (
+                502,
+                json!({"success": false, "errors": [{"code": 1, "message": "try again"}]}),
+            ),
+            _ => listed(),
+        });
+        let list = |base: &str, held: &[Arc<Peer>]| {
+            let api = Arc::new(Api::fake(base, "made-up-api-token"));
+            discover(&api, "acct1", None, held).expect("lists")
+        };
+        let (first, _) = list(&good, &[]);
+        *first[0].last_error.lock().unwrap() = Some("asleep".into());
+        *first[0].version.lock().unwrap() = Some("0.42.0".into());
+
+        let (kept, skipped) = list(&flaky, &first);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(kept[0].url, "https://cctop-box.example.test");
+
+        let (again, _) = list(&good, &kept);
+        assert_eq!(
+            again[0].last_error.lock().unwrap().as_deref(),
+            Some("asleep")
+        );
+        assert_eq!(again[0].version().as_deref(), Some("0.42.0"));
     }
 
     #[test]
