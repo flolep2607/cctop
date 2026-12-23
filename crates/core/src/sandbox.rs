@@ -1828,17 +1828,17 @@ fn refusal(
         "Read" | "Edit" | "Write" | "MultiEdit" => field("file_path")?.to_string(),
         "NotebookEdit" => field("notebook_path")?.to_string(),
         // No path means the working directory, which is inside the mount.
-        // An absolute pattern names its own directory: everything before its
-        // first wildcard.
+        // An absolute pattern names its own directory, whatever `path` says:
+        // everything before its first wildcard.
         "Glob" | "Grep" => match (field("path"), field("pattern")) {
-            (Some(path), _) => path.to_string(),
-            (None, Some(pattern)) if tool == "Glob" && pattern.starts_with('/') => {
+            (_, Some(pattern)) if tool == "Glob" && pattern.starts_with('/') => {
                 let fixed = pattern.split(['*', '?', '[', '{']).next().unwrap_or("/");
                 match fixed.rfind('/') {
                     Some(0) | None => "/".to_string(),
                     Some(end) => fixed[..end].to_string(),
                 }
             }
+            (Some(path), _) => path.to_string(),
             _ => return None,
         },
         _ => return None,
@@ -2232,6 +2232,10 @@ mod tests {
         assert!(deny("NotebookEdit", json!({"notebook_path": "/home/me/n.ipynb"})).is_some());
         assert!(deny("Grep", json!({"pattern": "x", "path": "/var/log"})).is_some());
         assert!(deny("Glob", json!({"pattern": "/etc/**/*.conf"})).is_some());
+        assert!(
+            deny("Glob", json!({"pattern": "/etc/*", "path": "/srv/app"})).is_some(),
+            "an absolute pattern is searched where it says, not in `path`"
+        );
         assert!(deny("Read", json!({"file_path": "/tmp/other"})).is_some());
     }
 
