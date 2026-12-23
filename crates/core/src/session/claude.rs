@@ -44,21 +44,28 @@ static CMD_RE: LazyLock<Regex> =
 fn summarize(transcript: &Path) -> Option<Session> {
     let mut s = Session::from_found(found::summarize(transcript)?);
     s.converted_from = crate::convert::provenance_of_file(transcript);
+    s.archived = archive::is_archived(transcript);
     Some(s)
 }
 
 /// All Claude sessions: CLI transcripts plus any Claude for Mac sessions.
 pub fn list_sessions() -> Vec<Session> {
+    let mut sessions = rows_under(&config::claude_projects_roots());
+    sessions.extend(list_mac_sessions());
+    sessions
+}
+
+/// The sessions under these projects roots, and what the archive has of theirs.
+pub(crate) fn rows_under(roots: &[PathBuf]) -> Vec<Session> {
     // In parallel, which is why core asks per file rather than calling
     // `found::list`: discovery itself carries no thread pool.
-    let mut sessions: Vec<_> = found::transcripts()
+    let mut sessions: Vec<_> = found::transcripts_under(roots)
         .par_iter()
         .filter_map(|path| summarize(path))
         .collect();
-    sessions.extend(list_mac_sessions());
     // What is left in the archive of conversations that are gone: still spent,
     // still searchable, never resumed.
-    let gone: Vec<_> = config::claude_projects_roots()
+    let gone: Vec<_> = roots
         .iter()
         .flat_map(|root| archive::leftovers(root))
         .collect();
@@ -1615,7 +1622,7 @@ pub fn delete(session: &Session) -> std::io::Result<()> {
     let Some(file) = session.data_file.as_ref() else {
         return Ok(());
     };
-    match session.leftover {
+    match session.only_archived() {
         true => remove_file_if_present(file)?,
         false => std::fs::remove_file(file)?,
     }

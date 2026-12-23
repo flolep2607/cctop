@@ -102,6 +102,34 @@ an editor chat can be resumed there. Resuming a session that is *still running* 
 two agents appending to one transcript is not something the harnesses
 coordinate.
 
+### A conversation Claude Code has deleted
+
+Claude Code deletes a conversation and everything in its directory once the
+transcript has not been written to for 30 days, or for `cleanupPeriodDays` in
+`~/.claude/settings.json`. `cctop archive` warns of the ones that go within 7
+days, and `cctop archive --yes --conversations` copies them, subagents included,
+to `~/.local/share/cctop/archive`. The originals are left alone, so
+`claude --resume` works until Claude Code deletes them. Run it once a week, or
+with `--older-than 1d` to have every conversation there after a day.
+
+Afterwards the row stays, marked `◌`, with its cost, and is still found and
+readable. `R` puts the conversation back and resumes it. If it cannot be put
+back, nothing is started and the status line says why. Outside cctop,
+`cctop archive restore <id>` comes first. A restored conversation is dated now,
+which gives it another 30 days, and its copy stays in the archive until
+`cctop archive delete <id>`. Handing one to another agent works without
+restoring it; moving one to another machine asks you to restore it first.
+
+Three things to know:
+
+- Images become WebP and lose some quality for good, unless you add
+  `--keep-images`.
+- Large tool outputs that Claude Code keeps in files beside the transcript
+  (`tool-results/`) are not copied.
+- `--move` takes the originals away after 14 days instead of copying them.
+  That only pays if you made `cleanupPeriodDays` long: `claude --resume` does
+  not find a moved conversation, and `claude --continue` may start a new one.
+
 ## Stopping the sessions nobody is using
 
 The other end of resuming. An agent left open for days still holds its memory,

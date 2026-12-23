@@ -197,8 +197,17 @@ pub fn summarize(transcript: &Path) -> Option<Discovered> {
     if statics.model.is_empty() && !statics.switched_effort {
         return None;
     }
-    let custom_title = scan_custom_title(transcript);
-    let (last_active, touched_at) = latest_activity(transcript);
+    let (mut last_active, touched_at) = latest_activity(transcript);
+    let custom_title = match crate::archive::is_archived(transcript) {
+        true => {
+            let row = crate::archive::row(transcript).unwrap_or_default();
+            if !row.last_active.is_empty() {
+                last_active = row.last_active;
+            }
+            row.title
+        }
+        false => scan_custom_title(transcript),
+    };
 
     let mut s = Discovered::new(Provider::Claude, session_id);
     s.started_at = statics.started_at.clone();
@@ -237,14 +246,20 @@ pub fn summarize_leftover(main: &Path) -> Option<Discovered> {
     Some(s)
 }
 
-/// Every CLI transcript under each Claude projects root.
+/// Every CLI transcript under each Claude projects root, and by the path it had
+/// each one that only the archive still has.
 pub fn transcripts() -> Vec<PathBuf> {
+    transcripts_under(&paths::claude_projects_roots())
+}
+
+/// The same, under these roots.
+pub fn transcripts_under(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut transcripts = Vec::new();
-    for root in paths::claude_projects_roots() {
-        if !paths::dir_exists(&root) {
+    for root in roots {
+        if !paths::dir_exists(root) {
             continue;
         }
-        for project in paths::list_dir(&root) {
+        for project in paths::list_dir(root) {
             let project_dir = root.join(&project);
             if !project_dir.is_dir() {
                 continue;
@@ -260,7 +275,12 @@ pub fn transcripts() -> Vec<PathBuf> {
             }
         }
     }
-
+    for root in roots {
+        transcripts.extend(crate::archive::conversations(root));
+    }
+    // One restored or deleted between the two looks is in both.
+    transcripts.sort();
+    transcripts.dedup();
     transcripts
 }
 

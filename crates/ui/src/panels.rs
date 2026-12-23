@@ -406,6 +406,11 @@ pub fn info(
     // `--resume` command for it would prescribe a flag that finds nothing.
     let cmd = match session.provider {
         _ if session.process_only() => "no transcript — there is nothing to resume".to_string(),
+        _ if session.leftover => cctop_core::archive::LEFTOVER.to_string(),
+        Provider::Claude if session.archived => format!(
+            "cctop archive restore {0} && claude --resume {0}",
+            session.session_id
+        ),
         Provider::Claude => format!("claude --resume {}", session.session_id),
         Provider::Codex => format!("codex resume {}", session.session_id),
         Provider::Cursor => "Open from Cursor history".to_string(),

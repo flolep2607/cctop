@@ -63,7 +63,7 @@ pub const COLUMNS: &[Column] = &[
         width: Some(2),
         priority: 95,
         right_align: false,
-        desc: "Status: ● working (green = fresh, greyer = idle), amber ● awaiting input, red ● API error, ○ stopped; indented one cell for a subagent",
+        desc: "Status: ● working (green = fresh, greyer = idle), amber ● awaiting input, red ● API error, ○ stopped, ◌ archived; indented one cell for a subagent",
     },
     Column {
         id: ColumnId::Last,
@@ -486,6 +486,7 @@ pub fn render_cell<'a>(id: ColumnId, s: &'a Session, now: &DateTime<Utc>) -> Cow
             ActivityState::Asking => Borrowed("◉"),
             ActivityState::WaitingForInput | ActivityState::ApiError => Borrowed("●"),
             ActivityState::Working if s.is_running() => Borrowed("●"),
+            ActivityState::Working if s.archived => Borrowed("◌"),
             ActivityState::Working => Borrowed("○"),
         },
         ColumnId::Last => Owned(util::relative_age(&s.last_active, now)),

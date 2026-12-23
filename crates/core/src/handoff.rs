@@ -813,7 +813,7 @@ pub fn fork(transcript: &Path, config_dir: &Path) -> std::io::Result<String> {
         .find(|(_, path)| !path.exists())
         .ok_or_else(|| missing("could not find an unused session id"))?;
 
-    let source = std::io::BufReader::new(std::fs::File::open(transcript)?);
+    let source = std::io::BufReader::new(cctop_discovery::archive::open(transcript)?);
     let mut out = BufWriter::new(std::fs::File::create(&path)?);
     for line in source.lines() {
         let line = line?;

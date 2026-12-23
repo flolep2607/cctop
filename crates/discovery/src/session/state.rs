@@ -31,6 +31,10 @@ pub fn live_state(session: &Discovered) -> (ActivityState, Option<Permission>) {
     if session.provider == Provider::Vibe {
         return vibe::live_state(session);
     }
+    // In the archive, where nobody is in it and its end is a long way in.
+    if !file.exists() {
+        return (ActivityState::Working, None);
+    }
     let Some(text) = read_tail(file, 65_536) else {
         return (ActivityState::Working, None);
     };

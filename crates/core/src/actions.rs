@@ -388,7 +388,7 @@ pub fn resume(session: &Session) -> Result<Done, Failed> {
                 .into(),
         ));
     }
-    let warning = crate::archive::restore_for_resume(session);
+    let warning = crate::archive::restore_for_resume(session).map_err(|why| (409, why))?;
     launch(&argv, &name, session.work_dir().as_deref())?;
     let warning = warning.map(|w| format!(" ({w})")).unwrap_or_default();
     Ok(Done {

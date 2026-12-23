@@ -420,6 +420,14 @@ impl App {
             // From the Info tab, the resume command is the most useful thing —
             // and for the providers that have none, the transcript's path is.
             0 => match s.resume_argv() {
+                // Claude Code by itself does not find it.
+                Some(argv) if s.archived => {
+                    format!(
+                        "cctop archive restore {} && {}",
+                        s.session_id,
+                        argv.join(" ")
+                    )
+                }
                 Some(argv) => argv.join(" "),
                 None => s
                     .data_file

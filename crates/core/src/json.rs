@@ -136,6 +136,11 @@ pub struct JsonSession {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     asking_question: bool,
+    /// Present, and true, when Claude Code has deleted the conversation and
+    /// cctop reads it from its own archive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    archived: bool,
     /// Present when cctop allows every permission prompt this session raises:
     /// since when, and what it has allowed. See [`crate::yolo`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,6 +343,7 @@ pub fn sessions(sessions: &[Session], plan: Plan, store: &crate::cache::Store) -
                 },
                 asking_for: s.asking_for.clone(),
                 asking_question: s.asking_question,
+                archived: s.archived,
                 yolo: s.yolo.as_deref().cloned(),
                 surface: match s.surface {
                     crate::session::Surface::Cli => "cli",

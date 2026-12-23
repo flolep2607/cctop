@@ -32,8 +32,8 @@ expression: screen
 │   4188    2.4%     44.0M  node │ PROJECT                                            │                                │
 │   4290    0.3%      8.0M  bash │                                                    │                                │
 │                                │ Status: ● working (green = fresh, greyer = idle),  │                                │
-│                                │amber ● awaiting input, red ● API error, ○ stopped; │                                │
-│                                │indented one cell for a subagent                    │                                │
+│                                │amber ● awaiting input, red ● API error, ○ stopped, │                                │
+│                                │◌ archived; indented one cell for a subagent        │                                │
 │                                │                                                    │                                │
 │                                │ Enter select   Esc cancel                          │                                │
 │                                ╰────────────────────────────────────────────────────╯                                │
