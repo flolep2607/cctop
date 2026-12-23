@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A push replaces the one before it on a pull request, whose run would only hold
+# machines the new one is waiting for. On main every run finishes: it is the one
+# that saves the cache.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # Shared with Release, which runs the same checks before it tags a version.
   verify:

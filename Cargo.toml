@@ -19,7 +19,7 @@
 # line per bumped crate, its requirement if the bump is breaking, the root
 # version and the lock.
 [workspace.package]
-version = "0.42.4"
+version = "0.42.5"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -116,11 +116,11 @@ default-members = [".", "crates/core", "crates/discovery", "crates/serve", "crat
 resolver = "3"
 
 [workspace.dependencies]
-cctop-core = { path = "crates/core", version = "0.51" }
-cctop-discovery = { path = "crates/discovery", version = "0.2" }
+cctop-core = { path = "crates/core", version = "0.52" }
+cctop-discovery = { path = "crates/discovery", version = "0.3" }
 cctop-serve = { path = "crates/serve", version = "0.33" }
-cctop-tunnel = { path = "crates/tunnel", version = "0.2" }
-cctop-ui = { path = "crates/ui", version = "0.46" }
+cctop-tunnel = { path = "crates/tunnel", version = "0.3" }
+cctop-ui = { path = "crates/ui", version = "0.47" }
 
 anyhow = "1.0.104"
 # The pty shim and TIOCSTI injection need libc. It is already in the tree under
