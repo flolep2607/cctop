@@ -284,6 +284,10 @@ impl Options {
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
             match flag.as_str() {
                 "--model" if options.model.is_none() => options.model = Some(value.clone()),
+                // `to_args` never writes the default, so an `ask` here was
+                // typed by a person, who means it. Only the `cctop://` route
+                // sends it for "no flag" (see `Permissions::word`).
+                "--permissions" if value == "ask" => options.permissions = Permissions::Ask,
                 "--permissions" => {
                     options.permissions = Permissions::parse(value)
                         .ok_or_else(|| format!("{value:?} is not a permission setting"))?;
@@ -376,6 +380,11 @@ mod tests {
         assert_eq!(Options::from_args(&options.to_args()), Ok(options));
         assert_eq!(Options::from_args(&[]), Ok(Options::default()));
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Typed by hand it means what it says, not Claude Code's auto mode.
+        assert_eq!(
+            Options::from_args(&args(&["--permissions", "ask"])).map(|o| o.permissions),
+            Ok(Permissions::Ask)
+        );
         assert!(Options::from_args(&args(&["--model"])).is_err());
         assert!(Options::from_args(&args(&["--permissions", "root"])).is_err());
         assert!(Options::from_args(&args(&["--exec", "x"])).is_err());
