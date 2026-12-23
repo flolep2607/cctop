@@ -191,6 +191,28 @@ pub fn start_time(pid: u32) -> Option<u64> {
         .ok()
 }
 
+/// The background servers Codex runs for `homes`: the app-server its sessions
+/// share, and that server's updater.
+///
+/// One server holds every session, so it can never be the process of any one
+/// row: its CPU is all of theirs, and stopping it stops them all. Codex records
+/// each beside its start time, which is what tells a server from a later
+/// process that was given its pid.
+fn codex_daemons(homes: impl Iterator<Item = std::path::PathBuf>) -> HashSet<u32> {
+    homes
+        .flat_map(|home| {
+            ["daemon.pid", "daemon-updater.pid"].map(|f| home.join("app-server-daemon").join(f))
+        })
+        .filter_map(|file| {
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+            let pid = u32::try_from(record.get("pid")?.as_u64()?).ok()?;
+            let ticks = record.pointer("/processIdentity/startTicks")?.as_u64()?;
+            (start_time(pid) == Some(ticks)).then_some(pid)
+        })
+        .collect()
+}
+
 /// When `pid` started, in seconds since the epoch.
 ///
 /// `/proc/<pid>/stat` counts a process's start in clock ticks since boot, and
@@ -535,6 +557,29 @@ fn session_value(tokens: &[String]) -> Option<&str> {
     None
 }
 
+/// The session `pi --session <value>` opened: `value` is an id, the path of a
+/// session file, or enough of an id to be the only one.
+fn pi_session_named<'a>(
+    sessions: &[&'a Discovered],
+    value: &str,
+    owner: Option<&str>,
+) -> Option<&'a Discovered> {
+    let mine = || {
+        sessions
+            .iter()
+            .copied()
+            .filter(|s| s.provider == crate::Provider::Pi && s.owner.as_deref() == owner)
+    };
+    mine()
+        .find(|s| {
+            s.session_id == value || s.data_file.as_deref() == Some(std::path::Path::new(value))
+        })
+        .or_else(|| {
+            let mut starts = mine().filter(|s| s.session_id.starts_with(value));
+            starts.next().filter(|_| starts.next().is_none())
+        })
+}
+
 fn flag_value<'a>(tokens: &'a [String], flag: &str) -> Option<&'a str> {
     for (i, token) in tokens.iter().enumerate() {
         if let Some(value) = token.strip_prefix(&format!("{flag}=")) {
@@ -719,8 +764,17 @@ impl Collector {
         // `claim_root` and the title match below both prefer the lowest PID.
         candidates.sort_by_key(|c| c.pid);
 
+        let daemons = codex_daemons(
+            crate::paths::codex_sessions_roots()
+                .iter()
+                .filter_map(|sessions| Some(sessions.parent()?.to_path_buf())),
+        );
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         for (pid, s) in &procs {
+            // Started by whichever session came first, and not its work.
+            if daemons.contains(pid) {
+                continue;
+            }
             children.entry(s.ppid).or_default().push(*pid);
         }
 
@@ -764,7 +818,9 @@ impl Collector {
         // before the loop starts: a chain that reached a Claude process must not
         // be allowed to claim it for a Codex session.
         let provider_of = |snap: &Candidate| -> Option<crate::Provider> {
-            if exclude_agent_process(&snap.name, &snap.tokens, &snap.args) {
+            if daemons.contains(&snap.pid)
+                || exclude_agent_process(&snap.name, &snap.tokens, &snap.args)
+            {
                 return None;
             }
             let is_claude = is_claude_binary(&snap.name, &snap.tokens);
@@ -828,7 +884,7 @@ impl Collector {
             .iter()
             .filter_map(|c| provider_of(c).map(|p| (c.pid, p)))
             .collect();
-        let hook_claimed = hook_claims(sessions, &self.claims, &agent_pids);
+        let hook_claimed = hook_claims(sessions, &self.claims, &agent_pids, &daemons);
 
         // Which `agy` has which conversation open. The holder must itself be an
         // `agy`, since an inode number alone says nothing of its filesystem.
@@ -909,10 +965,16 @@ impl Collector {
                 continue;
             }
 
-            if matches!(provider, crate::Provider::OpenCode | crate::Provider::Pi)
-                && let Some(id) = session_value(&snap.tokens)
-            {
-                let key = format!("{}:{id}", provider.as_str());
+            // Pi also takes a path or the start of an id, so what it was given
+            // is looked up; a value that names no known session leaves the
+            // match to the working directory below.
+            let named = session_value(&snap.tokens).and_then(|value| match provider {
+                crate::Provider::OpenCode => Some((format!("opencode:{value}"), value)),
+                crate::Provider::Pi => pi_session_named(sessions, value, snap.owner.as_deref())
+                    .map(|s| (s.key(), value)),
+                _ => None,
+            });
+            if let Some((key, id)) = named {
                 found.push(Attribution {
                     pid,
                     key: key.clone(),
@@ -1253,10 +1315,15 @@ fn written_since_start(session: &Discovered, start_secs: u64) -> bool {
 /// The provider has to agree as well as the pid: a chain that reached a Claude
 /// process says nothing about a Codex session that happens to have reported the
 /// same tree.
+///
+/// A chain is read no further than one of `daemons` ([`codex_daemons`]): the
+/// terminal that happened to start the shared server is above every session's
+/// hooks alike.
 fn hook_claims(
     sessions: &[&Discovered],
     claims: &HashMap<String, Vec<u32>>,
     agent_pids: &HashMap<u32, crate::Provider>,
+    daemons: &HashSet<u32>,
 ) -> HashMap<u32, (String, String)> {
     let mut claimants: Vec<&Discovered> = sessions
         .iter()
@@ -1274,6 +1341,7 @@ fn hook_claims(
         let chain = &claims[&session.session_id];
         let Some(pid) = chain
             .iter()
+            .take_while(|pid| !daemons.contains(pid))
             .find(|pid| agent_pids.get(pid) == Some(&session.provider))
         else {
             continue;
@@ -1752,7 +1820,7 @@ mod tests {
             (200, crate::Provider::Claude),
         ]);
 
-        let claimed = hook_claims(&[&a, &b], &claims, &agents);
+        let claimed = hook_claims(&[&a, &b], &claims, &agents, &HashSet::new());
         assert_eq!(claimed.get(&100).map(|c| c.0.as_str()), Some("claude:a"));
         assert_eq!(claimed.get(&200).map(|c| c.0.as_str()), Some("claude:b"));
         // The shells and the multiplexer above them are in the chain too, and
@@ -1772,7 +1840,7 @@ mod tests {
             (100, crate::Provider::Claude),
         ]);
 
-        let claimed = hook_claims(&[&inner], &claims, &agents);
+        let claimed = hook_claims(&[&inner], &claims, &agents, &HashSet::new());
         assert_eq!(
             claimed.get(&300).map(|c| c.0.as_str()),
             Some("claude:inner")
@@ -1792,7 +1860,7 @@ mod tests {
         ]);
         let agents = HashMap::from([(100, crate::Provider::Claude)]);
 
-        let claimed = hook_claims(&[&stale, &live], &claims, &agents);
+        let claimed = hook_claims(&[&stale, &live], &claims, &agents, &HashSet::new());
         assert_eq!(claimed.get(&100).map(|c| c.0.as_str()), Some("claude:live"));
     }
 
@@ -1805,7 +1873,38 @@ mod tests {
         let claims = HashMap::from([("c".to_string(), vec![100])]);
         let agents = HashMap::from([(100, crate::Provider::Claude)]);
 
-        assert!(hook_claims(&[&codex], &claims, &agents).is_empty());
+        assert!(hook_claims(&[&codex], &claims, &agents, &HashSet::new()).is_empty());
+    }
+
+    /// Hooks run by Codex's shared server have it in their chain, and above it
+    /// the terminal that started it — which is one session's, not all of them.
+    #[test]
+    fn a_chain_through_the_shared_codex_server_claims_nothing() {
+        let mut codex = session_at("c", "t0", "t1");
+        codex.provider = crate::Provider::Codex;
+        let claims = HashMap::from([("c".to_string(), vec![300, 200, 100])]);
+        let agents = HashMap::from([(100, crate::Provider::Codex)]);
+
+        assert!(hook_claims(&[&codex], &claims, &agents, &HashSet::from([200])).is_empty());
+        assert!(!hook_claims(&[&codex], &claims, &agents, &HashSet::new()).is_empty());
+    }
+
+    /// The pid file outlives the server, so a pid counts only with the start
+    /// time recorded beside it.
+    #[test]
+    fn a_codex_server_is_known_by_its_pid_and_start_time() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("app-server-daemon");
+        std::fs::create_dir(&dir).unwrap();
+        let pid = std::process::id();
+        let ticks = start_time(pid).unwrap();
+        let read = |ticks: u64| {
+            let record = serde_json::json!({"pid": pid, "processIdentity": {"startTicks": ticks}});
+            std::fs::write(dir.join("daemon.pid"), record.to_string()).unwrap();
+            codex_daemons(std::iter::once(home.path().to_path_buf()))
+        };
+        assert_eq!(read(ticks), HashSet::from([pid]));
+        assert!(read(ticks + 1).is_empty());
     }
 
     /// A session that has never been resumed answers to its own id, which is
@@ -2058,6 +2157,25 @@ mod tests {
         );
         assert_eq!(session_value(&toks("opencode -s=ses_123")), Some("ses_123"));
         assert_eq!(session_value(&toks("pi --session=abc123")), Some("abc123"));
+    }
+
+    #[test]
+    fn a_pi_session_is_found_by_id_path_or_the_start_of_an_id() {
+        let pi = |id: &str| {
+            let mut s = Discovered::new(crate::Provider::Pi, id.into());
+            s.data_file = Some(format!("/s/{id}.jsonl").into());
+            s
+        };
+        let (a, b) = (pi("abc-1"), pi("abd-2"));
+        let named = |value| {
+            pi_session_named(&[&a, &b], value, None).map(|s| s.session_id.as_str().to_string())
+        };
+        assert_eq!(named("abc-1").as_deref(), Some("abc-1"));
+        assert_eq!(named("/s/abd-2.jsonl").as_deref(), Some("abd-2"));
+        assert_eq!(named("abc").as_deref(), Some("abc-1"));
+        assert_eq!(named("ab"), None, "two sessions start so");
+        assert_eq!(named("/elsewhere/x.jsonl"), None);
+        assert!(pi_session_named(&[&a], "abc-1", Some("other")).is_none());
     }
 
     #[test]

@@ -240,8 +240,7 @@ pub fn envelope(dir: &Path, tail: &JournalTail) -> Option<Value> {
 /// `running` or `idle`. A model call newer than every envelope in the tail is
 /// a turn in flight whatever the last envelope said.
 ///
-/// ponytail: no permission mode. Vibe's is the agent a session was started
-/// with (`--agent auto-approve` and kin), which the store does not record.
+/// The permission mode is the unified store's alone: see [`permission`].
 pub fn live_state(session: &Discovered) -> (ActivityState, Option<Permission>) {
     let Some(dir) = session.data_file.as_deref().and_then(Path::parent) else {
         return (ActivityState::Working, None);
@@ -249,12 +248,13 @@ pub fn live_state(session: &Discovered) -> (ActivityState, Option<Permission>) {
     if !is_unified(dir) {
         return (legacy_state(dir), None);
     }
+    let permission = permission(dir);
     let tail = read_journal(dir);
     if tail.asking {
-        return (ActivityState::Asking, None);
+        return (ActivityState::Asking, permission);
     }
     if tail.calling {
-        return (ActivityState::Working, None);
+        return (ActivityState::Working, permission);
     }
     let status = envelope(dir, &tail).and_then(|e| {
         e.pointer("/session/status/type")
@@ -265,7 +265,57 @@ pub fn live_state(session: &Discovered) -> (ActivityState, Option<Permission>) {
         Some("idle") => ActivityState::WaitingForInput,
         _ => ActivityState::Working,
     };
-    (state, None)
+    (state, permission)
+}
+
+/// How much a unified session asks, from its snapshot's `runtime-state.json`.
+///
+/// `approval_bypass` sits under the ceiling set for subagents, but it is the
+/// session's own setting too: the journals of sessions that have it approve
+/// every call with `approvalSource: bypass`, whether or not an agent is named.
+/// The agent name covers the rest, since Vibe's policies were agents.
+/// `smart-approve` has no honest bucket, as Devin's `smart` has none.
+///
+/// ponytail: seen on Vibe 3.0 only, and only with the bypass on; a later store
+/// that names its policy elsewhere reads as blank. The snapshot is written when
+/// a turn ends, so a switch made mid-turn shows after it.
+fn permission(dir: &Path) -> Option<Permission> {
+    // Typed, because the file runs to megabytes and two short fields are
+    // wanted out of it.
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Runtime {
+        session_metadata: Metadata,
+        subagents: Subagents,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Metadata {
+        agent_name: Option<String>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Subagents {
+        policy_ceiling: Ceiling,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Ceiling {
+        approval_bypass: bool,
+    }
+
+    let (gen_dir, _) = generation(dir)?;
+    let raw = std::fs::read(gen_dir.join("runtime-state.json")).ok()?;
+    let runtime: Runtime = serde_json::from_slice(&raw).ok()?;
+    if runtime.subagents.policy_ceiling.approval_bypass {
+        return Some(Permission::Bypass);
+    }
+    match runtime.session_metadata.agent_name?.as_str() {
+        "ask" => Some(Permission::Ask),
+        "accept-edits" => Some(Permission::AcceptEdits),
+        "auto-approve" => Some(Permission::Bypass),
+        _ => None,
+    }
 }
 
 /// The Python layout's state from its last message: an assistant reply with no
@@ -300,5 +350,36 @@ mod tests {
             Some("core_input")
         );
         assert_eq!(record_type("truncated"), None);
+    }
+
+    #[test]
+    fn a_unified_session_says_how_much_it_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen_dir = dir.path().join("generations/1");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::write(dir.path().join("CURRENT"), r#"{"generation":"1"}"#).unwrap();
+        std::fs::write(gen_dir.join("manifest.json"), "{}").unwrap();
+        let mut session = Discovered::new(Provider::Vibe, "s".into());
+        session.data_file = Some(dir.path().join("meta.json"));
+        let read = |agent: &str, bypass: bool| {
+            std::fs::write(
+                gen_dir.join("runtime-state.json"),
+                format!(
+                    r#"{{"session_metadata":{{"agent_name":{agent}}},
+                        "subagents":{{"policy_ceiling":{{"approval_bypass":{bypass}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            live_state(&session).1
+        };
+        assert_eq!(read("null", true), Some(Permission::Bypass));
+        assert_eq!(read(r#""auto-approve""#, false), Some(Permission::Bypass));
+        assert_eq!(
+            read(r#""accept-edits""#, false),
+            Some(Permission::AcceptEdits)
+        );
+        assert_eq!(read(r#""ask""#, false), Some(Permission::Ask));
+        assert_eq!(read(r#""smart-approve""#, false), None);
+        assert_eq!(read("null", false), None);
     }
 }

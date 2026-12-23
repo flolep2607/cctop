@@ -2038,7 +2038,7 @@ fn launch_offer(sessions: &[Session], agents: &[String]) -> serde_json::Value {
             launch_opts::takes_model(agent).then(|| launch_opts::models_offered(agent, sessions));
         let permissions: Vec<serde_json::Value> = launch_opts::permissions_for(agent)
             .iter()
-            .map(|p| serde_json::json!({ "word": p.word(), "label": p.label_for(agent) }))
+            .map(|p| serde_json::json!({ "word": p.word(), "label": p.label() }))
             .collect();
         let accounts: Vec<&str> = cctop_core::pricing::Provider::parse(agent)
             .map(cctop_core::config::launchable_for)

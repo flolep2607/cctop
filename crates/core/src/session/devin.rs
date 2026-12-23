@@ -58,6 +58,15 @@ pub fn extract(path: &Path) -> SessionData {
 
     let json_content = match std::fs::read_to_string(path) {
         Ok(content) => content,
+        // No transcript is an ordinary session, not a failed read, as long as
+        // the database it was listed from still answers for it.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(found) = extract_from_db(id, &db_for(Some(path))) =>
+        {
+            return found;
+        }
         Err(err) => {
             data.error = Some(format!(
                 "Could not read Devin transcript {}: {err}",
@@ -82,7 +91,7 @@ pub fn extract(path: &Path) -> SessionData {
 
     // Outcomes live in the database, not the transcript: one query maps each
     // call id to the status its update last reported, so a call still running
-    // (no update row) is not mistaken for a failure.
+    // (no update row, or one that says so) is not mistaken for a failure.
     let statuses = tool_statuses(transcript.session_id.get(), &db_for(Some(path)));
 
     // Tokens attributed to each model across the session's steps. One model is
@@ -151,47 +160,11 @@ pub fn extract(path: &Path) -> SessionData {
             let input = call.arguments.value();
             let call_id = call.tool_call_id.get().map(str::to_string);
 
-            let (short, full) = tool_detail(name, &input);
-            push_tool_detail(
-                &mut data.metrics.tool_details,
-                name,
-                short,
-                full,
-                ts.to_string(),
-                call_id.clone(),
-                None,
-            );
-            *data.metrics.tools.entry(name.to_string()).or_insert(0) += 1;
-            data.metrics.tool_count += 1;
-
             let failed = call_id
                 .as_deref()
                 .and_then(|id| statuses.get(id))
-                .is_some_and(|status| status != "completed");
-            data.metrics.tool_errors += u64::from(failed);
-            // The diff an edit made lives in its arguments — ATIF keeps no
-            // structuredPatch — and the report's Changes view is built from
-            // deltas, so it is attached here rather than on display.
-            let delta = matches!(name, "edit" | "write")
-                .then(|| super::extract::edit_delta(&input))
-                .flatten();
-            if let Some(detail) = data
-                .metrics
-                .tool_details
-                .get_mut(name)
-                .and_then(|details| details.last_mut())
-            {
-                detail.failed = failed;
-                if let Some(delta) = delta {
-                    // A failed edit changed nothing, so it adds no lines; its
-                    // diff is still what it tried, which the Tools panel shows.
-                    if !failed {
-                        data.metrics.lines_added += delta.added as u64;
-                        data.metrics.lines_removed += delta.removed as u64;
-                    }
-                    detail.delta = Some(delta);
-                }
-            }
+                .is_some_and(|status| status == "failed");
+            record_call(&mut data, name, &input, ts, call_id, failed);
         }
     }
 
@@ -234,6 +207,140 @@ pub fn extract(path: &Path) -> SessionData {
         .sort_by_key(|b| std::cmp::Reverse(b.tokens.total));
 
     data
+}
+
+/// File one tool call: its detail, the counts, and the lines an edit changed.
+fn record_call(
+    data: &mut SessionData,
+    name: &str,
+    input: &Value,
+    ts: &str,
+    call_id: Option<String>,
+    failed: bool,
+) {
+    let (short, full) = tool_detail(name, input);
+    push_tool_detail(
+        &mut data.metrics.tool_details,
+        name,
+        short,
+        full,
+        ts.to_string(),
+        call_id,
+        None,
+    );
+    *data.metrics.tools.entry(name.to_string()).or_insert(0) += 1;
+    data.metrics.tool_count += 1;
+    data.metrics.tool_errors += u64::from(failed);
+    // The diff an edit made lives in its arguments — ATIF keeps no
+    // structuredPatch — and the report's Changes view is built from
+    // deltas, so it is attached here rather than on display.
+    let delta = matches!(name, "edit" | "write")
+        .then(|| super::extract::edit_delta(input))
+        .flatten();
+    if let Some(detail) = data
+        .metrics
+        .tool_details
+        .get_mut(name)
+        .and_then(|details| details.last_mut())
+    {
+        detail.failed = failed;
+        if let Some(delta) = delta {
+            // A failed edit changed nothing, so it adds no lines; its
+            // diff is still what it tried, which the Tools panel shows.
+            if !failed {
+                data.metrics.lines_added += delta.added as u64;
+                data.metrics.lines_removed += delta.removed as u64;
+            }
+            detail.delta = Some(delta);
+        }
+    }
+}
+
+/// What the database alone says about a session Devin wrote no transcript for:
+/// its tool calls and how each ended. The ledger stamps no times.
+///
+/// ponytail: no tokens. The messages do carry per-request counts, but they do
+/// not add up to the transcript's own totals on the sessions that have both,
+/// so the figure is left blank rather than wrong.
+fn extract_from_db(session_id: &str, db: &Path) -> rusqlite::Result<SessionData> {
+    let mut data = SessionData::default();
+    let db = readonly(db)?;
+    let arguments = call_arguments(session_id, &db).unwrap_or_default();
+    let mut stmt = db.prepare(
+        "SELECT tool_call_id, tool_call_json, tool_call_update_json \
+         FROM tool_call_state WHERE session_id = ?1 ORDER BY ROWID",
+    )?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let parse = |json: Option<String>| -> Value {
+        json.and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default()
+    };
+    for row in rows {
+        let (id, call, update) = row?;
+        let (call, update) = (parse(call), parse(update));
+        let name = tool_name(&update)
+            .or_else(|| tool_name(&call))
+            .or_else(|| call.get("kind").and_then(Value::as_str))
+            .unwrap_or("unknown");
+        // Not "anything but completed": the ledger is written while a call runs.
+        let failed = update.get("status").and_then(Value::as_str) == Some("failed");
+        let input = arguments.get(&id).unwrap_or(&call["rawInput"]);
+        record_call(&mut data, name, input, "", Some(id), failed);
+    }
+    Ok(data)
+}
+
+/// Each tool call's arguments by call id, from the messages that made them.
+///
+/// The ledger's `rawInput` names an edit's file and leaves out its text, and
+/// the `oldText`/`newText` it does keep are whole files, which would count every
+/// untouched line. Nodes repeat calls, so the map also takes each one once.
+fn call_arguments(session_id: &str, db: &Connection) -> rusqlite::Result<HashMap<String, Value>> {
+    let mut stmt = db.prepare(
+        "SELECT chat_message FROM message_nodes \
+         WHERE session_id = ?1 AND instr(chat_message, '\"tool_calls\"')",
+    )?;
+    let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let mut message: Value = serde_json::from_str(&row?).unwrap_or_default();
+        let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for call in calls {
+            if let Some(id) = call.get("id").and_then(Value::as_str).map(str::to_string)
+                && let Some(arguments) = call.get_mut("arguments")
+            {
+                out.insert(id, arguments.take());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The tool a ledger entry names; its ACP `kind` ("search", "execute") is
+/// coarser.
+fn tool_name(entry: &Value) -> Option<&str> {
+    entry
+        .pointer("/_meta/cognition.ai~1inferenceToolName")
+        .and_then(Value::as_str)
+}
+
+/// When what [`extract`] reads last changed: the transcript, or the database
+/// it falls back to, whose commits land in the `-wal` before the file itself.
+pub fn mtime_ms(transcript: &Path) -> u64 {
+    if transcript.exists() {
+        return crate::config::file_mtime_ms(transcript);
+    }
+    let db = db_for(Some(transcript));
+    crate::config::file_mtime_ms(&db)
+        .max(crate::config::file_mtime_ms(&db.with_extension("db-wal")))
 }
 
 /// The name a model's spellings fold into: lowercase, letters and digits only.
@@ -326,11 +433,7 @@ pub fn extract_last_tool(session: &Session) -> String {
         update
             .as_deref()
             .and_then(|j| serde_json::from_str::<Value>(j).ok())
-            .and_then(|v| {
-                v.pointer("/_meta/cognition.ai~1inferenceToolName")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+            .and_then(|v| tool_name(&v).map(str::to_string))
             .or_else(|| {
                 call.as_deref()
                     .and_then(|j| serde_json::from_str::<Value>(j).ok())
@@ -475,7 +578,7 @@ mod tests {
     }
 
     /// The ERR column for Devin is the database's word on each call: a
-    /// `failed` update is an error, a `completed` one is not, and the
+    /// `failed` update is an error, one still running is not, and the
     /// transcript is read from `transcripts/` beside the `sessions.db` that
     /// says so.
     #[test]
@@ -487,7 +590,7 @@ mod tests {
             "CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT, \
              tool_call_json TEXT, tool_call_update_json TEXT);
              INSERT INTO tool_call_state VALUES
-               ('test-session', 'call_1', '{}', '{\"status\":\"completed\"}'),
+               ('test-session', 'call_1', '{}', '{\"status\":\"in_progress\"}'),
                ('test-session', 'call_2', '{}', '{\"status\":\"failed\"}');",
         )
         .unwrap();
@@ -497,6 +600,51 @@ mod tests {
         assert_eq!(data.metrics.tool_errors, 1);
         assert!(data.metrics.tool_details["exec"][0].failed);
         assert!(!data.metrics.tool_details["read"][0].failed);
+    }
+
+    /// A session Devin wrote no transcript for is read from the call ledger. As
+    /// in a real one, the ledger has only an edit's path, and two nodes repeat
+    /// the call that has its text.
+    #[test]
+    fn a_session_without_a_transcript_is_read_from_the_database() {
+        let dir = TempDir::new().unwrap();
+        let db = Connection::open(dir.path().join("sessions.db")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT,
+             tool_call_json TEXT, tool_call_update_json TEXT);
+             CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT,
+             chat_message TEXT);
+             INSERT INTO message_nodes (session_id, chat_message) VALUES
+               ('s', '{"role":"user","content":"hi"}'),
+               ('s', '{"role":"assistant","tool_calls":[{"id":"b","name":"edit","arguments":{"file_path":"/a.rs","old_string":"a","new_string":"b\nc"}}]}'),
+               ('s', '{"role":"assistant","tool_calls":[{"id":"b","name":"edit","arguments":{"file_path":"/a.rs","old_string":"a","new_string":"b\nc"}}]}');
+             INSERT INTO tool_call_state VALUES
+               ('s', 'a', '{"kind":"execute","rawInput":{"command":"ls"}}',
+                '{"status":"failed","_meta":{"cognition.ai/inferenceToolName":"exec"}}'),
+               ('s', 'b', '{"kind":"edit","rawInput":{"file_path":"/a.rs"}}',
+                '{"status":"completed","_meta":{"cognition.ai/inferenceToolName":"edit"}}'),
+               ('s', 'c', '{"kind":"search"}', '{"status":"in_progress"}'),
+               ('other', 'd', '{"kind":"read"}', NULL);"#,
+        )
+        .unwrap();
+        drop(db);
+
+        let transcript = dir.path().join("transcripts").join("s.json");
+        let data = extract(&transcript);
+        assert_eq!(data.error, None);
+        assert_eq!(data.metrics.tool_count, 3);
+        assert_eq!(data.metrics.tool_errors, 1);
+        assert!(data.metrics.tool_details["exec"][0].failed);
+        // Still running, so not failed, and named by its kind.
+        assert!(!data.metrics.tool_details["search"][0].failed);
+        assert_eq!(data.metrics.lines_added, 2);
+        assert_eq!(data.metrics.lines_removed, 1);
+        assert!(data.metrics.tool_details["edit"][0].delta.is_some());
+        // No message has this one, so the ledger's own input stands in.
+        assert_eq!(data.metrics.tool_details["exec"][0].d, "ls");
+        assert_eq!(data.tokens.total, 0);
+        // A file that is not there has no mtime for the caches to follow.
+        assert!(mtime_ms(&transcript) > 0);
     }
 
     /// An edit's arguments are its diff, so the lines column fills from them;

@@ -122,7 +122,14 @@ const FOOTERS: &[Footer] = &[
             &["do you trust the authors of this directory?"],
             &["approve once", "esc cancel"],
         ],
-        working: &[&["esc to interrupt"], &["guide devin while it works"]],
+        // Newer releases take two presses: `esc twice to interrupt`, then `esc
+        // again to interrupt` after the first.
+        working: &[
+            &["esc to interrupt"],
+            &["esc twice to interrupt"],
+            &["esc again to interrupt"],
+            &["guide devin while it works"],
+        ],
     },
     Footer {
         harness: "droid",
@@ -444,6 +451,18 @@ pub fn harness_of(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devin_reads_as_working_by_its_two_press_interrupt_hint() {
+        for hint in ["esc twice to interrupt", "esc again to interrupt"] {
+            let rows = [format!("Thinking ({hint})"), "❭ ".into()];
+            assert_eq!(
+                screen_state("devin", &rows),
+                Some(crate::hook::Signal::Busy),
+                "{hint}"
+            );
+        }
+    }
 
     /// What is shown beside Allow is the whole command, or says it may not be.
     #[test]

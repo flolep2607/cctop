@@ -127,6 +127,17 @@ pub struct Usage {
     pub output_tokens: Lenient<u64>,
     pub cache_creation_input_tokens: Lenient<u64>,
     pub cache_creation: Object<CacheCreation>,
+    /// `fast` when the request ran in fast mode.
+    pub speed: Lenient<String>,
+    /// The model calls behind this one response, when there were several. The
+    /// counts above are the sum of its `message` entries alone: an
+    /// `advisor_message` is another model's work, billed besides.
+    pub iterations: Lenient<Vec<Object<Usage>>>,
+    /// In an entry of `iterations` only: what kind it is, and the model that
+    /// ran it when that was not the message's.
+    #[serde(rename = "type")]
+    pub kind: Lenient<String>,
+    pub model: Lenient<String>,
 }
 
 impl Usage {

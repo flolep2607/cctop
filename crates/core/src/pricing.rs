@@ -60,7 +60,7 @@ static CLAUDE_TABLE: LazyLock<HashMap<&'static str, ClaudePricing>> = LazyLock::
         ("claude-opus-4-7", opus),
         ("claude-opus-4-6", opus),
         ("claude-opus-4-5-20251101", opus),
-        ("claude-sonnet-5", sonnet),
+        ("claude-sonnet-5", claude(2.0, 2.5, 4.0, 0.2, 10.0)),
         ("claude-sonnet-4-6", sonnet),
         ("claude-sonnet-4-5-20250929", sonnet),
         (
@@ -168,6 +168,14 @@ pub struct LitellmEntry {
     /// writes to cache for free. Only the latter may price a write at nothing.
     #[serde(default)]
     pub cache_creation_input_token_cost: Option<f64>,
+    /// The rates of a request whose prompt is over 100K tokens, for a model
+    /// that charges more for one (Claude Haiku 5.5).
+    #[serde(default)]
+    pub input_cost_per_token_above_100k_tokens: Option<f64>,
+    #[serde(default)]
+    pub output_cost_per_token_above_100k_tokens: Option<f64>,
+    #[serde(default)]
+    pub cache_read_input_token_cost_above_100k_tokens: Option<f64>,
     #[serde(default)]
     pub max_input_tokens: Option<u64>,
 }
@@ -238,6 +246,15 @@ fn digest_rates(entries: &HashMap<String, LitellmEntry>) -> u64 {
             // `None` and `Some(0.0)` mean different things to the pricer, so
             // they must digest differently too.
             entry.cache_creation_input_token_cost.unwrap_or(f64::NAN),
+            entry
+                .input_cost_per_token_above_100k_tokens
+                .unwrap_or(f64::NAN),
+            entry
+                .output_cost_per_token_above_100k_tokens
+                .unwrap_or(f64::NAN),
+            entry
+                .cache_read_input_token_cost_above_100k_tokens
+                .unwrap_or(f64::NAN),
         ] {
             mix(&mut hash, &rate.to_bits().to_le_bytes());
         }
@@ -547,21 +564,35 @@ pub fn resolve_generic(model: &str) -> Option<GenericPricing> {
     })
 }
 
-pub fn resolve_claude(model: &str) -> ClaudePricing {
+/// The rates of a Claude request whose prompt — input, cache reads and cache
+/// writes — was `prompt` tokens long.
+pub fn resolve_claude(model: &str, prompt: u64) -> ClaudePricing {
     if let Some(p) = CLAUDE_TABLE.get(model) {
         return *p;
     }
     match litellm_entry(model) {
         Some(e) => {
-            let input = e.input_cost_per_token * 1e6;
+            let rate = |base: f64, long: Option<f64>| {
+                long.filter(|_| prompt > 100_000).unwrap_or(base) * 1e6
+            };
+            let input = rate(
+                e.input_cost_per_token,
+                e.input_cost_per_token_above_100k_tokens,
+            );
             ClaudePricing {
                 input,
                 // LiteLLM omits cache-write rates; Anthropic prices them at
                 // 1.25x (5m) and 2x (1h) of base input.
                 cache_write_5m: input * 1.25,
                 cache_write_1h: input * 2.0,
-                cache_read: e.cache_read_input_token_cost * 1e6,
-                output: e.output_cost_per_token * 1e6,
+                cache_read: rate(
+                    e.cache_read_input_token_cost,
+                    e.cache_read_input_token_cost_above_100k_tokens,
+                ),
+                output: rate(
+                    e.output_cost_per_token,
+                    e.output_cost_per_token_above_100k_tokens,
+                ),
             }
         }
         None => ClaudePricing::default(),
@@ -698,7 +729,9 @@ pub fn is_free(provider: Provider, model: &str) -> bool {
 /// a vendor naming a paid model that way would be misleading its own buyers.
 pub fn named_free(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    lower.ends_with(":free") || lower.ends_with("-free")
+    // ponytail: OpenCode's Big Pickle is free "for a limited time"; drop it when
+    // the offer ends.
+    lower.ends_with(":free") || lower.ends_with("-free") || lower == "big-pickle"
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +930,7 @@ mod tests {
         // A gateway's free tier has no rate to list, so its own name says so.
         assert!(is_free(Provider::OpenCode, "some/model:free"));
         assert!(is_free(Provider::OpenCode, "some/model-free"));
+        assert!(is_free(Provider::OpenCode, "big-pickle"));
         // A model nobody has heard of is missing a price, not free.
         assert_eq!(
             listing(Provider::OpenCode, "no-such-model-anywhere"),
@@ -923,6 +957,17 @@ mod tests {
         assert_ne!(before, digest_rates(&table(&[("gpt-x", 1.0), ("z", 1.0)])));
         // …and renaming one, so rates cannot migrate between models unnoticed.
         assert_ne!(before, digest_rates(&table(&[("gpt-y", 1.0)])));
+        // …and a long-prompt rate alone, which prices requests just the same.
+        let tiers: [fn(&mut LitellmEntry) -> &mut Option<f64>; 3] = [
+            |e| &mut e.input_cost_per_token_above_100k_tokens,
+            |e| &mut e.output_cost_per_token_above_100k_tokens,
+            |e| &mut e.cache_read_input_token_cost_above_100k_tokens,
+        ];
+        for tier in tiers {
+            let mut long = table(&[("gpt-x", 1.0)]);
+            *tier(long.get_mut("gpt-x").unwrap()) = Some(2.0);
+            assert_ne!(before, digest_rates(&long));
+        }
     }
 
     /// `HashMap` iteration order is not the table's identity. Without sorting,
@@ -1028,7 +1073,7 @@ mod tests {
 
     #[test]
     fn builtin_table_hits_before_litellm() {
-        let p = resolve_claude("claude-opus-4-5-20251101");
+        let p = resolve_claude("claude-opus-4-5-20251101", 0);
         assert_eq!(p.input, 5.0);
         assert_eq!(p.output, 25.0);
         assert_eq!(p.cache_write_1h, 10.0);
@@ -1051,9 +1096,35 @@ mod tests {
         }
     }
 
+    /// Sonnet 5's list price is $2/$10, and Haiku 5.5 charges more for a
+    /// request whose prompt is over 100K tokens.
+    #[test]
+    fn sonnet_5_and_the_long_prompt_tier_are_priced_as_published() {
+        let p = resolve_claude("claude-sonnet-5", 0);
+        assert_eq!((p.input, p.output, p.cache_read), (2.0, 10.0, 0.2));
+
+        let _rates = install_test_table(&[(
+            "claude-haiku-5-5",
+            serde_json::json!({
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 5e-7,
+                "cache_read_input_token_cost": 1e-8,
+                "input_cost_per_token_above_100k_tokens": 5e-7,
+                "output_cost_per_token_above_100k_tokens": 2.5e-6,
+                "cache_read_input_token_cost_above_100k_tokens": 5e-8,
+            }),
+        )]);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let short = resolve_claude("claude-haiku-5-5", 100_000);
+        assert!(near(short.input, 0.1) && near(short.output, 0.5));
+        let long = resolve_claude("claude-haiku-5-5", 100_001);
+        assert!(near(long.input, 0.5) && near(long.output, 2.5));
+        assert!(near(long.cache_read, 0.05) && near(long.cache_write_5m, 0.625));
+    }
+
     #[test]
     fn unknown_model_prices_at_zero_not_panic() {
-        let p = resolve_claude("claude-does-not-exist-9");
+        let p = resolve_claude("claude-does-not-exist-9", 0);
         assert_eq!(p.input, 0.0);
         let c = resolve_codex("gpt-nope");
         assert_eq!(c.output, 0.0);

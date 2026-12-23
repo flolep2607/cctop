@@ -58,9 +58,23 @@ export const cctop = cctopV1
 // OpenCode 2: a default export with an `id` and a `setup`
 // ---------------------------------------------------------------------------
 
-// The same four, from the stream. The asking is an API and the tool moments are
-// hooks; both are below.
-const STREAMED = new Set(["session.idle","session.created","session.deleted","session.compacted"])
+// The same four, from the stream, by 2's name for each and the name cctop reads.
+// 2 ends a turn with `session.execution.*` however it ended, and still defines
+// `session.idle` without sending it. It says when a compaction starts and when it
+// is over, where 1 had the one event. One that failed is left out: it ends the
+// turn there and then, and two children racing would leave the row busy whenever
+// the turn's end was not the last to arrive. The asking is an API and the tool
+// moments are hooks; both are below.
+const STREAMED = new Map([
+  ["session.idle", "session.idle"],
+  ["session.execution.succeeded", "session.idle"],
+  ["session.execution.failed", "session.idle"],
+  ["session.execution.interrupted", "session.idle"],
+  ["session.created", "session.created"],
+  ["session.deleted", "session.deleted"],
+  ["session.compaction.started", "session.compacted"],
+  ["session.compaction.ended", "PostCompact"],
+])
 
 // How often to ask the server what is waiting on the user, and how long a
 // session that has said nothing is still worth asking about. A second is the gap
@@ -118,8 +132,16 @@ const setup = async (ctx) => {
             const props = event?.data ?? {}
             const sessionID = props.sessionID ?? props.info?.id
             if (sessionID) seen.set(sessionID, Date.now())
-            const type = event?.type
-            if (!type || !STREAMED.has(type)) continue
+            const type = STREAMED.get(event?.type)
+            if (!type) continue
+            // A compaction the person asked for is the whole turn, and its end is
+            // milliseconds behind this: the same race as a failed one.
+            if (type === "PostCompact" && props.reason === "manual") continue
+            // An ended turn has no prompt up, and the poll finding that out a
+            // moment later would report the answer after the end: busy again,
+            // with nothing coming to correct it. A new set rather than none, so
+            // that a poll already waiting for its answer can tell it was overtaken.
+            if (type === "session.idle") waiting.set(sessionID, new Set())
             report(type, sessionID, event.location?.directory ?? here)
           } catch {
             // A monitor is never worth an exception in somebody else's agent.
@@ -132,9 +154,9 @@ const setup = async (ctx) => {
 
     // What is waiting, which is the one thing the stream does not say. Read
     // rather than inferred, so a permission prompt and an agent's question are
-    // both the fact they are — 2 counts a question as a request whose action is
-    // `question`, so one read covers both — and neither has to be recognised
-    // from a line of text on somebody's screen.
+    // both the fact they are and neither has to be recognised from a line of text
+    // on somebody's screen. They are two lists: a question is a form, and the
+    // permission to ask one is granted by default, so it never waits there.
     //
     // ponytail: a session is known only once it has made a sound, because
     // OpenCode 2 will not list its sessions to a plugin and the stream does not
@@ -166,9 +188,25 @@ const setup = async (ctx) => {
           } catch {
             continue
           }
-          const requests = (Array.isArray(pending) ? pending : []).filter((one) => one?.id)
+          // On its own, so an OpenCode without forms still has its permissions
+          // read.
+          let forms
+          try {
+            forms = await ctx.session?.form?.list?.({ sessionID })
+          } catch {}
+          const requests = [
+            ...(Array.isArray(pending) ? pending : []),
+            ...(Array.isArray(forms) ? forms : []).map((form) => ({
+              id: form?.id,
+              action: "question",
+              message: form?.title,
+            })),
+          ].filter((one) => one?.id)
           const ids = new Set(requests.map((one) => one.id))
           const told = waiting.get(sessionID)
+          // The turn ended, or another poll reported, while this one was asking:
+          // what it read is from before that.
+          if (told !== pending0) continue
           const same = told && told.size === ids.size && [...ids].every((id) => told.has(id))
           if (requests.length && !same) {
             for (const request of requests) {
@@ -176,9 +214,9 @@ const setup = async (ctx) => {
             }
             waiting.set(sessionID, ids)
           } else if (!requests.length && told?.size) {
-            // The prompt was answered. Nothing in OpenCode says so, and without
-            // this the tab keeps asking about a question that is already behind
-            // you until the tool call that follows, or the end of the turn.
+            // The prompt was answered. Without this the tab keeps asking about
+            // a question that is already behind you until the tool call that
+            // follows, or the end of the turn.
             report("permission.replied", sessionID, here)
             waiting.set(sessionID, ids)
           }

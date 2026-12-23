@@ -83,7 +83,8 @@ same set is one key away; `U` clears them.
 
 `R` reopens the selected session in a tab of its own, running the harness's own
 resume command — `claude --resume <id>`, `codex resume <id>`,
-`devin --resume <id>`, `opencode --session <id>`, `pi --session <id>` — in the
+`devin --resume <id>`, `opencode --session <id>`, `pi --session <id>`,
+`gemini --resume <id>` — in the
 directory the session was working in. This is the way into a session cctop did not start: `a` can only
 show the terminal of an agent cctop is already hosting, while resuming starts a
 fresh agent from the transcript and so works for any session in the table,
@@ -93,9 +94,11 @@ The tab is named after the session, not the command that reopened it — `claude
 Improve super cctop` rather than `claude --resume 4ebf1ab4-2ef8-4fb2-a7d5-…`,
 whose only variable part is a uuid nobody reads.
 
-Cursor, Gemini and Windsurf keep their conversations inside an editor and have
-no such command, so `R` says so rather than guessing at a flag; `y` copies their
-transcript path instead. Resuming a session that is *still running* asks first —
+Cursor and Windsurf keep their conversations inside an editor, so `R` says so
+rather than guessing at a flag; `y` copies their transcript path instead.
+Cursor's older `cursor-agent` has a `--resume <chat id>`, which cctop does not
+offer: it has not been checked that a transcript's id is that chat id, or that
+an editor chat can be resumed there. Resuming a session that is *still running* asks first —
 two agents appending to one transcript is not something the harnesses
 coordinate.
 
@@ -145,6 +148,10 @@ The session table is tab 1. `t` opens another: pick an agent — whichever of
 shell, and it starts on a pty cctop owns and draws in the window.
 
 ![A new tab: the agent, its model, permissions and worktree, and the command it will run](assets/frames/launch_options.png)
+
+OpenCode's *bypass all* is its `--auto`, under which anything its configuration
+denies is still denied. OpenCode 2 takes no model on its command line, so the
+line for one is there for OpenCode 1 only.
 
 The launcher says where the agent will start, and `c` makes that line editable:
 type or paste a path, `~` included, `Enter` to take it and `Esc` to keep the one
@@ -541,7 +548,7 @@ dir = "~/src/app"
 harness = "claude"             # claude, codex, devin, opencode or agy
 prompt = "Bump outdated dependencies, run the tests, and stop before committing"
 # account = "work"             # one of this machine's accounts for that harness
-# model = "sonnet"             # claude, codex and opencode take one
+# model = "sonnet"             # claude, codex and OpenCode 1 take one
 # enabled = false              # keep it written down, but off
 ```
 

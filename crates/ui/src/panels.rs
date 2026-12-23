@@ -410,7 +410,10 @@ pub fn info(
         Provider::Codex => format!("codex resume {}", session.session_id),
         Provider::Cursor => "Open from Cursor history".to_string(),
         Provider::Devin => "Open from Devin history".to_string(),
-        Provider::Gemini => "gemini, then /chat resume".to_string(),
+        Provider::Gemini => session.resume_argv().map_or_else(
+            || "gemini, then /chat resume".to_string(),
+            |argv| argv.join(" "),
+        ),
         Provider::OpenCode => format!("opencode --session {}", session.session_id),
         Provider::Pi => format!("pi --session {}", session.session_id),
         Provider::Vibe => format!("vibe --resume {}", session.session_id),
@@ -1980,6 +1983,10 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
                     .map(|p| util::tildify(&p.to_string_lossy()))
                     .unwrap_or_else(|| "unknown".into())
             ))));
+            lines.extend(agent_files(&cctop_core::access::cursor_layout(
+                &session.label_source,
+            )));
+            lines.push(Line::from(dim(cctop_core::access::CURSOR_NOTE)));
         }
         Provider::OpenCode => {
             lines.push(Line::from(Span::styled(
@@ -2005,43 +2012,41 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
                 "── MCP ──".to_string(),
                 theme::title(),
             )));
-            lines.extend(mcp_from_config(&config, "mcp", "user"));
+            for (path, scope) in cctop_core::access::opencode_configs(&session.label_source) {
+                let servers = cctop_core::access::mcp_from_opencode(&path, scope);
+                lines.extend(servers.into_iter().map(mcp_line));
+            }
         }
         Provider::Pi => {
-            lines.push(Line::from(Span::styled(
-                "── Instructions ──".to_string(),
-                theme::title(),
-            )));
-            let global = cctop_core::config::PI_AGENT_DIR.join("AGENTS.md");
-            match file_section(&global, &util::tildify(&global.to_string_lossy()), 30) {
-                Some(block) => lines.extend(block),
-                None => lines.push(missing(format!("{} not found", global.display()))),
-            }
-            if !session.label_source.is_empty() {
-                match file_section(&cwd.join("AGENTS.md"), "./AGENTS.md", 40) {
-                    Some(block) => lines.extend(block),
-                    None => lines.push(missing("./AGENTS.md not found".into())),
+            let (instructions, configs, skills, _) =
+                cctop_core::access::pi_layout(&session.label_source);
+            for (heading, files) in [("Instructions", &instructions), ("Config", &configs)] {
+                lines.push(Line::from(Span::styled(
+                    format!("── {heading} ──"),
+                    theme::title(),
+                )));
+                for (path, _) in files {
+                    let display = util::tildify(&path.to_string_lossy());
+                    match file_section(path, &display, 30) {
+                        Some(block) => lines.extend(block),
+                        None => lines.push(missing(format!("{display} not found"))),
+                    }
                 }
-            }
-            lines.push(Line::from(Span::styled(
-                "── Config ──".to_string(),
-                theme::title(),
-            )));
-            let settings = cctop_core::config::PI_AGENT_DIR.join("settings.json");
-            match file_section(&settings, &util::tildify(&settings.to_string_lossy()), 30) {
-                Some(block) => lines.extend(block),
-                None => lines.push(missing(format!("{} not found", settings.display()))),
             }
             lines.push(Line::from(Span::styled(
                 "── Skills ──".to_string(),
                 theme::title(),
             )));
-            lines.extend(skill_list(&cctop_core::config::PI_AGENT_DIR.join("skills")));
+            lines.extend(skill_dirs(&skills));
             lines.push(Line::from(Span::styled(
                 "── MCP ──".to_string(),
                 theme::title(),
             )));
-            lines.extend(mcp_from_config(&settings, "mcpServers", "user"));
+            lines.extend(
+                cctop_core::access::pi_mcp_servers(&session.label_source)
+                    .into_iter()
+                    .map(mcp_line),
+            );
         }
         Provider::Gemini => {
             lines.push(Line::from(Span::styled(
@@ -2080,7 +2085,7 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
             lines.extend(mcp_from_config(&settings, "mcpServers", "user"));
         }
         Provider::Antigravity => {
-            let gemini = &cctop_core::config::GEMINI_HOME;
+            let gemini = &cctop_core::config::ANTIGRAVITY_GEMINI_DIR;
             let own = &cctop_core::config::ANTIGRAVITY_DIR;
             lines.push(Line::from(Span::styled(
                 "── Instructions ──".to_string(),
@@ -2131,50 +2136,9 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
             }
         }
         Provider::Devin => {
-            let files = cctop_core::access::devin_layout(&session.label_source);
-
-            lines.push(Line::from(Span::styled(
-                "── Instructions ──".to_string(),
-                theme::title(),
+            lines.extend(agent_files(&cctop_core::access::devin_layout(
+                &session.label_source,
             )));
-            for (path, _) in &files.instructions {
-                let display = util::tildify(&path.to_string_lossy());
-                match file_section(path, &display, 30) {
-                    Some(block) => lines.extend(block),
-                    None => lines.push(missing(format!("{display} not found"))),
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                "── Skills ──".to_string(),
-                theme::title(),
-            )));
-            // Devin reads skills from several directories; an absent one is
-            // not worth a line, but with none at all the gap needs saying.
-            let installed: Vec<&PathBuf> = files
-                .skills_dirs
-                .iter()
-                .filter(|dir| dir.is_dir())
-                .collect();
-            if installed.is_empty() {
-                lines.push(missing("No skills installed".into()));
-            }
-            for dir in installed {
-                lines.push(Line::from(dim(format!(
-                    "({})",
-                    util::tildify(&dir.to_string_lossy())
-                ))));
-                lines.extend(skill_list(dir));
-            }
-            lines.push(Line::from(Span::styled(
-                "── MCP ──".to_string(),
-                theme::title(),
-            )));
-            for (path, scope) in &files.mcp_files {
-                lines.extend(mcp_from_json(path, scope));
-            }
-            for (path, scope) in &files.legacy_mcp_files {
-                lines.extend(mcp_from_config(path, "mcpServers", scope));
-            }
         }
         Provider::Vibe => {
             lines.push(Line::from(Span::styled(
@@ -2203,17 +2167,60 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
             lines.extend(skill_list(&cctop_core::config::VIBE_HOME.join("skills")));
         }
         Provider::Windsurf => {
-            // Windsurf's global rules live in the editor's own settings UI, not
-            // in a file cctop can point at; only the workspace rules are on disk.
-            lines.push(Line::from(Span::styled(
-                "── Instructions ──".to_string(),
-                theme::title(),
+            lines.extend(agent_files(&cctop_core::access::windsurf_layout(
+                &session.label_source,
             )));
-            match file_section(&cwd.join(".windsurfrules"), "./.windsurfrules", 40) {
-                Some(block) => lines.extend(block),
-                None => lines.push(missing("./.windsurfrules not found".into())),
-            }
         }
+    }
+    lines
+}
+
+/// The skills of a harness that reads them from several directories. An absent
+/// one is not worth a line, but with none at all the gap needs saying.
+fn skill_dirs(dirs: &[PathBuf]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for dir in dirs.iter().filter(|dir| dir.is_dir()) {
+        lines.push(Line::from(dim(format!(
+            "({})",
+            util::tildify(&dir.to_string_lossy())
+        ))));
+        lines.extend(skill_list(dir));
+    }
+    if lines.is_empty() {
+        lines.push(missing("No skills installed".into()));
+    }
+    lines
+}
+
+/// The instructions, skills and MCP servers of a harness whose files
+/// [`cctop_core::access`] maps.
+fn agent_files(files: &cctop_core::access::AgentFiles) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "── Instructions ──".to_string(),
+        theme::title(),
+    )));
+    for (path, _) in &files.instructions {
+        let display = util::tildify(&path.to_string_lossy());
+        match file_section(path, &display, 30) {
+            Some(block) => lines.extend(block),
+            None => lines.push(missing(format!("{display} not found"))),
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "── Skills ──".to_string(),
+        theme::title(),
+    )));
+    lines.extend(skill_dirs(&files.skills_dirs));
+    lines.push(Line::from(Span::styled(
+        "── MCP ──".to_string(),
+        theme::title(),
+    )));
+    for (path, scope) in &files.mcp_files {
+        lines.extend(mcp_from_json(path, scope));
+    }
+    for (path, scope) in &files.legacy_mcp_files {
+        lines.extend(mcp_from_config(path, "mcpServers", scope));
     }
     lines
 }

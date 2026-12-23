@@ -220,8 +220,9 @@ pub const PERMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs
 /// whole asymmetry. An agent that is thinking, or mid tool call, says something
 /// again within a turn: the next tool starts, the tool comes back, the turn
 /// ends. Silence this long means the event that would have closed it never
-/// arrived — the session was killed, the terminal closed, the turn was
-/// interrupted — and none of those produce an event of their own. Believing the
+/// arrived — the session was killed, the terminal closed, or the turn was
+/// interrupted in an agent with no event for that, as Claude Code had none
+/// before 2.1.335 — and none of those say so themselves. Believing the
 /// stale claim forever is how a session nobody is running goes on being drawn as
 /// busy, and how a tool call that failed goes on being drawn as a held question.
 ///
@@ -641,7 +642,9 @@ pub(super) fn signal_of(event: &str, notification: &str) -> Option<Signal> {
         // credit — and the prompt is the user's again either way. Told apart
         // from `Stop` only in that it is the one Claude Code fires instead,
         // never as well, so a turn that dies this way has no other ending.
-        "Stop" | "StopFailure" | "agent-turn-complete" | "AfterAgent" | "stop"
+        // `Interrupt`, Claude Code's and Codex's, is the third ending: Esc, mid-turn or at a permission
+        // prompt, after which `Stop` does not fire.
+        "Stop" | "StopFailure" | "Interrupt" | "agent-turn-complete" | "AfterAgent" | "stop"
         | "session.idle" => Some(Signal::Idle),
         // Several different facts share this event; which one is in the payload.
         "Notification" => notification_signal(notification),
@@ -693,14 +696,15 @@ pub(super) fn signal_of(event: &str, notification: &str) -> Option<Signal> {
         // OpenCode: the same, from the plugin.
         | "tool.execute.after"
         // Cursor: the same two moments, lower-cased.
-        | "beforeSubmitPrompt" | "subagentStop" => Some(Signal::Busy),
+        | "beforeSubmitPrompt" | "subagentStop"
+        // And its one reported tool call coming back.
+        | "afterShellExecution" => Some(Signal::Busy),
         // A tool call has started, which is the same "working" fact with one
         // more thing known about it: it is the state a permission prompt is
         // held in. See [`Signal::Acting`].
         //
-        // Cursor's shell command is the one tool call it reports, which is
-        // enough for the cue — and the one harness with nothing to close it out,
-        // so there its turn ending is what clears it.
+        // Cursor's shell command is the one tool call cctop asks it to report,
+        // which is enough for the cue; `afterShellExecution` closes it out.
         "PreToolUse" | "BeforeTool" | "beforeShellExecution" | "tool.execute.before" => {
             Some(Signal::Acting)
         }
@@ -735,9 +739,10 @@ pub(super) fn signal_of(event: &str, notification: &str) -> Option<Signal> {
         "PermissionDenied" => Some(Signal::Busy),
         // cctop's own, sent by [`announce_answer`] when the page answered a
         // prompt. Allowed, the tool runs and its own events follow. Denied is
-        // Esc, which ends the turn and sends nothing at all — so without this
-        // the row asked a question that was no longer on screen, and the next
-        // Allow typed a `1` into the composer.
+        // Esc, which ends the turn and, before Claude Code 2.1.335's
+        // `Interrupt`, sends nothing at all — so without this the row asked a
+        // question that was no longer on screen, and the next Allow typed a
+        // `1` into the composer.
         ANSWERED_ALLOW | YOLO_ALLOWED => Some(Signal::Busy),
         ANSWERED_DENY => Some(Signal::Idle),
         // Compaction is the one kind of work worth naming separately: the
@@ -795,6 +800,8 @@ mod tests {
     #[test]
     fn no_two_harnesses_disagree_about_a_shared_event_name() {
         let mut seen: Vec<(&str, Signal)> = Vec::new();
+        assert_eq!(signal_of("afterShellExecution", ""), Some(Signal::Busy));
+        assert!(CURSOR_EVENTS.contains(&"afterShellExecution"));
         for event in CLAUDE_EVENTS
             .iter()
             .chain(GEMINI_EVENTS)
@@ -907,7 +914,12 @@ mod tests {
             Some(Signal::Idle),
             "the turn is over, badly, and the prompt is the user's again"
         );
-        for event in ["PostToolUseFailure", "StopFailure"] {
+        assert_eq!(
+            signal_of("Interrupt", ""),
+            Some(Signal::Idle),
+            "Esc ends the turn, and no Stop follows"
+        );
+        for event in ["PostToolUseFailure", "StopFailure", "Interrupt"] {
             assert!(
                 CLAUDE_EVENTS.contains(&event),
                 "{event} has to be installed to arrive at all"

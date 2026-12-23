@@ -14,7 +14,12 @@ Devin records nowhere, which is the price.
 (`config::DEVIN_CLI_DIR`) — holding `sessions.db` and `transcripts/<id>.json`
 beside it.
 
-`$CHISEL_SESSION_DB` overrides it, and it is the one override that names a
+`$DEVIN_SESSIONS_DIR` moves it. That is Devin's documented name; it promises only
+that the database moves, so if the transcripts stay behind the rows are read
+from the database alone. The experimental `DEVIN_SESSION_STORE=files`, which
+replaces the database, is not read.
+
+`$CHISEL_SESSION_DB` overrides it as well, and it is the one override that names a
 **file** rather than a directory: cctop takes the parent of the database it
 points at as the CLI directory, because the transcript has to sit beside the
 database it belongs to (see `db_for`). Pointing it at a database somewhere else
@@ -41,7 +46,7 @@ The database, opened read-only (`SQLITE_OPEN_READ_ONLY | NO_MUTEX`):
 |---|---|
 | `sessions` | `id`, `working_directory`, `model`, `created_at`, `last_activity_at`, `title`, `hidden`, and `agent_mode` for the permission column |
 | `message_nodes` | `chat_message` (a JSON blob per node: `role`, `tool_calls`) and `metadata` (`num_tokens_preceding`), newest by `row_id` |
-| `tool_call_state` | `tool_call_json` and `tool_call_update_json` per call: the arguments, and the `status` each update reported |
+| `tool_call_state` | `tool_call_json` and `tool_call_update_json` per call: the tool, its input (an edit's is only the path), and the `status` each update reported |
 
 The transcript is one **ATIF-v1.7 JSON document** per session — not JSONL, and
 not a database. `schema_version`, `session_id`, `agent` (with `model_name` and
@@ -58,6 +63,16 @@ and `tool_call_state` records how it ended. `tool_statuses` joins them on
 `tool_call_id`, and a call with no row in it counts as **not** failed rather than
 as unknown — a still-running call is not a failure, and guessing either way would
 put a wrong number in `ERR%`.
+
+**Not every session has a transcript.** On one real machine four of eight had
+none, with hundreds of messages in the database. Such a session is listed as long
+as `message_nodes` has a row for it, and `extract_from_db` counts its tools and
+failures from `tool_call_state`. Changed lines come from the `tool_calls` in
+`message_nodes`, joined on the call id: the ledger's `rawInput` gives an edit's
+path without its text. Its token columns stay empty:
+the messages carry per-request counts, but on sessions with both stores they do
+not add up to the transcript's totals. The conversation view says there is no
+transcript to show.
 
 **The transcript is one document, so nothing can tail it.** Every other JSONL
 harness here answers "what is it doing" by reading the last 64 KB; a single

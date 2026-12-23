@@ -537,6 +537,12 @@ fn read_main(session: &Session, before: Option<usize>, limits: Limits) -> Conver
     let read = match session.provider {
         Provider::Claude => claude_line::for_each(path, |item| sink.claude(item)),
         Provider::Codex => codex_line::for_each(path, |item| sink.codex(item)),
+        Provider::Devin if !path.exists() => {
+            return unsupported(
+                "Devin wrote no transcript for this session — its tool calls come from \
+                 Devin's database, which cctop does not read as a conversation",
+            );
+        }
         Provider::Devin => read_devin(path, &mut sink),
         Provider::OpenCode => read_opencode(path, &session.session_id, &mut sink),
         Provider::Cursor => extract::for_each_jsonl(path, |item| sink.cursor(item)),
@@ -592,11 +598,7 @@ pub fn build_agent(session: &Session, agent: &str, before: Option<usize>) -> Opt
             "this session has no transcript file on this machine",
         ));
     };
-    let Some(path) = crate::session::transcript_files(main)
-        .into_iter()
-        .skip(1)
-        .find(|f| f.file_stem().is_some_and(|stem| stem == agent))
-    else {
+    let Some(path) = crate::session::subagent_transcript(main, agent) else {
         return Some(unsupported("this agent's transcript is not on disk"));
     };
     let mut sink = Sink {
@@ -605,9 +607,10 @@ pub fn build_agent(session: &Session, agent: &str, before: Option<usize>) -> Opt
         sidechains: true,
         ..Sink::default()
     };
-    // Only Claude Code and Cursor list subagents with transcripts of their own.
+    // Only these list subagents with transcripts of their own.
     let read = match session.provider {
         Provider::Cursor => extract::for_each_jsonl(&path, |item| sink.cursor(item)),
+        Provider::Codex => codex_line::for_each(&path, |item| sink.codex(item)),
         _ => claude_line::for_each(&path, |item| sink.claude(item)),
     };
     if let Err(e) = read {

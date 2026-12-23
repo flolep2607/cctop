@@ -2565,7 +2565,7 @@ mod tests {
             dir: "/srv/my project/api".into(),
             options: crate::launch_opts::Options {
                 model: Some("anthropic/claude-sonnet-4".into()),
-                permissions: crate::launch_opts::Permissions::Ask,
+                permissions: crate::launch_opts::Permissions::Default,
             },
             account: None,
         };
@@ -2609,7 +2609,7 @@ mod tests {
             NewAgent {
                 options: crate::launch_opts::Options {
                     model: Some("--dangerously-skip-permissions".into()),
-                    permissions: crate::launch_opts::Permissions::Ask,
+                    permissions: crate::launch_opts::Permissions::Default,
                 },
                 ..spec("claude", "~")
             },
@@ -2655,7 +2655,7 @@ mod tests {
             NewAgent {
                 options: crate::launch_opts::Options {
                     model: Some("opus".into()),
-                    permissions: crate::launch_opts::Permissions::Ask,
+                    permissions: crate::launch_opts::Permissions::Default,
                 },
                 ..shell.clone()
             },

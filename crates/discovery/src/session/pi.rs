@@ -7,7 +7,9 @@ use crate::{Provider, paths};
 /// Discover every persisted Pi session, including custom session roots.
 pub fn list() -> Vec<Discovered> {
     let mut sessions = Vec::new();
-    let paths: Vec<_> = paths::pi_sessions_roots()
+    // A set, because one root may hold another: `sessionDir` is anywhere the
+    // person likes, and a file listed twice is money counted twice.
+    let paths: std::collections::BTreeSet<_> = paths::pi_sessions_roots()
         .iter()
         .flat_map(|root| paths::rglob(root, ".jsonl"))
         .collect();

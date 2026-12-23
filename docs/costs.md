@@ -92,14 +92,15 @@ percentages.
 `ANTIGRAVITY_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_HOME`, `GEMINI_DIR`,
 `OPENCODE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`,
 `VIBE_HOME` and `WINDSURF_USER_DIR` are honoured, along with `OPENCODE_CONFIG_DIR` for the
-plugin `--install-hooks` writes. `CHISEL_SESSION_DB` moves Devin's, and is the
-only one that names a **file** rather than a directory: cctop takes the parent
+plugin `--install-hooks` writes. `GEMINI_CLI_HOME` is too, as the parent of
+`.gemini`. `DEVIN_SESSIONS_DIR` moves Devin's, as does the older
+`CHISEL_SESSION_DB`, which is the only one that names a **file** rather than a directory: cctop takes the parent
 of the database it points at, because the transcript has to sit beside it.
 Caches live in `~/.cache/cctop/`.
 
 Gemini and Windsurf sessions are read from disk but not matched to a running
-process: neither takes a session id on its command line, so there is nothing to
-tie a PID to a transcript. Their rows always read as stopped, and the CPU and
+process: neither normally has a session id on its command line, so there is
+nothing to tie a PID to a transcript. Their rows always read as stopped, and the CPU and
 memory columns stay blank rather than showing another session's figures.
 
 The left status dot is green while an agent is working, amber after its latest

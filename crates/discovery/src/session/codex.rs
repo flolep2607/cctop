@@ -2,10 +2,10 @@
 //! session. Reading the turns stays in cctop-core's `session::codex`.
 
 use super::codex_line::Line;
-use super::{Discovered, last_entry_ms, scan_first_lines};
+use super::{Discovered, last_entry_ms, scan_first_lines, transcript_files};
 use crate::time::parse_ts;
 use crate::{Provider, paths};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -15,7 +15,19 @@ pub struct StaticParts {
     pub started_at: String,
     pub model: String,
     pub cwd: String,
+    /// The session that spawned this one, for a subagent's rollout.
+    pub parent: Option<String>,
+    pub agent_nickname: String,
+    /// Where the agent sits under its parent: `/root/<task name>`.
+    pub agent_path: String,
 }
+
+/// Parent id -> the rollouts that named it, filled in as heads are read.
+///
+/// Nothing in a parent's own rollout or in the tree says which files are its
+/// subagents'; only their heads do, and the walk reads every head anyway.
+static SUBAGENTS: LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static STATIC_CACHE: LazyLock<Mutex<HashMap<PathBuf, StaticParts>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -28,13 +40,12 @@ pub fn collect_static(path: &Path) -> StaticParts {
     }
 
     let mut parts = StaticParts::default();
-    if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string())
-        && let Some(uuid) = paths::trailing_uuid(&stem)
-    {
+    if let Some(uuid) = rollout_id(path) {
         parts.session_id = uuid.to_string();
     }
 
     let mut done = false;
+    let mut first_meta = true;
     scan_first_lines(path, 50, |bytes| {
         if done {
             return true;
@@ -46,6 +57,14 @@ pub fn collect_static(path: &Path) -> StaticParts {
         match item.kind.get() {
             Some("session_meta") => {
                 if let Some(p) = payload {
+                    // The first only, here too: a subagent's second is its
+                    // parent's.
+                    if std::mem::take(&mut first_meta) {
+                        let owned = |s: Option<&str>| s.unwrap_or_default().to_string();
+                        parts.parent = p.parent_thread_id.get().map(str::to_string);
+                        parts.agent_nickname = owned(p.agent_nickname.get());
+                        parts.agent_path = owned(p.agent_path.get());
+                    }
                     // A forked rollout carries a second session_meta naming the
                     // original session it was forked from. The filename UUID (or
                     // the first session_meta) is this file's own identity; later
@@ -81,12 +100,72 @@ pub fn collect_static(path: &Path) -> StaticParts {
         true
     });
 
+    // Not before its metadata is written: a head kept too early would leave a
+    // new subagent a row of its own for as long as this process runs.
     if !parts.session_id.is_empty()
+        && !first_meta
         && let Ok(mut cache) = STATIC_CACHE.lock()
+        && cache.insert(path.to_path_buf(), parts.clone()).is_none()
+        && let Some(parent) = &parts.parent
+        && let Ok(mut subagents) = SUBAGENTS.lock()
     {
-        cache.insert(path.to_path_buf(), parts.clone());
+        subagents
+            .entry(parent.clone())
+            .or_default()
+            .push(path.to_path_buf());
     }
     parts
+}
+
+/// The session id a rollout's name carries.
+fn rollout_id(path: &Path) -> Option<&str> {
+    paths::trailing_uuid(path.file_stem()?.to_str()?)
+}
+
+/// The rollouts of every subagent under `main`, and of theirs, among the ones
+/// whose heads have been read — which a walk does before anything asks. Empty
+/// for any other harness's transcript.
+pub fn subagent_rollouts(main: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let (Some(id), Ok(index)) = (rollout_id(main), SUBAGENTS.lock()) else {
+        return files;
+    };
+    // Each id once: a rollout moved to the archive is known by both paths, and
+    // nothing promises the links make a tree.
+    let mut ids = vec![id.to_string()];
+    let mut at = 0;
+    while let Some(children) = ids.get(at).map(|id| index.get(id)) {
+        for file in children.into_iter().flatten() {
+            if let Some(id) = rollout_id(file)
+                && !ids.iter().any(|seen| seen == id)
+                && file.is_file()
+            {
+                ids.push(id.to_string());
+                files.push(file.clone());
+            }
+        }
+        at += 1;
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files
+}
+
+/// `files` without the subagents whose parent is among them. Those are folded
+/// into the parent's row ([`subagent_rollouts`]); one whose parent is gone
+/// keeps a row of its own, or its spend would be nowhere.
+pub fn without_subagents(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let present: HashSet<String> = files
+        .iter()
+        .filter_map(|f| rollout_id(f).map(str::to_string))
+        .collect();
+    let own_row = |file: &PathBuf| {
+        let parent = collect_static(file).parent;
+        match (rollout_id(file), parent) {
+            (Some(id), Some(parent)) => parent == id || !present.contains(&parent),
+            _ => true,
+        }
+    };
+    files.into_iter().filter(own_row).collect()
 }
 
 /// When a rollout line is a turn — a message, a tool call or its output, the
@@ -107,7 +186,7 @@ pub fn turn_ms(bytes: &[u8]) -> Option<i64> {
     parse_ts(item.timestamp.get()?).map(|d| d.timestamp_millis())
 }
 
-/// Every rollout file, newest first.
+/// Every rollout file, newest first, subagents' included.
 pub fn rollouts() -> Vec<PathBuf> {
     let mut files: Vec<_> = paths::codex_sessions_roots()
         .iter()
@@ -124,11 +203,20 @@ pub fn rollouts() -> Vec<PathBuf> {
 /// The session one rollout holds.
 pub fn discover(path: PathBuf) -> Discovered {
     let statics = collect_static(&path);
-    let mtime = paths::file_mtime_ms(&path) as i64;
+    // A subagent writes to its own rollout while its parent's stands still.
+    let files = transcript_files(&path);
+    let mtime = files
+        .iter()
+        .map(|f| paths::file_mtime_ms(f))
+        .max()
+        .unwrap_or(0) as i64;
     let touched_at = chrono::DateTime::from_timestamp_millis(mtime)
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| statics.started_at.clone());
-    let last_active = last_entry_ms(&path, turn_ms)
+    let last_active = files
+        .iter()
+        .filter_map(|f| last_entry_ms(f, turn_ms))
+        .max()
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| touched_at.clone());
@@ -145,5 +233,66 @@ pub fn discover(path: PathBuf) -> Discovered {
 
 /// All Codex rollout sessions, newest file first.
 pub fn list() -> Vec<Discovered> {
-    rollouts().into_iter().map(discover).collect()
+    without_subagents(rollouts())
+        .into_iter()
+        .map(discover)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PARENT: &str = "0a000000-0000-4000-8000-000000000001";
+    const CHILD: &str = "0a000000-0000-4000-8000-000000000002";
+    const GRANDCHILD: &str = "0a000000-0000-4000-8000-000000000003";
+    const ORPHAN: &str = "0a000000-0000-4000-8000-000000000004";
+
+    /// A subagent's rollout opens with its own metadata, naming its parent,
+    /// and then its parent's, which names nobody. Both generations fold into
+    /// the session; one whose parent is gone stays a row.
+    #[test]
+    fn subagents_are_folded_under_a_parent_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |id: &str, parent: Option<&str>| {
+            let path = dir
+                .path()
+                .join(format!("rollout-2026-08-20T03-18-17-{id}.jsonl"));
+            let mut text = String::new();
+            if let Some(parent) = parent {
+                let meta = serde_json::json!({"type": "session_meta", "payload": {
+                    "id": id, "cwd": "/w", "parent_thread_id": parent, "agent_nickname": "Hume",
+                }});
+                text = format!("{meta}\n");
+            }
+            let meta = serde_json::json!({"type": "session_meta", "payload": {
+                "id": PARENT, "cwd": "/w",
+            }});
+            std::fs::write(&path, format!("{text}{meta}\n")).unwrap();
+            path
+        };
+        let parent = write(PARENT, None);
+        // Read once while its first line was still to come.
+        let child = dir
+            .path()
+            .join(format!("rollout-2026-08-20T03-18-17-{CHILD}.jsonl"));
+        std::fs::write(&child, "").unwrap();
+        assert_eq!(collect_static(&child).parent, None);
+        assert_eq!(write(CHILD, Some(PARENT)), child);
+        let grandchild = write(GRANDCHILD, Some(CHILD));
+        let orphan = write(ORPHAN, Some("0a000000-0000-4000-8000-000000000009"));
+
+        let files = vec![
+            orphan.clone(),
+            grandchild.clone(),
+            child.clone(),
+            parent.clone(),
+        ];
+        assert_eq!(without_subagents(files), [orphan, parent.clone()]);
+        assert_eq!(
+            transcript_files(&parent),
+            [parent.clone(), child.clone(), grandchild]
+        );
+        assert_eq!(collect_static(&child).agent_nickname, "Hume");
+    }
 }

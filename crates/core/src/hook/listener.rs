@@ -536,15 +536,22 @@ mod tests {
             ("default", Permission::Ask),
             ("ask", Permission::Ask),
             ("acceptEdits", Permission::AcceptEdits),
-            ("auto", Permission::AcceptEdits),
+            ("auto", Permission::Auto),
+            ("dontAsk", Permission::DontAsk),
             ("plan", Permission::Plan),
             ("bypassPermissions", Permission::Bypass),
         ] {
             assert_eq!(Permission::parse(word), Some(mode), "{word}");
         }
-        // The modes that do ask must never read as unrestricted — this is the
-        // whole reason the column is worth drawing.
-        for quiet in [Permission::Ask, Permission::AcceptEdits, Permission::Plan] {
+        // Only bypassing every check reads as unrestricted — this is the whole
+        // reason the column is worth drawing.
+        for quiet in [
+            Permission::Ask,
+            Permission::AcceptEdits,
+            Permission::Plan,
+            Permission::Auto,
+            Permission::DontAsk,
+        ] {
             assert!(!quiet.is_unrestricted(), "{quiet:?}");
         }
 

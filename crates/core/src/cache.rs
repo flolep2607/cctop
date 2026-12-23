@@ -144,7 +144,8 @@ fn disk_id(session: &Session, file: &Path) -> Option<DiskId> {
 /// rather than raw tokens, so a refreshed rate table has to invalidate them just
 /// as an appended transcript does.
 ///
-/// For Claude and Cursor sessions it also folds in the newest subagent mtime.
+/// For a session with subagents it also folds in how many there are and the
+/// newest of their mtimes.
 /// The parent's own mtime doesn't move while a subagent streams into its own
 /// file, and neither does the `subagents/` directory mtime, which only changes
 /// when files are added or removed.
@@ -157,10 +158,11 @@ fn cache_key(path: &Path) -> Option<DiskId> {
         crate::pricing::pricing_epoch()
     );
     let sub_dir = crate::session::subagents_dir(path);
-    if sub_dir.is_dir() {
+    let files = crate::session::transcript_files(path);
+    if sub_dir.is_dir() || files.len() > 1 {
         // Every transcript a session has, workflow agents included, and every
         // directory one could be removed from — a run's as well as the top's.
-        let newest = crate::session::transcript_files(path)[1..]
+        let newest = files[1..]
             .iter()
             .map(|f| config::file_mtime_ms(f))
             .chain(std::iter::once(config::file_mtime_ms(&sub_dir)))
@@ -171,7 +173,7 @@ fn cache_key(path: &Path) -> Option<DiskId> {
             )
             .max()
             .unwrap_or(0);
-        stamp.push_str(&format!("|{newest}"));
+        stamp.push_str(&format!("|{newest}|{}", files.len()));
     }
     Some(DiskId {
         origin: path.display().to_string(),

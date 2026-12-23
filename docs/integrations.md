@@ -30,8 +30,8 @@ One install covers six agents, each asked in its own dialect:
 |---|---|---|
 | **Claude Code** | `~/.claude/settings.json`, or `<project>/.claude/` | every event it raises but one — thirty of them, from `SessionStart` to `SessionEnd`. The exception is `WorktreeCreate`; see below |
 | **Gemini CLI** | `~/.gemini/settings.json`, or `<project>/.gemini/` | eight — `BeforeAgent`, `AfterAgent`, `BeforeTool`, `AfterTool`, `Notification`, `SessionStart`, `SessionEnd`, `PreCompress` |
-| **Cursor** | `~/.cursor/hooks.json`, or `<project>/.cursor/` | seven — `stop`, `beforeSubmitPrompt`, `beforeShellExecution`, `sessionStart`, `sessionEnd`, `preCompact`, `subagentStop` |
-| **Codex** | `~/.codex/hooks.json`, or `<project>/.codex/`, and `~/.codex/config.toml` | ten hooks — `Stop`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStop` — and `notify = ["cctop", "hook", "codex"]` |
+| **Cursor** | `~/.cursor/hooks.json`, or `<project>/.cursor/` | eight — `stop`, `beforeSubmitPrompt`, `beforeShellExecution`, `afterShellExecution`, `sessionStart`, `sessionEnd`, `preCompact`, `subagentStop` |
+| **Codex** | `~/.codex/hooks.json`, or `<project>/.codex/`, and `~/.codex/config.toml` | twelve hooks — `Stop`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStart`, `SubagentStop`, `Interrupt` — and `notify = ["cctop", "hook", "codex"]` |
 | **OpenCode** | `~/.config/opencode/plugins/cctop.ts`, or `<project>/.opencode/` | a plugin, since OpenCode extends by code rather than by command — written for whichever OpenCode is installed, see below |
 | **Antigravity CLI** | `~/.gemini/config/hooks.json`, or `<project>/.agents/` | one named hook, `cctop`, with five events — `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`; your own named hooks beside it are left alone |
 
@@ -208,12 +208,16 @@ else, since the second event says exactly what the first did. The same goes for
 Codex once its hooks are trusted: `Stop` and `notify` both report the end of a
 turn, and applying the same fact twice changes nothing.
 
+Grok Build, Cursor's `grok` terminal agent, can also run the hooks in a project's copies of both
+files. cctop does not read grok sessions, so it ignores what they report.
+
 A state cctop was told about is believed until the agent says otherwise, with
 one exception: "I am working" has a shelf life of fifteen minutes. An agent
 mid-turn says something again well inside that — the next tool starts, the tool
 comes back, the turn ends — so silence that long means the event that would
-have closed it never came, which is what a killed session, a closed terminal
-and an interrupted turn all look like. "I am waiting on you" never expires,
+have closed it never came, which is what a killed session and a closed terminal
+look like, and an interrupted turn in an agent that does not report one (Claude
+Code does, from 2.1.335, and so does Codex). "I am waiting on you" never expires,
 because nothing else was going to say it again and you may be away for the
 afternoon.
 
@@ -443,6 +447,12 @@ install: Claude through `--mcp-config`, Codex through `-c mcp_servers.cctop.*`,
 OpenCode through `OPENCODE_CONFIG_CONTENT`. Each adds to the servers you have
 configured rather than replacing them. `--install-mcp` is still how an agent
 you start yourself gets it.
+
+OpenCode 2 is also started `--standalone`. Its clients otherwise share one
+background server that owns the configuration, so a tab's settings would be
+ignored, or kept for every session after it. The cost is a server per tab, and
+that a browser or phone paired with the shared one does not see the tab live.
+`mcp_launch = false` puts it back on the shared server.
 
 ```toml
 [settings]

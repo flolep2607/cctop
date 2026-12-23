@@ -41,8 +41,15 @@ const NAMES: [&str; 2] = ["opencode", "opencode-cli"];
 /// for it on every frame.
 static API: LazyLock<Api> = LazyLock::new(detect);
 
-/// The API of the installed OpenCode.
+/// The API of the installed OpenCode. A test is told 1, whatever this machine
+/// has, unless it set `tests::INSTALLED`.
 pub fn api() -> Api {
+    if crate::under_test() {
+        #[cfg(test)]
+        return tests::INSTALLED.get();
+        #[cfg(not(test))]
+        return Api::V1;
+    }
     *API
 }
 
@@ -171,8 +178,50 @@ const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 ///
 /// With `nudge`, the path of a file asking it to publish its plan with
 /// `set_plan` is added to its `instructions`, after any of the person's own.
+///
+/// `None` too for an OpenCode 2 that will not have a server of its own, for the
+/// reason [`own_server`] gives.
 pub fn mcp_env(argv: &[String], exe: &str, nudge: Option<&str>) -> Option<(String, String)> {
-    mcp_env_from(argv, exe, nudge, &|key| std::env::var(key).ok())
+    let out = mcp_env_from(argv, exe, nudge, &|key| std::env::var(key).ok())?;
+    let private = own_server(argv).iter().any(|a| a == "--standalone");
+    (private || api() == Api::V1).then_some(out)
+}
+
+/// `argv` with `--standalone`, when it starts OpenCode 2's full client on the
+/// server every OpenCode of this user shares.
+///
+/// That server owns the configuration and runs the tools, and it has the
+/// environment of whichever client started it. So inline config handed to a tab
+/// is ignored when a server is already up, and when the tab brings it up, every
+/// later session on the machine inherits that config and that tab's
+/// `CCTOP_TAB`, which is how `spawn_agent` names its caller. A server of the
+/// tab's own keeps both where they belong.
+///
+/// Left alone when the argv picks a server itself, or names a subcommand or a
+/// directory, which cctop does not pass.
+pub fn own_server(argv: &[String]) -> Vec<String> {
+    // As in [`launch_env`]: the version is asked only for an OpenCode.
+    match crate::config::without_launch_prefix(argv).first() {
+        Some(word) if is_opencode(word) => own_server_for(api(), argv),
+        _ => argv.to_vec(),
+    }
+}
+
+/// [`own_server`] for a known [`Api`].
+fn own_server_for(api: Api, argv: &[String]) -> Vec<String> {
+    let mut out = argv.to_vec();
+    let [word, args @ ..] = crate::config::without_launch_prefix(argv) else {
+        return out;
+    };
+    let chosen = |a: &String| a == "--standalone" || a == "--server" || a.starts_with("--server=");
+    if api == Api::V2
+        && is_opencode(word)
+        && args.first().is_none_or(|a| a.starts_with('-'))
+        && !args.iter().any(chosen)
+    {
+        out.insert(argv.len() - args.len(), "--standalone".into());
+    }
+    out
 }
 
 /// [`mcp_env`] with the environment handed in, for the reason
@@ -223,6 +272,33 @@ const TABS_OFF: &str = r#"{"tabs":{"mode":"off"}}"#;
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// The OpenCode [`api`] finds on this test's thread.
+        pub(super) static INSTALLED: std::cell::Cell<Api> = const { std::cell::Cell::new(Api::V1) };
+    }
+
+    /// The flag and the inline config go together: config on the server every
+    /// session shares would hand them all this tab's `CCTOP_TAB`.
+    #[test]
+    fn an_opencode_two_is_configured_only_on_a_server_of_its_own() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let launched = |a: &[&str]| {
+            let argv = argv(a);
+            (
+                crate::rmux::launch_argv_with(&argv, Some("/bin/cctop"), false),
+                mcp_env(&argv, "/bin/cctop", None).is_some(),
+            )
+        };
+        let (tab, run) = (&["opencode"][..], &["opencode", "run", "hi"][..]);
+        assert_eq!(launched(tab), (argv(tab), true));
+        assert_eq!(launched(run), (argv(run), true));
+        INSTALLED.set(Api::V2);
+        let own = argv(&["opencode", "--standalone"]);
+        assert_eq!(launched(tab), (own, true));
+        assert_eq!(launched(run), (argv(run), false));
+        INSTALLED.set(Api::V1);
+    }
+
     /// cctop's server is added beside the person's own inline servers, and
     /// only for OpenCode.
     #[test]
@@ -253,6 +329,34 @@ mod tests {
             value["instructions"],
             serde_json::json!(["MINE.md", "/data/plan-nudge.md"])
         );
+    }
+
+    #[test]
+    fn a_tab_gets_a_server_of_its_own_unless_it_chose_one() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = |a: &[&str]| own_server_for(Api::V2, &argv(a));
+        assert_eq!(on(&["opencode"]), ["opencode", "--standalone"]);
+        assert_eq!(
+            on(&["env", "A=b", "opencode", "--session", "ses_1"]),
+            [
+                "env",
+                "A=b",
+                "opencode",
+                "--standalone",
+                "--session",
+                "ses_1"
+            ]
+        );
+        for theirs in [
+            &["opencode", "--standalone"][..],
+            &["opencode", "--prompt", "x", "--server=http://h"],
+            &["opencode", "run", "hi"],
+            &["claude"],
+        ] {
+            assert_eq!(on(theirs), theirs);
+        }
+        // 1 has no such flag, and no such server.
+        assert_eq!(own_server_for(Api::V1, &argv(&["opencode"])), ["opencode"]);
     }
 
     #[test]

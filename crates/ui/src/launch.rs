@@ -413,6 +413,9 @@ impl App {
             self.set_status("Nothing to resume — no transcript claims this process");
             return;
         }
+        if let Some(why) = session.archived_refusal() {
+            return self.set_status(format!("Not resumed: {why}"));
+        }
         let Some(argv) = session.resume_argv() else {
             self.set_status(format!(
                 "{} sessions cannot be resumed from a shell",

@@ -77,6 +77,10 @@ pub enum Permission {
     AcceptEdits,
     /// Reading and planning only — it cannot act at all yet.
     Plan,
+    /// Runs commands without asking, each one checked by a model first.
+    Auto,
+    /// Never asks: what is not already allowed is refused.
+    DontAsk,
     /// Asks about nothing. `--dangerously-skip-permissions`.
     Bypass,
 }
@@ -93,9 +97,11 @@ impl Permission {
     pub fn parse(word: &str) -> Option<Permission> {
         match word {
             "default" | "ask" => Some(Permission::Ask),
-            "acceptEdits" | "auto" | "edits" => Some(Permission::AcceptEdits),
+            "acceptEdits" | "edits" => Some(Permission::AcceptEdits),
             "plan" => Some(Permission::Plan),
-            "bypassPermissions" | "dontAsk" | "BYPASS" => Some(Permission::Bypass),
+            "auto" => Some(Permission::Auto),
+            "dontAsk" | "deny" => Some(Permission::DontAsk),
+            "bypassPermissions" | "BYPASS" => Some(Permission::Bypass),
             _ => None,
         }
     }
@@ -106,6 +112,8 @@ impl Permission {
             Permission::Ask => "ask",
             Permission::AcceptEdits => "edits",
             Permission::Plan => "plan",
+            Permission::Auto => "auto",
+            Permission::DontAsk => "deny",
             Permission::Bypass => "BYPASS",
         }
     }
@@ -129,6 +137,8 @@ mod tests {
             Permission::Ask,
             Permission::AcceptEdits,
             Permission::Plan,
+            Permission::Auto,
+            Permission::DontAsk,
             Permission::Bypass,
         ] {
             assert_eq!(Permission::parse(p.label()), Some(p), "{p:?}");

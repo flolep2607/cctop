@@ -632,6 +632,16 @@ impl Session {
         }
     }
 
+    /// Whether this row already accounts for the transcript at `path`: its own,
+    /// or that of a subagent listed under it, which never gets a row.
+    pub fn accounts_for(&self, path: &std::path::Path) -> bool {
+        self.data_file.as_deref() == Some(path)
+            || self
+                .subagents
+                .iter()
+                .any(|sa| is_named_after(path, &sa.agent_id))
+    }
+
     /// A session standing in for subagent `agent_id`, pointed at its own
     /// transcript.
     ///
@@ -665,12 +675,10 @@ impl Session {
         if self.remote.is_none() {
             // Found among the session's transcripts rather than rebuilt from
             // the id: a workflow's agents sit a run directory further down.
-            stand_in.data_file = self.data_file.as_ref().and_then(|f| {
-                transcript_files(f)
-                    .into_iter()
-                    .skip(1)
-                    .find(|t| t.file_stem().is_some_and(|s| *s == *sub.agent_id))
-            });
+            stand_in.data_file = self
+                .data_file
+                .as_ref()
+                .and_then(|f| subagent_transcript(f, &sub.agent_id));
         }
         // Its own mtime, so the panels refresh while the subagent is working
         // and not merely when its parent writes something. A remote row's file
@@ -728,13 +736,33 @@ impl Session {
         self.session_id.starts_with("_pid_")
     }
 
+    /// Why this session cannot be resumed as it stands, when Codex has it
+    /// archived: `codex resume` refuses one, naming the command that restores
+    /// it, and would do so in a tab that closes at once.
+    pub fn archived_refusal(&self) -> Option<String> {
+        let archived = self.provider == Provider::Codex
+            && self
+                .data_file
+                .as_ref()
+                .is_some_and(|f| f.iter().any(|part| part == crate::config::CODEX_ARCHIVE));
+        archived.then(|| {
+            format!(
+                "archived in Codex — run `codex unarchive {}` first",
+                self.session_id
+            )
+        })
+    }
+
     /// The command that reopens this session in a terminal, if its provider
     /// has one.
     ///
-    /// `None` is a real answer, not a gap to be filled in later: Cursor, Gemini
-    /// and Windsurf keep their conversations inside an editor or a UI of their
-    /// own, and there is no CLI invocation that picks one back up. Callers show
-    /// the transcript's path for those instead of guessing at a flag.
+    /// `None` is a real answer: Windsurf keeps its conversations inside an
+    /// editor, with no CLI invocation that picks one back up. Callers show the
+    /// transcript's path instead of guessing at a flag.
+    ///
+    /// Cursor's older `cursor-agent` does take `--resume <chat id>`. It is not
+    /// offered because nobody has checked that a transcript's id is that chat
+    /// id, or that the command opens a chat started in the editor.
     pub fn resume_argv(&self) -> Option<Vec<String>> {
         // A `_pid_` id names a process, not a conversation — proc::collect
         // mints it precisely because no transcript claimed the agent — so
@@ -742,6 +770,8 @@ impl Session {
         if self.process_only() {
             return None;
         }
+        // Gemini resumes by the id inside the chat, not by the row's.
+        let gemini_id;
         let argv = match self.provider {
             Provider::Claude => vec!["claude", "--resume", &self.session_id],
             Provider::Codex => vec!["codex", "resume", &self.session_id],
@@ -750,7 +780,14 @@ impl Session {
             Provider::Pi => vec!["pi", "--session", &self.session_id],
             Provider::Vibe => vec!["vibe", "--resume", &self.session_id],
             Provider::Antigravity => vec!["agy", "--conversation", &self.session_id],
-            Provider::Cursor | Provider::Gemini | Provider::Windsurf => {
+            Provider::Gemini => {
+                // It looks only in the history of the project it is run from,
+                // and older chats do not say which project that was.
+                self.work_dir()?;
+                gemini_id = gemini::chat_id(self.data_file.as_deref()?)?;
+                vec!["gemini", "--resume", &gemini_id]
+            }
+            Provider::Cursor | Provider::Windsurf => {
                 return None;
             }
         };
@@ -1130,7 +1167,7 @@ mod tests {
         assert_eq!(theirs[0].last_active, "2026-09-02T12:00:00Z");
     }
 
-    /// Each harness spells resuming differently, and the three that cannot be
+    /// Each harness spells resuming differently, and the ones that cannot be
     /// resumed from a shell must say so rather than producing a command that
     /// looks plausible and does nothing.
     #[test]
@@ -1160,9 +1197,49 @@ mod tests {
             argv(Provider::Antigravity),
             Some(vec!["agy".into(), "--conversation".into(), "sid".into()])
         );
-        for provider in [Provider::Cursor, Provider::Gemini, Provider::Windsurf] {
+        for provider in [Provider::Cursor, Provider::Windsurf] {
             assert_eq!(argv(provider), None, "{provider:?} has no resume command");
         }
+        // Gemini's id is in the chat, whose file name is what the row goes by.
+        assert_eq!(argv(Provider::Gemini), None);
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            r#"{"sessionId":"79709c93-aaaa","projectHash":"x"}"#,
+            "{\n  \"sessionId\": \"79709c93-aaaa\",\n  \"messages\": []\n}",
+        ] {
+            let chat = dir.path().join("session-2026-05-14T17-34-79709c93.jsonl");
+            std::fs::write(&chat, body).unwrap();
+            let mut gemini = Session::new(Provider::Gemini, "session-x".into());
+            gemini.data_file = Some(chat);
+            assert_eq!(gemini.resume_argv(), None, "no project to run it in");
+            gemini.label_source = dir.path().to_string_lossy().into_owned();
+            assert_eq!(
+                gemini.resume_argv(),
+                Some(vec![
+                    "gemini".into(),
+                    "--resume".into(),
+                    "79709c93-aaaa".into()
+                ])
+            );
+        }
+        let chat = dir.path().join("odd.jsonl");
+        std::fs::write(&chat, r#"{"sessionId":"x;reboot"}"#).unwrap();
+        assert_eq!(gemini::chat_id(&chat), None, "not an id to put in a shell");
+    }
+
+    /// `codex resume` refuses an archived session, so cctop says how to restore
+    /// it instead of starting an agent that exits.
+    #[test]
+    fn an_archived_codex_session_says_how_to_restore_it() {
+        let mut s = Session::new(Provider::Codex, "sid".into());
+        s.data_file = Some("/h/.codex/sessions/2026/08/20/rollout-sid.jsonl".into());
+        assert_eq!(s.archived_refusal(), None);
+        s.data_file = Some("/h/.codex/archived_sessions/rollout-sid.jsonl".into());
+        assert!(
+            s.archived_refusal()
+                .unwrap()
+                .contains("codex unarchive sid")
+        );
     }
 
     /// A `_pid_` id names a process, not a conversation — proc::collect mints
@@ -1650,6 +1727,19 @@ pub struct Metrics {
     pub api_duration_ms: u64,
 }
 
+impl Metrics {
+    /// Count a call to an MCP server's tool, which Claude Code and Pi both
+    /// name `mcp__<server>__<tool>`; any other name is not one.
+    pub(crate) fn note_mcp(&mut self, name: &str) {
+        if name.starts_with("mcp__") {
+            self.mcp_tool_count += 1;
+            if !self.mcp_tools.iter().any(|t| t == name) {
+                self.mcp_tools.push(name.to_string());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1673,7 +1763,7 @@ pub enum SubagentStatus {
 /// — a remote's `--json`, an older cache — where a field this build added
 /// is absent. Missing one costs that field, not the subagent and its share of
 /// the session's cost.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Subagent {
     #[serde(default)]
@@ -2038,9 +2128,9 @@ pub struct SessionData {
     /// which is decimated past [`MAX_CTX_POINTS`] and can lose a marker, and
     /// which records nothing at all for a compaction no request followed.
     ///
-    /// Claude Code, Pi and OpenCode, the transcripts that say a compaction
-    /// happened: Claude's boundary entry, Pi's `compaction` entry, OpenCode's
-    /// `compaction` part.
+    /// Claude Code, Codex, Pi and OpenCode, the transcripts that say a
+    /// compaction happened: Claude's boundary entry, Codex's `compacted`
+    /// record, Pi's `compaction` entry, OpenCode's `compaction` part.
     #[serde(default)]
     pub compactions: u32,
     /// When the session last went into ultracode, as its transcript stamps it.
@@ -2471,6 +2561,24 @@ fn supersedes(a: &Session, b: &Session) -> bool {
 // Moved to `cctop-discovery`, whose Claude lister dates a row by them.
 pub use cctop_discovery::session::{subagents_dir, transcript_files, workflow_run_dirs};
 
+/// The transcript of subagent `agent_id` under the session at `main`: the file
+/// is named after the agent, or for Codex ends in its id.
+pub fn subagent_transcript(main: &std::path::Path, agent_id: &str) -> Option<PathBuf> {
+    transcript_files(main)
+        .into_iter()
+        .skip(1)
+        .find(|t| is_named_after(t, agent_id))
+}
+
+fn is_named_after(transcript: &std::path::Path, agent_id: &str) -> bool {
+    transcript
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            stem == agent_id || crate::config::trailing_uuid(stem) == Some(agent_id)
+        })
+}
+
 /// Newest mtime across a session's transcripts.
 ///
 /// A running subagent's file is appended without touching the parent, so the
@@ -2480,14 +2588,13 @@ pub fn effective_mtime_ms(session: &Session) -> u64 {
         return 0;
     };
     match session.provider {
-        Provider::Claude | Provider::Cursor => transcript_files(f)
+        Provider::Claude | Provider::Codex | Provider::Cursor => transcript_files(f)
             .iter()
             .map(|p| crate::config::file_mtime_ms(p))
             .max()
             .unwrap_or(0),
-        Provider::Codex | Provider::Devin | Provider::Gemini | Provider::Pi => {
-            crate::config::file_mtime_ms(f)
-        }
+        Provider::Gemini | Provider::Pi => crate::config::file_mtime_ms(f),
+        Provider::Devin => devin::mtime_ms(f),
         // A Vibe session is a directory written in three places.
         Provider::Vibe => vibe::mtime_ms(f),
         // Every OpenCode session shares one WAL-backed database, as every

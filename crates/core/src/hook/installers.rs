@@ -41,6 +41,9 @@ use super::*;
 /// `isolation: "worktree"`, and every backgrounded session Claude Code isolates
 /// in one. It is the one event on offer that could take a session down, which
 /// is the thing this module exists not to do.
+///
+/// What an install writes is [`claude_events`], which leaves `Interrupt` out
+/// for a Claude Code too old to know it — hence its place at the end.
 pub(super) const CLAUDE_EVENTS: &[&str] = &[
     "Setup",
     "SessionStart",
@@ -72,7 +75,60 @@ pub(super) const CLAUDE_EVENTS: &[&str] = &[
     "SessionEnd",
     "Elicitation",
     "ElicitationResult",
+    "Interrupt",
 ];
+
+/// The [`CLAUDE_EVENTS`] the installed Claude Code knows.
+///
+/// `Interrupt` arrived in 2.1.335, and an earlier Claude Code meets an event
+/// name it does not know with a warning dialog at every start. Asked of the
+/// binary once per process, as [`crate::opencode::api`] is and for the same
+/// reasons; no answer reads as an old one, since a missing event costs less
+/// than the dialog.
+pub(super) fn claude_events() -> &'static [&'static str] {
+    static EVENTS: std::sync::LazyLock<&[&str]> = std::sync::LazyLock::new(|| {
+        // A test must not depend on which Claude Code its machine has.
+        let known = crate::under_test()
+            || [
+                PathBuf::from("claude"),
+                // Where the native installer puts it, for a cctop started
+                // without the shell's PATH: two cctops that disagreed about
+                // the version would rewrite the settings file at each other.
+                crate::config::HOME.join(".local/bin/claude"),
+            ]
+            .iter()
+            .filter_map(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .ok()
+            })
+            .find(|out| out.status.success())
+            .is_some_and(|out| knows_interrupt(&String::from_utf8_lossy(&out.stdout)));
+        claude_events_for(known)
+    });
+    *EVENTS
+}
+
+fn claude_events_for(interrupt: bool) -> &'static [&'static str] {
+    match interrupt {
+        true => CLAUDE_EVENTS,
+        false => &CLAUDE_EVENTS[..CLAUDE_EVENTS.len() - 1],
+    }
+}
+
+/// Whether `claude --version`'s answer — `2.1.357 (Claude Code)` — is a
+/// version that has the `Interrupt` event.
+fn knows_interrupt(version: &str) -> bool {
+    let numbers: Vec<u32> = version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map_while(|n| n.parse().ok())
+        .collect();
+    numbers.len() == 3 && numbers >= vec![2, 1, 335]
+}
 
 /// The same list in Gemini CLI's vocabulary.
 ///
@@ -100,7 +156,8 @@ pub(super) const GEMINI_EVENTS: &[&str] = &[
 /// `beforeShellExecution` stands in for a tool call: it is the one Cursor
 /// reports that a monitor can do anything with, and skipping `beforeReadFile`
 /// and `afterFileEdit` keeps the fan-out down to roughly what the other
-/// harnesses cost.
+/// harnesses cost. `afterShellExecution` closes it out, or a command that has
+/// finished would go on reading as one held at a prompt.
 ///
 /// Cursor also reads Claude Code's `settings.json` for hooks of its own accord,
 /// so with both installed each moment arrives twice. That is a wasted process
@@ -110,6 +167,7 @@ pub(super) const CURSOR_EVENTS: &[&str] = &[
     "stop",
     "beforeSubmitPrompt",
     "beforeShellExecution",
+    "afterShellExecution",
     "sessionStart",
     "sessionEnd",
     "preCompact",
@@ -124,7 +182,8 @@ pub(super) const CURSOR_EVENTS: &[&str] = &[
 /// Codex one. What it does not have is the pair of failure events: Codex's
 /// `PostToolUse` fires for a command that exited non-zero as well as one that
 /// succeeded, and a turn that dies has no second ending, so nothing here needs
-/// to close those out.
+/// to close those out. A turn stopped with Esc does have one, `Interrupt`; a
+/// Codex too old to know it, or any other name here, ignores the entry.
 ///
 /// `notify` stays installed alongside. It says only that a turn finished, but it
 /// says it without being trusted first, and until somebody has run `/hooks`
@@ -139,7 +198,9 @@ const CODEX_EVENTS: &[&str] = &[
     "SessionEnd",
     "PreCompact",
     "PostCompact",
+    "SubagentStart",
     "SubagentStop",
+    "Interrupt",
 ];
 
 /// The same list for the Antigravity CLI, which borrowed the names and not the
@@ -424,7 +485,7 @@ impl Harness {
                 let settings = Config::Json {
                     path: hooks.clone(),
                     shape: Shape::Nested,
-                    events: CLAUDE_EVENTS,
+                    events: claude_events(),
                     deciding: CLAUDE_DECIDING,
                 };
                 match project {
@@ -472,9 +533,10 @@ impl Harness {
                     },
                     shape: Shape::Nested,
                     events: CODEX_EVENTS,
-                    // ponytail: Codex keeps the key press. Its hooks take
-                    // Claude Code's shape, but whether it honours a decision
-                    // from one has not been checked against it.
+                    // ponytail: Codex keeps the key press. It documents the
+                    // same `allow` answer, but `cctop yolo-hook` also matches
+                    // the agent process, and one background server can run
+                    // every Codex session, so that would not tell them apart.
                     deciding: &[],
                 };
                 match project {
@@ -498,7 +560,7 @@ impl Harness {
             // Not `antigravity-cli/settings.json`, whose hooks `agy` ignores.
             Harness::Antigravity => vec![Config::Json {
                 path: match project {
-                    None => crate::config::GEMINI_HOME.join("config"),
+                    None => crate::config::ANTIGRAVITY_GEMINI_DIR.join("config"),
                     Some(dir) => dir.join(".agents"),
                 }
                 .join("hooks.json"),
@@ -1121,6 +1183,9 @@ fn wanted(api: crate::opencode::Api) -> Vec<&'static str> {
             "session.created",
             "session.deleted",
             "session.compacted",
+            "session.execution.succeeded",
+            "session.compaction.started",
+            "form?.list",
             "permission.asked",
             "permission.replied",
             "execute.before",
@@ -1435,7 +1500,7 @@ fn skill_health(path: &Path, commands: &Path, hooks: &Path) -> Health {
     }
     match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match json_health(hooks, Shape::Nested, CLAUDE_EVENTS, CLAUDE_DECIDING) {
+            match json_health(hooks, Shape::Nested, claude_events(), CLAUDE_DECIDING) {
                 Health::Absent | Health::Unreadable(_) => Health::Absent,
                 _ => Health::Partial(vec![SKILL_LABEL]),
             }
@@ -1454,6 +1519,20 @@ fn skill_health(path: &Path, commands: &Path, hooks: &Path) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Claude Code that does not know `Interrupt` greets it with a warning
+    /// dialog at every start, so only one that does is asked for it.
+    #[test]
+    fn an_older_claude_is_not_asked_for_interrupt() {
+        assert!(knows_interrupt("2.1.335 (Claude Code)\n"));
+        assert!(knows_interrupt("2.2.0 (Claude Code)"));
+        for old in ["2.1.334 (Claude Code)", "1.9.999", "", "claude"] {
+            assert!(!knows_interrupt(old), "{old:?}");
+        }
+        assert!(claude_events_for(true).contains(&"Interrupt"));
+        assert!(!claude_events_for(false).contains(&"Interrupt"));
+        assert_eq!(claude_events_for(false).len() + 1, CLAUDE_EVENTS.len());
+    }
 
     /// One event Claude Code offers is never asked for, because installing it
     /// would break the session.
@@ -1806,17 +1885,34 @@ mod tests {
         for event in wanted(crate::opencode::Api::V2) {
             assert!(text.contains(event), "the plugin registers no {event}");
         }
-        // The stream carries four of them; the asking and the tool moments come
-        // from the API and the hooks, which is why they are not in this set.
-        let streamed = text
-            .split("const STREAMED = new Set([")
+        // 2 announces a turn's end and a compaction under names of its own.
+        // Each is reported under one the hook already reads, or it is dropped
+        // at the other end.
+        let streamed: Vec<(&str, &str)> = text
+            .split("const STREAMED = new Map([")
             .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .unwrap_or_default();
-        assert_eq!(
-            streamed,
-            r#""session.idle","session.created","session.deleted","session.compacted""#
-        );
+            .and_then(|rest| rest.split("\n])").next())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("[\"")?
+                    .strip_suffix("\"],")?
+                    .split_once("\", \"")
+            })
+            .collect();
+        for (from, to) in [
+            ("session.execution.succeeded", Signal::Idle),
+            ("session.execution.failed", Signal::Idle),
+            ("session.execution.interrupted", Signal::Idle),
+            ("session.compaction.started", Signal::Compacting),
+            ("session.compaction.ended", Signal::Busy),
+        ] {
+            let name = streamed.iter().find(|(f, _)| *f == from).map(|(_, t)| *t);
+            assert_eq!(signal_of(name.unwrap_or_default(), ""), Some(to), "{from}");
+        }
+        // A question is a form, which the permission list does not hold.
+        assert!(text.contains("ctx.session?.form?.list"));
     }
 
     /// The one line that is per-install, and the one way the file can come out
