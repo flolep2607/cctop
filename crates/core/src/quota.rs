@@ -2015,6 +2015,7 @@ mod tests {
     /// by the length it states, and a second one is a quota of its own.
     #[test]
     fn codex_windows_are_labelled_by_their_own_length() {
+        use serde_json::json;
         let window = |secs: u64| json!({"used_percent": 12.4, "limit_window_seconds": secs, "reset_at": 1_790_000_000});
         let read = |body: Value| {
             let ProviderStatus::Ok(q) = codex_quota(&body) else {
