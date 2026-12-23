@@ -198,6 +198,20 @@
   .touch-targets :is(a, button) { min-width: 2.75rem; }
   .touch-targets a { display: inline-flex; align-items: center; justify-content: center; }
 }
+/* A box of text that scrolls, and shows that it does: a phone draws no
+   scrollbar, and a command someone is about to allow must not look finished
+   when it is not. A shadow stands at each end, and a cover that scrolls with
+   the text hides it once that end is reached. */
+.scroll-cue {
+  --shade: color-mix(in oklab, var(--foreground) 30%, transparent);
+  overflow-y: auto;
+  background:
+    linear-gradient(var(--background) 40%, transparent) top / 100% 1.5rem no-repeat local,
+    linear-gradient(transparent, var(--background) 60%) bottom / 100% 1.5rem no-repeat local,
+    linear-gradient(var(--shade), transparent) top / 100% 0.5rem no-repeat,
+    linear-gradient(transparent, var(--shade)) bottom / 100% 0.5rem no-repeat,
+    var(--background);
+}
 /* An iPhone zooms into a field under 16px and stays zoomed. Outside every
    layer, so it beats the text-size utilities. */
 @media (pointer: coarse) {

@@ -207,7 +207,7 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
               <span className="text-muted-foreground block text-xs">A question with choices — pick an answer in its terminal or session page.</span>
             </p>
           ) : (
-            <code className="bg-muted/60 block rounded-md border px-2.5 py-1.5 font-mono text-xs break-words whitespace-pre-wrap">{s.asking_for}</code>
+            <code className="scroll-cue block max-h-64 rounded-md border px-2.5 py-1.5 font-mono text-xs break-words whitespace-pre-wrap">{s.asking_for}</code>
           )}
         </div>
       )}

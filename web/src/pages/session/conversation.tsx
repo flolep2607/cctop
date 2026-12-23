@@ -360,7 +360,9 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
       </div>
 
       {/* The conversation — the only thing on this page that scrolls. */}
-      <div className="relative min-h-0 flex-1">
+      {/* Clipped, or its padding would be drawn over the prompt once a phone's
+          keyboard has taken all of its height. */}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
         <div ref={scrollRef} onScroll={onScroll} className="absolute inset-0 overflow-y-auto overscroll-contain px-4 pb-4" data-density={density}>
           <div className="bg-card overflow-hidden rounded-xl border shadow-xs">
             {(hidden > 0 || earlier > 0) && (
