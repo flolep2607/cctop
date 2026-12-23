@@ -100,9 +100,10 @@ you; `status: "error"` is an API error unless its text says the user aborted or
 cancelled, which is how Cursor files a Stop. An `AskQuestion` call reads as a
 question waiting on you.
 
-There is no resume command either: `Session::resume_argv` returns `None`,
-because the conversation lives inside the editor and no CLI invocation picks one
-back up. Callers show the transcript path instead of inventing a flag.
+cctop offers no resume either: `Session::resume_argv` returns `None`. Cursor's
+older CLI does have one, `cursor-agent --resume <chat id>`, but it has not been
+checked that a transcript's id is that chat id, or that the command opens a chat
+started in the editor. Callers show the transcript path instead.
 
 ## What cctop can still do
 
