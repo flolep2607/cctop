@@ -1167,6 +1167,18 @@ mod tests {
             app.sessions[0].activity_state,
             cctop_core::session::ActivityState::ApiError
         );
+
+        // Nor does the turn ending there, which is how a failed one ends. It
+        // is still your move, so the bell hears a wait.
+        app.apply_hooks(vec![event(cctop_core::hook::Signal::Idle)]);
+        assert_eq!(
+            app.sessions[0].activity_state,
+            cctop_core::session::ActivityState::ApiError
+        );
+        assert_eq!(
+            cctop_core::notify::state_of(&app.sessions[0]),
+            cctop_core::notify::State::Waiting
+        );
     }
 
     /// The whole way from bytes on a pane to a verdict: a Claude tab whose

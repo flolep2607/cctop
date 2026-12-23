@@ -294,6 +294,11 @@ pub struct Session {
     /// a prompt Allow and Deny may answer and one where they would pick an
     /// option or throw the question away. `false` in every other state.
     pub asking_question: bool,
+    /// Whether a session in [`ActivityState::ApiError`] has ended its turn
+    /// there, by its own hook's word, rather than being about to retry — the
+    /// difference between an error the bell leaves alone and one that waits
+    /// for a person. `false` in every other state.
+    pub gave_up: bool,
     /// How much this session asks before it acts, when its own hooks have said.
     ///
     /// Read from the transcript, which Claude Code stamps with the mode on
@@ -577,6 +582,7 @@ impl Session {
             activity_state: ActivityState::Working,
             asking_for: None,
             asking_question: false,
+            gave_up: false,
             permission: None,
             yolo: None,
             converted_from: None,
@@ -741,6 +747,7 @@ impl Session {
         reported: Option<&crate::hook::Reported>,
         screened: Option<&crate::peek::Screened>,
     ) {
+        self.gave_up = false;
         if let Some(screened) = screened {
             match screened.signal.activity() {
                 Some(state) => self.activity_state = state,
@@ -776,7 +783,14 @@ impl Session {
                 && reported.is_settled()
                 && let Some(state) = reported.signal.activity()
             {
-                self.activity_state = state;
+                // A turn that died is over too, and its hook says only that.
+                // The transcript is read again when the next one starts, which
+                // is what clears the error.
+                self.gave_up = state == ActivityState::WaitingForInput
+                    && self.activity_state == ActivityState::ApiError;
+                if !self.gave_up {
+                    self.activity_state = state;
+                }
             }
         }
         self.asking_for = match self.activity_state {
