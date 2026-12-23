@@ -50,7 +50,7 @@ With cargo:
 
 ```bash
 cargo binstall cctop           # the release binary
-cargo install cctop --locked   # compile it; needs Rust 1.89 or newer
+cargo install cctop --locked   # compile it; needs Rust 1.95 or newer
 ```
 
 ### From source
