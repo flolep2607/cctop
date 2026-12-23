@@ -341,9 +341,9 @@ struct Against {
 
 fn against(common: &Path) -> Result<Against, String> {
     let mut names = crate::insight::ship::default_refs(common)?;
-    // "HEAD" is that function's word for having found none. Asked in a
-    // worktree it would be the worktree's own commit, and everything would be
-    // merged into itself; the main checkout's branch is the honest stand-in.
+    // "HEAD" is that function's word for having found none. The branch the main
+    // checkout is on stands in for it, but only a branch: a commit nothing
+    // names is no place for work to have landed.
     names.retain(|n| n != "HEAD");
     if names.is_empty()
         && let Ok(head) = run(git(common).args(["symbolic-ref", "-q", "HEAD"]), QUICK)
@@ -1451,6 +1451,10 @@ mod tests {
         let row = repo.row(&work);
         assert_eq!((row.state, row.unpushed), (State::Unmerged, 0), "{row:?}");
         assert_eq!(repo.row(&repo.root).state, State::Main);
+
+        g(&repo.root, &["checkout", "-q", "--detach"]);
+        let row = repo.row(&safe);
+        assert_eq!(row.state, State::Unmerged, "no default branch: {row:?}");
     }
 
     /// The default branch checked out in a worktree is not "merged" for being
@@ -1601,6 +1605,9 @@ mod tests {
             let refused = repo.remove(&wt);
             assert!(refused.is_err(), "{name}: {refused:?}");
             assert_eq!(fingerprint(&wt).expect("files"), before, "{name}");
+            if name == "quiet-config" {
+                assert_eq!(repo.row(&wt).changed, 1, "seen all the same");
+            }
             if name != "worktree-inside" {
                 assert_ne!(repo.row(&wt).state, State::Safe, "{name}, after");
             }
