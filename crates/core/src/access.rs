@@ -316,17 +316,35 @@ fn layout(session: &Session, root: &Path) -> Layout {
             configs.push((crate::config::GEMINI_HOME.join("settings.json"), "user"));
             skills = vec![crate::config::GEMINI_HOME.join("skills")];
         }
-        // `agy` reads Gemini CLI's instruction files and global skills, and
-        // keeps its own settings and skills in its own directory.
+        // `agy` reads Gemini CLI's instruction files and global skills, the
+        // shared `config/` beside them, and a project's `.agents/`, and keeps
+        // its own settings and skills in its own directory.
+        //
+        // ponytail: the project's own `.agents/` only. `agy` also walks the
+        // parent folders and reads `skills.json`/`rules.json` manifests.
         Provider::Antigravity => {
-            instructions.push((crate::config::GEMINI_HOME.join("GEMINI.md"), "user"));
+            let gemini = &*crate::config::GEMINI_HOME;
+            instructions.push((gemini.join("GEMINI.md"), "user"));
+            instructions.push((gemini.join("AGENTS.md"), "user"));
+            rules_in(
+                &gemini.join("config").join("rules"),
+                "user",
+                &mut instructions,
+            );
             instructions.extend(project("GEMINI.md"));
             instructions.extend(project("AGENTS.md"));
             configs.push((crate::config::ANTIGRAVITY_DIR.join("settings.json"), "user"));
             skills = vec![
-                crate::config::GEMINI_HOME.join("skills"),
+                gemini.join("skills"),
+                gemini.join("config").join("skills"),
                 crate::config::ANTIGRAVITY_DIR.join("skills"),
+                crate::config::HOME.join(".agents").join("skills"),
             ];
+            if !session.label_source.is_empty() {
+                let agents = cwd.join(".agents");
+                rules_in(&agents.join("rules"), "project", &mut instructions);
+                skills.push(agents.join("skills"));
+            }
         }
         Provider::Devin => {
             let files = devin_layout(&session.label_source);
@@ -921,6 +939,19 @@ mod tests {
         assert_eq!(docs.command.as_deref(), Some("docker run docs-mcp"));
         let web = servers.iter().find(|s| s.name == "web").unwrap();
         assert_eq!(web.command.as_deref(), Some("https://mcp.example.dev"));
+    }
+
+    #[test]
+    fn an_agy_project_lists_its_agents_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join(".agents").join("rules");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(rules.join("style.md"), "x").unwrap();
+        let mut session = Session::new(Provider::Antigravity, "x".into());
+        session.label_source = dir.path().to_string_lossy().into_owned();
+        let (instructions, _, skills, _) = layout(&session, dir.path());
+        assert!(instructions.contains(&(rules.join("style.md"), "project")));
+        assert!(skills.contains(&dir.path().join(".agents").join("skills")));
     }
 
     /// Devin's files live under `~/.config/devin` and `.devin/` — for a while
