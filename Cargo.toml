@@ -308,7 +308,11 @@ unicode-width = ">=0.2, <0.2.3"
 # and brought `color-eyre`, `backtrace` and `tracing-subscriber` as normal
 # dependencies though only its example used them.
 qrcode = { version = "0.14", default-features = false }
-ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
+# Held below 3.6, whose `rustls` feature brings aws-lc-rs — a C and assembly
+# build, with cmake — into the tree beside the ring everything else here uses.
+# Moving past it means `rustls-no-provider` and handing every agent
+# `cctop_tunnel::crypto_provider`, or leaving ring altogether.
+ureq = { version = ">=3.5.2, <3.6", default-features = false, features = ["rustls"] }
 # Session ids of the shape every harness writes (`util::new_uuid`). Already in
 # the tree under the tunnel crate, as is getrandom behind `v4`.
 uuid = { version = "1", features = ["v4"] }

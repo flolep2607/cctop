@@ -71,6 +71,20 @@ use std::pin::Pin;
 pub use error::Error;
 pub use routes::Routes;
 
+/// The cryptography every TLS connection cctop makes itself is built on: ring.
+///
+/// rustls has deprecated its ring provider since 0.23.48, for having no
+/// post-quantum key exchange. It is kept because the replacement, aws-lc-rs, is
+/// a large C and assembly build that both musl releases would have to
+/// cross-compile, and because ring stays in the tree regardless: core checks
+/// signatures and draws its nonces with it. The one `allow` is here, so moving
+/// to another provider is a change to this function and the `ureq` requirement
+/// in the workspace manifest.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A boxed future, so [`Provider`] stays usable as a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

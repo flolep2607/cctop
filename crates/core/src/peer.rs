@@ -623,9 +623,9 @@ impl Upstream {
                 let roots = rustls::RootCertStore {
                     roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
                 };
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
+                let config = rustls::ClientConfig::builder_with_provider(
+                    cctop_tunnel::crypto_provider().into(),
+                )
                 .with_safe_default_protocol_versions()
                 .ok()?
                 .with_root_certificates(roots)
