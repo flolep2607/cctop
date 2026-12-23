@@ -98,6 +98,13 @@ const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// lives as long as the agent that spawned it, and the whole value of the
 /// answers is that they describe what is happening *now*.
 pub fn serve() -> anyhow::Result<()> {
+    // Every agent spawns one of these and it sits idle between calls, but each
+    // rayon worker keeps the heap it used: a worker per core held 200-500 MB
+    // per server. Two also leave the machine to the person working on it.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build_global();
+
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
 
