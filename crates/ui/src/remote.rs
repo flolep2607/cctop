@@ -307,6 +307,12 @@ impl App {
     /// panel — which stay true for as long as it does.
     pub fn got_remote_version(&mut self, host: String, probe: cctop_core::fleet::Probe) {
         use cctop_core::fleet::Skew;
+        // One probe that failed is not news about a version already known.
+        if matches!(probe, cctop_core::fleet::Probe::Unreadable(_))
+            && self.remote_versions.contains_key(&host)
+        {
+            return;
+        }
         self.remote_versions.insert(host.clone(), probe);
         let Some(skew) = self.skew_of(&host) else {
             return;

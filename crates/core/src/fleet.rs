@@ -427,16 +427,21 @@ fn update_outcome(host: &Host, result: Result<String, String>) -> Result<String,
     }
 }
 
+/// Good polls between two `--version` probes of one host: about five minutes.
+const REPROBE: u32 = 20;
+
 /// When a host's poll thread should ask the far side which cctop it is.
 ///
-/// Once per connection: at the first snapshot, and again at the first one
-/// after the host stopped answering — a machine that went away may well have
-/// come back upgraded, and asking every poll would double the ssh traffic to
-/// learn nothing. A missing binary is reported the first time it is seen,
+/// At the first snapshot, and again at the first one after the host stopped
+/// answering — a machine that went away may well have come back upgraded. In
+/// between only every [`REPROBE`] polls: asking every one would double the ssh
+/// traffic to learn nothing, and never asking again left a host updated by
+/// hand, or whose first probe failed, marked wrong for the whole run. A missing binary is reported the first time it is seen,
 /// without a probe, since the poll that failed has already said so.
 #[derive(Debug, Default)]
 pub struct Handshake {
-    probed: bool,
+    /// Good polls left before the next probe.
+    settled: u32,
     told_missing: bool,
 }
 
@@ -453,13 +458,19 @@ impl Handshake {
         match snapshot {
             Snapshot::Rows(_) => {
                 self.told_missing = false;
-                match std::mem::replace(&mut self.probed, true) {
-                    true => Ask::Nothing,
-                    false => Ask::Probe,
+                match self.settled {
+                    0 => {
+                        self.settled = REPROBE;
+                        Ask::Probe
+                    }
+                    _ => {
+                        self.settled -= 1;
+                        Ask::Nothing
+                    }
                 }
             }
             Snapshot::Failed(why) => {
-                self.probed = false;
+                self.settled = 0;
                 match is_missing(why) && !std::mem::replace(&mut self.told_missing, true) {
                     true => Ask::Missing,
                     false => Ask::Nothing,
@@ -931,9 +942,10 @@ mod tests {
         assert_eq!(skew(&Probe::Unreadable("?".into()), "0.18.1"), None);
     }
 
-    /// Once per connection, and once more after the host comes back.
+    /// Once per connection, once more after the host comes back, and now and
+    /// then while it stays: it may be updated between two polls.
     #[test]
-    fn the_version_is_asked_once_per_connection() {
+    fn the_version_is_asked_per_connection_and_now_and_then() {
         let rows = || Snapshot::Rows(Vec::new());
         let down = || Snapshot::Failed("Connection timed out".into());
         let gone = || Snapshot::Failed("bash: cctop: command not found".into());
@@ -948,6 +960,9 @@ mod tests {
         assert_eq!(h.after(&gone()), Ask::Missing);
         assert_eq!(h.after(&gone()), Ask::Nothing);
         assert_eq!(h.after(&rows()), Ask::Probe, "installed since");
+
+        let asked = (0..=REPROBE).filter(|_| h.after(&rows()) == Ask::Probe);
+        assert_eq!(asked.count(), 1, "a host that never fails is asked again");
     }
 
     /// What the confirmation shows is the command that runs, less the
