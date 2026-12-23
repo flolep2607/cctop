@@ -21,7 +21,8 @@ type Sel = { provider: string; project: string; model: string; who: string; rang
 const ALL = "__all";
 
 export function AnalyticsPage() {
-  const { data, error, at } = usePoll<Data>("/api/analytics", 15000);
+  // A minute: the whole fleet comes each time, for history that barely moves.
+  const { data, error, at } = usePoll<Data>("/api/analytics", 60000);
   const [sel, setSel] = useStored<Sel>("cctop-analytics", { provider: "", project: "", model: "", who: "", range: "30d" });
   const now = useTick(10000);
   const sessions = useMemo(() => (Array.isArray(data?.sessions) ? data.sessions : []), [data]);
