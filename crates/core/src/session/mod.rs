@@ -2247,6 +2247,49 @@ impl SessionData {
 // Discovery
 // ---------------------------------------------------------------------------
 
+/// One provider's sessions, for a caller that already knows whose it is after.
+pub fn list_for(provider: Provider) -> Vec<Session> {
+    let mut sessions = match provider {
+        Provider::Claude => claude::list_sessions(),
+        Provider::Codex => codex::list_sessions(),
+        Provider::OpenCode => opencode::list_sessions(),
+        Provider::Pi => pi::list_sessions(),
+        Provider::Cursor => cursor::list_sessions(),
+        Provider::Gemini => gemini::list_sessions(),
+        Provider::Windsurf => windsurf::list_sessions(),
+        Provider::Devin => devin::list_sessions(),
+        Provider::Vibe => vibe::list_sessions(),
+        Provider::Antigravity => antigravity::list_sessions(),
+    };
+    place(&mut sessions);
+    dedup(&mut sessions);
+    sessions
+}
+
+/// Say whose each row is, and which login it ran under.
+fn place(sessions: &mut [Session]) {
+    // Whose row this is, decided once here rather than in seven discovery
+    // functions: the transcript's path already says it, and every provider
+    // reaches this point.
+    if !crate::config::OTHER_HOMES.is_empty() {
+        for s in sessions.iter_mut() {
+            if let Some(file) = &s.data_file {
+                s.owner = crate::config::owner_of(file).map(str::to_string);
+            }
+        }
+    }
+    // And which login it ran under, for the same reason and in the same place.
+    // Only harnesses whose config directory is relocatable per-account answer
+    // at all; for the rest the path matches no profile and the cell stays
+    // blank, because there the answer is not "default" but "the question does
+    // not apply".
+    for s in sessions.iter_mut() {
+        if let Some(file) = &s.data_file {
+            s.profile = crate::config::profile_for(file).map(str::to_string);
+        }
+    }
+}
+
 /// All sessions from every known provider and surface, newest first.
 pub fn list_all() -> Vec<Session> {
     let _span = crate::trace::span("discover");
@@ -2282,26 +2325,7 @@ pub fn list_all() -> Vec<Session> {
     codex.extend(vibe);
     codex.extend(antigravity);
     let mut sessions = codex;
-    // Whose row this is, decided once here rather than in seven discovery
-    // functions: the transcript's path already says it, and every provider
-    // reaches this point.
-    if !crate::config::OTHER_HOMES.is_empty() {
-        for s in &mut sessions {
-            if let Some(file) = &s.data_file {
-                s.owner = crate::config::owner_of(file).map(str::to_string);
-            }
-        }
-    }
-    // And which login it ran under, for the same reason and in the same place.
-    // Only harnesses whose config directory is relocatable per-account answer
-    // at all; for the rest the path matches no profile and the cell stays
-    // blank, because there the answer is not "default" but "the question does
-    // not apply".
-    for s in &mut sessions {
-        if let Some(file) = &s.data_file {
-            s.profile = crate::config::profile_for(file).map(str::to_string);
-        }
-    }
+    place(&mut sessions);
     let duplicates = dedup(&mut sessions);
     sessions.sort_by(|a, b| b.started_at.cmp(&a.started_at));
     if duplicates > 0 {

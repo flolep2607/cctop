@@ -694,9 +694,8 @@ pub fn decide(
 
 /// The rmux session to attach to, when it can be named without the scan.
 ///
-/// Finding one session means loading every session on the machine, every
-/// provider's every transcript — about three seconds on a busy server, more
-/// with a cold disk — and the commonest open needs none of it: the session is
+/// Finding one session means listing every one its provider has and every
+/// process on the machine, and the commonest open needs none of it: the session is
 /// already in a tab there, under the name any cctop's resume gives it, or
 /// under one cctop started it with, which its agent's pid finds. `pid` is
 /// that agent's, from a serve on this machine that already holds the rows;
@@ -742,12 +741,12 @@ pub fn open_here(args: &[String]) -> Result<(), String> {
     }
     let fallback_dir = dir.map(|d| PathBuf::from(crate::util::untildify(d)));
     eprint!("Finding the session on this machine…\r\n");
+    let known = crate::pricing::Provider::parse(provider)
+        .ok_or_else(|| format!("{provider:?} is not a harness cctop knows"))?;
     let mut loader = crate::loader::Loader::new();
-    let sessions = loader.load(crate::pricing::Plan::Retail);
-    loader.store().save();
-    let found = sessions
-        .iter()
-        .find(|s| s.remote.is_none() && s.provider.as_str() == provider && s.session_id == *id);
+    loader.set_hook_claims(crate::hook::load_claims());
+    let found = loader.find(known, id);
+    let found = found.as_ref();
     let step = decide(
         found,
         id,
