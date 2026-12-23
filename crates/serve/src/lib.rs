@@ -154,7 +154,7 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The port `cctop serve` prefers.
 ///
@@ -297,9 +297,9 @@ struct Shared {
     /// one wakeup per refresh rather than one per connection per tick.
     latest: Mutex<Arc<Snapshot>>,
     updated: Condvar,
-    /// The tables polling pages were last sent, each under its tag — see
-    /// [`events::polled_table`].
-    polled: Mutex<std::collections::VecDeque<(String, Arc<Snapshot>)>>,
+    /// The rows of the tables polling pages were last sent, each under its tag
+    /// and with when that was — see [`events::polled_table`].
+    polled: Mutex<std::collections::VecDeque<(String, Arc<Rows>, Instant)>>,
     /// Transcript parses for the report route.
     ///
     /// Its own store rather than the refresh thread's, because that one is
@@ -389,13 +389,17 @@ struct Doc {
     built: std::sync::OnceLock<Built>,
 }
 
+/// Each row's JSON, by session id.
+type Rows = Vec<(String, String)>;
+
 struct Built {
     /// The whole document.
     json: String,
     /// Each row of `json` on its own, by session id, for a stream that follows
     /// one session — see [`events`]. `json` is these joined, so the two cannot
-    /// disagree.
-    rows: Vec<(String, String)>,
+    /// disagree. Shared, so [`events::polled_table`] can remember them without
+    /// the rest of the snapshot.
+    rows: Arc<Rows>,
 }
 
 impl Doc {
@@ -409,8 +413,9 @@ impl Doc {
 
     /// A document given rather than built: the empty one a server starts
     /// with, and the fixtures tests publish.
-    fn ready(json: String, rows: Vec<(String, String)>) -> Doc {
+    fn ready(json: String, rows: Rows) -> Doc {
         let doc = Doc::lazy(Plan::Retail, None);
+        let rows = Arc::new(rows);
         let _ = doc.built.set(Built { json, rows });
         doc
     }
@@ -431,7 +436,7 @@ impl Snapshot {
             // what the whole array would serialise to — so the dashboard's
             // document is unchanged, and a session page's stream can send its
             // one row of it.
-            let rows: Vec<(String, String)> = document
+            let rows: Rows = document
                 .iter()
                 .filter_map(|row| {
                     let text = serde_json::to_string(row).ok()?;
@@ -445,7 +450,10 @@ impl Snapshot {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            Built { json, rows }
+            Built {
+                json,
+                rows: Arc::new(rows),
+            }
         })
     }
 }
@@ -3799,6 +3807,21 @@ mod tests {
         let lost = format!("{auth}If-None-Match: W/\"0-0\"\r\n");
         let (_, body) = exchange(&guarded, "/api/sessions?rows=patch", &lost);
         assert_eq!(body, format!("[{two},{other}]").as_bytes());
+
+        // Tables no page was sent for a while go with the next publish.
+        assert_eq!(guarded.polled.lock().unwrap().len(), 2);
+        guarded.polled.lock().unwrap()[0].2 -= events::POLLED_FOR;
+        crate::pollers::publish(
+            &guarded,
+            &Mutex::default(),
+            &[],
+            Plan::Retail,
+            None,
+            &mut 2,
+            None,
+        );
+        assert_eq!(guarded.polled.lock().unwrap().len(), 1);
+        put(&guarded, 4, &[("abc", &two), ("b", other)]);
 
         let (_, body) = exchange(&guarded, "/api/sessions?session=ab", auth);
         assert_eq!(body, format!("[{two}]").as_bytes());

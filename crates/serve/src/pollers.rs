@@ -366,6 +366,9 @@ pub(crate) fn publish(
         *latest = snapshot;
     }
     shared.updated.notify_all();
+    if let Ok(mut polled) = shared.polled.lock() {
+        polled.retain(|(_, _, at)| at.elapsed() < crate::events::POLLED_FOR);
+    }
     for (event, session) in crossed {
         if let Some(hook) = &shared.notify {
             hook.post(event, &session);

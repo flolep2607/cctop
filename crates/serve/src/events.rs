@@ -172,6 +172,10 @@ pub(crate) fn row_of<'a>(rows: &'a [(String, String)], id: &str) -> Option<&'a s
         .map(|(_, row)| row.as_str())
 }
 
+/// How long a polled table is remembered: many polls, and no longer than a page
+/// that stopped asking is worth holding memory for.
+pub(crate) const POLLED_FOR: Duration = Duration::from_secs(60);
+
 /// The table for a page that polls it, and the tag to send it under.
 ///
 /// A page that says `rows=patch` and names a table it was sent lately, in
@@ -181,6 +185,10 @@ pub(crate) fn row_of<'a>(rows: &'a [(String, String)], id: &str) -> Option<&'a s
 /// and a phone behind a quick tunnel fetched every row every five seconds.
 ///
 /// By tag rather than by version, which starts again with the server.
+///
+/// Only the rows are remembered, and `publish` drops them after
+/// [`POLLED_FOR`]: eight tables of a busy machine are tens of megabytes, which
+/// outlived the last page that polled.
 pub(crate) fn polled_table(
     shared: &Shared,
     snapshot: &Arc<Snapshot>,
@@ -198,16 +206,17 @@ pub(crate) fn polled_table(
     if let Ok(mut polled) = shared.polled.lock() {
         held = polled
             .iter()
-            .find(|(t, _)| request.holds(t))
-            .map(|(_, table)| Arc::clone(table));
-        if !polled.iter().any(|(t, _)| *t == tag) {
-            polled.push_back((tag.clone(), Arc::clone(snapshot)));
-            if polled.len() > KEPT {
-                polled.pop_front();
-            }
+            .find(|(t, ..)| request.holds(t))
+            .map(|(_, rows, _)| Arc::clone(rows));
+        // Taken out and put back when it is there, so its age is since a page
+        // last had it and not since it was new.
+        polled.retain(|(t, ..)| *t != tag);
+        polled.push_back((tag.clone(), Arc::clone(&now.rows), Instant::now()));
+        if polled.len() > KEPT {
+            polled.pop_front();
         }
     }
-    let delta = held.and_then(|before| table_patch(&before.built(&shared.store).rows, &now.rows));
+    let delta = held.and_then(|before| table_patch(&before, &now.rows));
     (tag, delta.unwrap_or_else(|| now.json.clone()))
 }
 
