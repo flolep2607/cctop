@@ -1139,6 +1139,9 @@ mod tests {
                 ])
             );
         }
+        let chat = dir.path().join("odd.jsonl");
+        std::fs::write(&chat, r#"{"sessionId":"x;reboot"}"#).unwrap();
+        assert_eq!(gemini::chat_id(&chat), None, "not an id to put in a shell");
     }
 
     /// A `_pid_` id names a process, not a conversation — proc::collect mints

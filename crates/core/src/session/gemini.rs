@@ -91,7 +91,10 @@ pub fn chat_id(chat: &Path) -> Option<String> {
     let (_, rest) = head.split_once("\"sessionId\"")?;
     let id = rest.trim_start().strip_prefix(':')?.trim_start();
     let (id, _) = id.strip_prefix('"')?.split_once('"')?;
-    (!id.is_empty()).then(|| id.to_string())
+    // The command is also copied for pasting into a shell, so an id is only what
+    // Gemini's own look like.
+    let plain = id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (plain && !id.is_empty() && !id.starts_with('-')).then(|| id.to_string())
 }
 
 /// What one turn cost at the model's published rates.
