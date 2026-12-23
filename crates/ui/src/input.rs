@@ -1269,9 +1269,25 @@ impl App {
         }
     }
 
+    /// Ask `mode`'s yes-or-no question about the selected session, and hold it
+    /// to that session: the table keeps moving behind the dialog, and `y` must
+    /// not land on whatever row the cursor is on by then.
+    pub(super) fn confirm_on_selected(&mut self, mode: Mode) {
+        self.confirming = self.selected_session().map(|s| s.key());
+        self.mode = mode;
+    }
+
+    /// The session the open confirmation is about, while it is still listed.
+    pub fn confirming_session(&self) -> Option<&cctop_core::session::Session> {
+        let key = self.confirming.as_deref()?;
+        self.sessions
+            .iter()
+            .find(|s| super::select::keyed_as(key, s))
+    }
+
     fn on_key_delete(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('y')
-            && let Some(s) = self.selected_session().cloned()
+            && let Some(s) = self.confirming_session().cloned()
         {
             if self.tx.send(Request::Delete(Box::new(s.clone()))).is_ok() {
                 self.deleting.insert(s.key());
@@ -1285,8 +1301,8 @@ impl App {
 
     fn on_key_kill(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('y')
-            && let Some(pid) = self.selected_session().and_then(|s| s.root_pid())
-            && let Some(session) = self.selected_session()
+            && let Some(session) = self.confirming_session()
+            && let Some(pid) = session.root_pid()
         {
             let _ = self.tx.send(Request::Terminate {
                 session_key: session.key(),
@@ -1761,12 +1777,16 @@ impl App {
             self.set_status("A subagent cannot be deleted on its own");
             return;
         }
+        if let Some(why) = self.selected_session().and_then(App::remote_refusal) {
+            self.set_status(why);
+            return;
+        }
         match self.selected_session() {
             Some(s) if self.deleting.contains(&s.key()) => {
                 self.set_status("Session deletion is already in progress")
             }
             Some(s) if s.is_running() => self.mode = Mode::DeleteBlocked,
-            Some(_) => self.mode = Mode::DeleteConfirm,
+            Some(_) => self.confirm_on_selected(Mode::DeleteConfirm),
             None => {}
         }
     }
@@ -3292,14 +3312,14 @@ mod tests {
         app.on_key(key(KeyCode::Esc));
 
         // A confirmation's `[n / Esc]` cancels it, and its `[y]` is the answer.
-        app.mode = Mode::DeleteConfirm;
+        app.confirm_on_selected(Mode::DeleteConfirm);
         let (layout, screen) = draw(&mut app);
         let (col, row) = at(&screen, "[n / Esc]");
         app.on_mouse(click(col, row), &layout);
         assert_eq!(app.mode, Mode::List, "clicking cancel left the dialog up");
         assert!(app.deleting.is_empty(), "cancel deleted the session");
 
-        app.mode = Mode::DeleteConfirm;
+        app.confirm_on_selected(Mode::DeleteConfirm);
         let (layout, screen) = draw(&mut app);
         let (col, row) = at(&screen, "[y]");
         app.on_mouse(click(col, row), &layout);
@@ -3309,7 +3329,7 @@ mod tests {
         // And a click beside the dialog is a cancel, not a click on the table
         // it is drawn over: the selection used to move under the question.
         app.deleting.clear();
-        app.mode = Mode::KillConfirm;
+        app.confirm_on_selected(Mode::KillConfirm);
         let (layout, _) = draw(&mut app);
         app.on_mouse(click(1, 1), &layout);
         assert_eq!(app.mode, Mode::List, "a click off the dialog was swallowed");

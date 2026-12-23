@@ -79,6 +79,13 @@ impl App {
         for host in offline {
             self.preconnect(&host, true);
         }
+        // Nor does a directory that could not be listed, or was not there,
+        // stay so for the run. What was listed is kept.
+        for state in self.ssh_states.values_mut() {
+            state
+                .dirs
+                .retain(|_, dir| matches!(dir, location::Dir::Listed(_) | location::Dir::Pending));
+        }
         self.launch_cwd_suggest();
         // Asked for as the field opens, and answered a moment later by a worker
         // walking the home directory. Sent every time rather than once per

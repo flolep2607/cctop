@@ -20,12 +20,18 @@ const REMOTE_DATA_EVERY: std::time::Duration = std::time::Duration::from_secs(15
 /// `Session::key` is a `format!`, and a key built to be compared and dropped is
 /// still an allocation on a path that runs on every pass of the loop. The panels
 /// already hold the key as a `String`, so the format is stripped off that copy
-/// and what is left compared against the id — the same comparison, with nothing
-/// written to the heap to make it.
-fn keyed_as(key: &str, provider: Provider, session_id: &str) -> bool {
-    key.strip_prefix(provider.as_str())
+/// and what is left compared against the id and the machine — the same
+/// comparison, with nothing written to the heap to make it.
+pub(super) fn keyed_as(key: &str, session: &Session) -> bool {
+    let machine = key
+        .strip_prefix(session.provider.as_str())
         .and_then(|rest| rest.strip_prefix(':'))
-        == Some(session_id)
+        .and_then(|rest| rest.strip_prefix(session.session_id.as_str()));
+    match (machine, &session.remote) {
+        (Some(rest), None) => rest.is_empty(),
+        (Some(rest), Some(remote)) => rest.strip_prefix('@') == Some(remote.host.as_str()),
+        (None, _) => false,
+    }
 }
 
 impl App {
@@ -179,10 +185,7 @@ impl App {
         };
         match row {
             Row::Subagent { .. } => false,
-            _ => {
-                keyed_as(&self.panel_key, session.provider, &session.session_id)
-                    && session.touched() == self.panel_stamp
-            }
+            _ => keyed_as(&self.panel_key, session) && session.touched() == self.panel_stamp,
         }
     }
 

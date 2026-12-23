@@ -384,7 +384,7 @@ mod tests {
             s.remote = Some(crate::session::Remote {
                 host: "far".into(),
                 branch: branch.map(str::to_string),
-                skew: None,
+                ..Default::default()
             });
             s
         };

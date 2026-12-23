@@ -64,7 +64,7 @@ pub const SKEW_SECS: u64 = 60;
 /// How long a request to a sibling may take, whole. A poll is a memory read
 /// over there; a forwarded conversation is a transcript parse, which is the
 /// slow end this is sized for.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most one answer may hold, on the wire and once unpacked.
 const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
@@ -1263,16 +1263,35 @@ pub fn fleet() -> Result<(Vec<Arc<Peer>>, Vec<Skipped>), FleetError> {
     discover(&api, &account_id, own.as_deref(), &[]).map_err(|e| FleetError::List(e.to_string()))
 }
 
+/// The machines of `held` that a new listing shows have left the account.
+///
+/// One still on it that could only not be read this time joins `found` as it
+/// was: it goes on being polled where it last answered, so its rows are kept
+/// fresh or known to be stale, and a later listing can still say it has gone.
+fn departed(held: &[Arc<Peer>], found: &mut Vec<Arc<Peer>>, skipped: &[Skipped]) -> Vec<String> {
+    let mut gone = Vec::new();
+    for peer in held {
+        if found.iter().any(|f| f.machine == peer.machine) {
+            continue;
+        }
+        match skipped.iter().any(|s| machine_of(&s.name) == peer.machine) {
+            true => found.push(Arc::clone(peer)),
+            false => gone.push(peer.machine.clone()),
+        }
+    }
+    gone
+}
+
 /// Find and poll this account's other cctops on a thread of their own, for as
 /// long as `report` keeps returning `true`, handing it each sibling's
 /// snapshot as it lands. A sibling that leaves the account is reported once
-/// more, as failed, so its rows are not left looking current.
+/// more, as `None`, so its rows are not kept as those of one that is down.
 ///
 /// `false` when there is nothing to find them with — no account, or one
 /// connected by tunnel token alone, which holds no API token to list
 /// anything — and in a test, which must never reach a real account. Once per
 /// process: the dashboard and a server inside it share one poller.
-pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) -> bool {
+pub fn spawn(mut report: impl FnMut(&str, Option<Snapshot>) -> bool + Send + 'static) -> bool {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some((api, account_id, own)) = account_api() else {
         return false;
@@ -1291,17 +1310,9 @@ pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) ->
                 if listed.is_none_or(|at| at.elapsed() >= REDISCOVER) {
                     let held = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                     match discover(&api, &account_id, own.as_deref(), &held) {
-                        Ok((found, skipped)) => {
-                            for gone in held
-                                .iter()
-                                .filter(|p| !found.iter().any(|f| f.machine == p.machine))
-                            {
-                                if !report(
-                                    &gone.machine,
-                                    Snapshot::Failed(
-                                        "its tunnel is no longer on the account".into(),
-                                    ),
-                                ) {
+                        Ok((mut found, skipped)) => {
+                            for machine in departed(&held, &mut found, &skipped) {
+                                if !report(&machine, None) {
                                     return;
                                 }
                             }
@@ -1325,7 +1336,7 @@ pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) ->
                 }
                 let peers = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                 for peer in peers {
-                    if !report(&peer.machine, peer.poll()) {
+                    if !report(&peer.machine, Some(peer.poll())) {
                         return;
                     }
                 }
@@ -1434,6 +1445,26 @@ mod tests {
         assert!(matches!(peer.poll(), Snapshot::Failed(_)));
         LAST_GOOD.lock().unwrap().insert(host, vec![addr]);
         assert!(matches!(peer.poll(), Snapshot::Rows(_)));
+    }
+
+    /// A renamed tunnel's old name goes; one whose ingress Cloudflare would
+    /// not read this minute is a machine still there — and still held, so the
+    /// listing it is missing from can say it went.
+    #[test]
+    fn only_a_machine_off_the_account_is_reported_gone() {
+        let peer = |name: &str| Arc::new(Peer::fixed(name, "http://127.0.0.1:1", SECRET));
+        let held = [peer("kept"), peer("renamed"), peer("unread")];
+        let skipped = [Skipped {
+            name: format!("{TUNNEL_PREFIX}unread"),
+            why: "its ingress could not be read".into(),
+        }];
+        let mut second = vec![peer("kept"), peer("new")];
+        assert_eq!(departed(&held, &mut second, &skipped), ["renamed"]);
+        assert!(second.iter().any(|p| Arc::ptr_eq(p, &held[2])));
+
+        let mut third = vec![peer("kept"), peer("new")];
+        assert_eq!(departed(&second, &mut third, &[]), ["unread"]);
+        assert_eq!(third.len(), 2);
     }
 
     #[test]

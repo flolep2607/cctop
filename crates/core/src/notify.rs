@@ -243,6 +243,14 @@ impl Notifier {
         }
     }
 
+    /// Stop watching a session whose machine is no longer read. Its row goes,
+    /// and that is not its agent ending.
+    pub fn forget(&mut self, key: &str) {
+        self.watched.remove(key);
+        self.looping.remove(key);
+        self.recent.retain(|r| r.key != key);
+    }
+
     /// Add a clause to this refresh's bell, when the bell is on: `first`
     /// names the news, and `extra` counts the rest of its kind, which the
     /// bell cannot fit and the toasts already name.

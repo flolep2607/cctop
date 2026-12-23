@@ -104,11 +104,16 @@ pub fn private_dir(dir: &Path) -> bool {
 ///
 /// What is inside has to pass [`host_ok`](crate::remote_launch::host_ok) on
 /// its own, or `[-oProxyCommand=…]` would become an option by losing them.
-pub fn ssh_dest(host: &str) -> &str {
-    host.strip_prefix('[')
+pub fn ssh_dest(host: &str) -> String {
+    let (user, address) = match host.rfind('@') {
+        Some(at) => host.split_at(at + 1),
+        None => ("", host),
+    };
+    address
+        .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .filter(|addr| crate::remote_launch::host_ok(addr))
-        .unwrap_or(host)
+        .map_or_else(|| host.to_string(), |addr| format!("{user}{addr}"))
 }
 
 /// How long a master may take over a control command. It answers from this
@@ -550,6 +555,7 @@ mod tests {
     fn an_ipv6_host_loses_its_brackets_and_an_option_does_not() {
         assert_eq!(ssh_dest("[2001:db8::5]"), "2001:db8::5");
         assert_eq!(ssh_dest("[fe80::1%eth0]"), "fe80::1%eth0");
+        assert_eq!(ssh_dest("me@[2001:db8::5]"), "me@2001:db8::5");
         assert_eq!(ssh_dest("me@box"), "me@box");
         assert_eq!(ssh_dest("[-oProxyCommand=x]"), "[-oProxyCommand=x]");
     }

@@ -414,6 +414,16 @@ pub struct Remote {
     /// and the TUI stamps it on as it merges the rows back in. `None` for a
     /// match and for a version not yet known, which draw the same.
     pub skew: Option<crate::fleet::Skew>,
+    /// How long ago its machine was last read, in seconds, once that machine
+    /// has been failing long enough for it to matter. Stamped on like `skew`,
+    /// and `None` for a machine that answers.
+    ///
+    /// Beside the row's state rather than instead of it: those agents may well
+    /// still be running, and rows that all stopped at once would ring for every
+    /// one of them. What it changes is what the row still counts towards — see
+    /// [`Session::counts_as_live`] and
+    /// [`compute_stats`](crate::loader::compute_stats).
+    pub unread_secs: Option<u64>,
 }
 
 /// Tool names that mean "this file was modified", across harnesses.
@@ -502,6 +512,29 @@ impl std::ops::DerefMut for Session {
 }
 
 impl Session {
+    /// [`Discovered::key`], with the machine added for a row from another one.
+    ///
+    /// The same id can be here and there at once — a moved session keeps its
+    /// id, and agent homes get synced — and those are two transcripts. A map
+    /// or a cursor keyed by the id alone takes one for the other, which for a
+    /// delete means the wrong file. A local key carries no machine, so what is
+    /// already saved under one still matches.
+    pub fn key(&self) -> String {
+        let mut key = String::new();
+        self.key_into(&mut key);
+        key
+    }
+
+    /// [`Self::key`] into the caller's buffer — see [`Discovered::key_into`].
+    pub fn key_into<'a>(&self, buf: &'a mut String) -> &'a str {
+        self.found.key_into(buf);
+        if let Some(remote) = &self.remote {
+            buf.push('@');
+            buf.push_str(&remote.host);
+        }
+        buf
+    }
+
     /// Why this session looks stuck in a loop, if it does — see
     /// [`crate::stuck`]. Asked of the row as it is now: only a working local
     /// agent can be looping.
@@ -669,6 +702,12 @@ impl Session {
 
     pub fn is_running(&self) -> bool {
         self.process.is_some() || self.inferred_running
+    }
+
+    /// Whether this row belongs in a total of what is live now: running, on a
+    /// machine that has been read lately. See [`Remote::unread_secs`].
+    pub fn counts_as_live(&self) -> bool {
+        self.is_running() && self.remote.as_ref().is_none_or(|r| r.unread_secs.is_none())
     }
 
     /// True when this row stands for a running process rather than a

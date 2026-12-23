@@ -1257,7 +1257,7 @@ fn delete_confirm() {
     app.panel_key = app.sessions[2].key();
     app.panel_data = Some(SessionData::default());
     app.bottom_tab = tab("Context");
-    app.mode = Mode::DeleteConfirm;
+    app.confirm_on_selected(Mode::DeleteConfirm);
     snap("delete_confirm", &mut app);
 }
 

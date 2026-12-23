@@ -558,7 +558,7 @@ fn ssh_argv(host: &Host, provider: &str, id: &str, dir: &str) -> Result<Vec<Stri
         ]);
     }
     argv.extend([
-        crate::ssh_master::ssh_dest(&host.target).to_string(),
+        crate::ssh_master::ssh_dest(&host.target),
         "--".to_string(),
         format!(
             "exec sh -c {} cctop-open {} {} {} {}",

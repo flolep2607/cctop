@@ -107,7 +107,17 @@ pub fn run(
     {
         let tx = res_tx.clone();
         let mut told: HashMap<String, String> = HashMap::new();
+        let hosts = hosts.clone();
         cctop_core::peer::spawn(move |machine, snapshot| {
+            // Its rows are already coming over ssh.
+            if hosts.iter().any(|h| h.is_sibling(machine)) {
+                return true;
+            }
+            let Some(snapshot) = snapshot else {
+                told.remove(machine);
+                let host = machine.to_string();
+                return tx.send(Response::RemoteGone { host }).is_ok();
+            };
             let answered = matches!(snapshot, cctop_core::fleet::Snapshot::Rows(_));
             if tx
                 .send(Response::Remote {
@@ -844,6 +854,7 @@ fn event_loop(
                             }
                             app.remote_down_told.remove(&host);
                             app.remote_errors.remove(&host);
+                            app.remote_read_at.insert(host.clone(), Instant::now());
                             app.remotes.insert(host, rows);
                         }
                         // The last good snapshot is kept rather than blanked: a
@@ -863,6 +874,10 @@ fn event_loop(
                         }
                     }
                     app.merge_remotes();
+                    rows_changed = true;
+                }
+                Ok(Response::RemoteGone { host }) => {
+                    app.forget_machine(&host);
                     rows_changed = true;
                 }
                 Ok(Response::RemoteVersion { host, probe }) => {

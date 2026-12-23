@@ -805,8 +805,16 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
         // The account's other cctops, found rather than named. The same
         // keep-the-last-rows-and-say-why as an ssh host's poller.
         let remotes = Arc::clone(&remotes);
+        let hosts = options.hosts.clone();
         cctop_core::peer::spawn(move |machine, snapshot| {
-            remember(&remotes, machine, snapshot);
+            // Its rows are already coming over ssh.
+            if hosts.iter().any(|h| h.is_sibling(machine)) {
+                return true;
+            }
+            match snapshot {
+                Some(snapshot) => remember(&remotes, machine, snapshot),
+                None => pollers::forget(&remotes, machine),
+            }
             true
         });
     }
