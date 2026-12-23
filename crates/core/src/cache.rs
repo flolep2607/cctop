@@ -152,12 +152,12 @@ fn disk_id(session: &Session, file: &Path) -> Option<DiskId> {
 /// when files are added or removed. An archived subagent answers with the mtime
 /// it had, so archiving one is not a reason to parse its session again.
 fn cache_key(path: &Path) -> Option<DiskId> {
-    let size = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
+    let size = match archive::stat(path) {
+        Some((_, size)) => size,
         // Only its subagents are left, in the archive: they are all there is to
         // stamp, and without a stamp the pack would be read on every run.
-        Err(_) if archive::is_leftover(path) => 0,
-        Err(_) => return None,
+        None if archive::is_leftover(path) => 0,
+        None => return None,
     };
     let mut stamp = format!(
         "|{}|{}|p{}",
@@ -257,7 +257,7 @@ impl CostCache {
         // Deleted transcripts are the only entries worth a `stat`, and once per
         // process start is enough: an entry whose file merely *changed* is
         // superseded by key on the next `put`, at no IO cost at all.
-        entries.retain(|_, e| e.path.exists() || archive::is_leftover(&e.path));
+        entries.retain(|_, e| archive::stat(&e.path).is_some() || archive::is_leftover(&e.path));
         crate::trace::fact(
             "cache entries",
             format!("{} usable, {} gone", entries.len(), stored - entries.len()),

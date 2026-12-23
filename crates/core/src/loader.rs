@@ -343,13 +343,21 @@ impl Loader {
     /// the light refresh remember liveness as a `Vec<bool>` over the rows it was
     /// given rather than as a set of keys — see [`Self::refresh_live`].
     fn attach_processes(&mut self, sessions: &mut Vec<Session>) {
-        let metrics = self.collector.collect(sessions);
+        // Not a deleted conversation's: a process in its directory is in some
+        // other one, and would make the row look alive.
+        let found: Vec<&session::Discovered> = sessions
+            .iter()
+            .filter(|s| !s.leftover)
+            .map(AsRef::as_ref)
+            .collect();
+        let metrics = self.collector.collect(&found);
         let mut matched = std::collections::HashSet::new();
         // One key buffer for the whole sweep: every row here needs its key only
         // to look something up, and this runs on every light refresh.
         let mut key = String::new();
 
         for s in sessions.iter_mut() {
+            let leftover = s.leftover;
             let key = s.key_into(&mut key);
             // A stopped session has no command line to read, but its provider
             // and surface still say where it ran; without this every row that
@@ -357,7 +365,7 @@ impl Loader {
             if s.harness.is_empty() {
                 s.harness = default_harness(s).into();
             }
-            if let Some(pm) = metrics.get(key) {
+            if let Some(pm) = metrics.get(key).filter(|_| !leftover) {
                 s.process = Some(pm.clone());
                 s.harness = harness_from_process(s, &pm.command).into();
                 matched.insert(key.to_string());

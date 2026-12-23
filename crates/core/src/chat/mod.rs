@@ -170,7 +170,9 @@ pub struct Since {
 /// one database, so its stamp moves when *any* OpenCode session writes — a
 /// poll that reads for nothing, never one that misses a change.
 pub fn stamp_of(path: &Path) -> Option<String> {
-    let (modified, size) = cctop_discovery::archive::stat(path)?;
+    // Itself, unless it is gone and only its archived subagents are left.
+    let read_from = crate::session::conversation_files(path);
+    let (modified, size) = cctop_discovery::archive::stat(read_from.last()?)?;
     let modified = modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?

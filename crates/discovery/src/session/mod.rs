@@ -535,7 +535,20 @@ pub fn workflow_run_dirs(subagents_dir: &Path) -> Vec<PathBuf> {
 /// Read the last `max_bytes` of a file as lossy UTF-8.
 pub fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        // Archived, perhaps, and only to be read from its start.
+        let mut from = crate::archive::open(path).ok()?;
+        let (mut tail, mut part) = (Vec::new(), vec![0; 64 * 1024]);
+        loop {
+            let n = from.read(&mut part).ok()?;
+            tail.extend_from_slice(&part[..n]);
+            let over = tail.len().saturating_sub(max_bytes as usize);
+            tail.drain(..over);
+            if n == 0 {
+                return Some(String::from_utf8_lossy(&tail).into_owned());
+            }
+        }
+    };
     let size = f.metadata().ok()?.len();
     let want = max_bytes.min(size);
     f.seek(SeekFrom::Start(size - want)).ok()?;
