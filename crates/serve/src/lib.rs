@@ -1073,6 +1073,7 @@ pub fn run(argv: &[String]) -> anyhow::Result<i32> {
         cctop_core::telemetry::notice_once();
     }
     cctop_core::telemetry::start();
+    cctop_core::archive::auto::start();
     // Hooks brought in line with this binary, as the dashboard does at every
     // start, and off this thread for the same reason: nothing about serving
     // waits on five agents' config files. Silent when there was nothing to do.

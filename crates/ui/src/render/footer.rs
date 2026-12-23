@@ -339,6 +339,18 @@ fn footer_badges(app: &App) -> Vec<Span<'static>> {
             ),
         ));
     }
+    // The daily archive runs with nobody looking, and what it could not save is
+    // gone in days.
+    let alarm = app
+        .archived
+        .as_ref()
+        .and_then(|run| run.alarm(util::now_ms()));
+    if let Some(alarm) = alarm {
+        badges.push((
+            "archive",
+            Span::styled(format!(" ⚠ {alarm} "), theme::failed()),
+        ));
+    }
     // A vendor incident, or sessions failing against a page that reports all
     // clear. With the faults rather than the states, since either one explains
     // something red on screen.

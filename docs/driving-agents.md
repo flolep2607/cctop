@@ -130,6 +130,38 @@ Three things to know:
   That only pays if you made `cleanupPeriodDays` long: `claude --resume` does
   not find a moved conversation, and `claude --continue` may start a new one.
 
+### Archiving every day
+
+Switch on `auto_archive` in the settings (`,`), and cctop does it once a day
+instead of you:
+
+```toml
+[settings]
+auto_archive = true
+archive_exact = true   # keep images exactly; leave it out for smaller, lossy ones
+```
+
+It is off by default. Unless `archive_exact` is on, images lose some quality for
+good, in copied conversations and in subagents' transcripts alike.
+
+- **Conversations are only copied.** The ones Claude Code deletes within 7 days
+  go first, soonest first, and the originals stay where they are. The daily run
+  cannot use `--move`.
+- **Finished subagents' transcripts are moved**, a day after the last write if
+  their session is closed and after three if it is still running. An original is
+  deleted only once its archive has been read back and matches.
+- **One run a day** for all the dashboards and `cctop serve`s you have open, as
+  `cctop archive --daily`, a process of its own at low priority on one core. The
+  first starts about 10 minutes after you last changed the settings. It ends when
+  the cctop that started it is closed, or when you switch it off, at any moment
+  and without losing anything; the next one goes on.
+- **A disk with less than 1 GB free** is left alone, and the run says so. It is
+  tried again when there is room.
+
+The settings show when the last run was, what it saved and what it could not do,
+and so do `cctop doctor` and `cctop archive`. The footer has a `⚠` when a run
+failed, or when a conversation without a copy is within 3 days of being deleted.
+
 ## Stopping the sessions nobody is using
 
 The other end of resuming. An agent left open for days still holds its memory,

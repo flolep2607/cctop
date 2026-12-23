@@ -244,6 +244,10 @@ package is left to whatever installed it.
   those in their last 7 days into cctop's archive: they keep their row, cost and
   search results, and [resuming one from cctop](docs/driving-agents.md#a-conversation-claude-code-has-deleted)
   puts it back.
+- **Both by themselves.** Switch on `auto_archive` in the settings (`,`) and cctop
+  does this once a day while it runs. It is off by default, because images lose
+  some quality for good unless you also switch on `archive_exact`.
+  [What it does and does not do](docs/driving-agents.md#archiving-every-day).
 
 > [!NOTE]
 > Costs are estimates: tokens times published per-token rates. Subscription
