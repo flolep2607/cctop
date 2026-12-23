@@ -320,7 +320,8 @@ const HOSTS_SHOWN: usize = 2;
 
 impl App {
     /// Start connecting to `host` unless that has begun already — or retry it,
-    /// when `retry` and it was offline.
+    /// when `retry` and it was offline. A host that is connected and has not
+    /// said which agents it has is asked that again.
     pub(super) fn preconnect(&mut self, host: &str, retry: bool) {
         let fresh = match self.ssh_states.get(host) {
             None => true,
@@ -332,6 +333,14 @@ impl App {
             let _ = self
                 .tx
                 .send(worker::Request::Location(Ask::Connect(host.to_string())));
+        } else if retry
+            && let Some(state) = self.ssh_states.get(host)
+            && matches!(state.conn, Conn::Ready { .. })
+            && state.agents.is_none()
+        {
+            let _ = self
+                .tx
+                .send(worker::Request::Location(Ask::Agents(host.to_string())));
         }
     }
 
@@ -450,6 +459,7 @@ impl App {
                 };
                 match result {
                     Ok(home) => {
+                        let first = !matches!(state.conn, Conn::Ready { .. });
                         state.conn = Conn::Ready { home };
                         if state.repos.is_none() {
                             state.repos = Some(Vec::new());
@@ -457,8 +467,7 @@ impl App {
                                 .tx
                                 .send(worker::Request::Location(Ask::Repos(host.clone())));
                         }
-                        if state.agents.is_none() {
-                            state.agents = Some(Vec::new());
+                        if first {
                             let _ = self
                                 .tx
                                 .send(worker::Request::Location(Ask::Agents(host.clone())));
@@ -483,11 +492,14 @@ impl App {
                 }
             }
             Answer::Agents { host, result } => {
-                if let Some(state) = self.ssh_states.get_mut(&host) {
+                if let Some(state) = self.ssh_states.get_mut(&host)
+                    && let Ok(agents) = result
+                {
                     // A failure is "nothing known", not "nothing there": the
                     // launcher then offers what this machine has and sandboxes
-                    // it, which is what it did before it could ask.
-                    state.agents = Some(result.unwrap_or_default());
+                    // it, which is what it did before it could ask — and asks
+                    // again the next time it opens.
+                    state.agents = Some(agents);
                 }
                 // The list the launcher was opened with is now out of date:
                 // the host has agents this machine does not, or lacks ones it
@@ -1317,6 +1329,61 @@ mod tests {
             app.launch_cwd_why.as_deref(),
             Some("no such directory on box")
         );
+    }
+
+    /// `t` on a `--host` row asks the host which agents it has, though it was
+    /// never typed in the field, and starts its own. A lookup that failed is
+    /// neither "it has none" nor the last word.
+    #[test]
+    fn a_launch_from_a_hosts_row_asks_it_what_it_has() {
+        let (mut app, rx) = app_with_requests();
+        app.remote_hosts = vec![cctop_core::fleet::Host::parse("devbox").unwrap()];
+        let mut row = crate::tests::session("away", true, "~/api");
+        row.remote = Some(cctop_core::session::Remote {
+            host: "devbox".into(),
+            ..Default::default()
+        });
+        app.sessions = vec![row];
+        app.refilter();
+        let asks = |rx: &Receiver<worker::Request>| -> Vec<Ask> {
+            rx.try_iter()
+                .filter_map(|r| match r {
+                    worker::Request::Location(ask) => Some(ask),
+                    _ => None,
+                })
+                .collect()
+        };
+        let agents = |asks: &[Ask]| {
+            asks.iter()
+                .any(|a| matches!(a, Ask::Agents(h) if h == "devbox"))
+        };
+
+        app.launch_prompt(LaunchInto::Tab);
+        assert!(matches!(&asks(&rx)[..], [Ask::Connect(h)] if h == "devbox"));
+        app.got_location(Answer::Connected {
+            host: "devbox".into(),
+            result: Ok("/home/me".into()),
+        });
+        assert!(agents(&asks(&rx)));
+        let codex = tabs::Choice::Start(vec!["codex".into()]);
+        let unsure = app.launch_blocked(&codex).expect("nothing known yet");
+        assert!(!unsure.contains("not on devbox"), "{unsure}");
+
+        app.got_location(Answer::Agents {
+            host: "devbox".into(),
+            result: Err("timed out".into()),
+        });
+        assert!(!app.remote_agents_known("devbox"));
+        app.launch_prompt(LaunchInto::Tab);
+        assert!(agents(&asks(&rx)), "a failed lookup is asked again");
+
+        app.got_location(Answer::Agents {
+            host: "devbox".into(),
+            result: Ok(vec!["codex".into()]),
+        });
+        assert_eq!(app.launch_blocked(&codex), None);
+        app.launch_prompt(LaunchInto::Tab);
+        assert!(asks(&rx).is_empty(), "a known host is not asked again");
     }
 
     /// A host that would need a prompt goes offline with the reason, the TUI
