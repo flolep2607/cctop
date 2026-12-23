@@ -388,6 +388,7 @@ pub fn extract(path: &Path) -> SessionData {
     let mut result_ts: HashMap<String, String> = HashMap::new();
     let mut failed_calls: HashSet<String> = HashSet::new();
     let mut ultracode_at: Option<String> = None;
+    let mut compactions = 0;
 
     let read = codex_line::for_each(path, |item| {
         let item_type = item.kind.or_empty();
@@ -413,6 +414,12 @@ pub fn extract(path: &Path) -> SessionData {
         };
         if typed.iter().any(|t| super::says_ultracode(t)) {
             super::latest(&mut ultracode_at, ts);
+        }
+
+        // Not the `context_compacted` event beside it, which some versions
+        // leave out.
+        if item_type == "compacted" {
+            compactions += 1;
         }
 
         if item_type == "turn_context"
@@ -625,6 +632,7 @@ pub fn extract(path: &Path) -> SessionData {
             last_model: model.clone(),
             reasoning_effort,
             ultracode_at,
+            compactions,
             models: if model.is_empty() {
                 vec![]
             } else {
@@ -677,6 +685,7 @@ pub fn extract(path: &Path) -> SessionData {
         last_model: model.clone(),
         reasoning_effort,
         ultracode_at,
+        compactions,
         models: vec![model.clone()],
         model_breakdown: vec![ModelBreakdown {
             model: model.clone(),
@@ -790,6 +799,27 @@ mod tests {
     use crate::pricing::Provider;
     use cctop_discovery::session::codex::turn_ms;
     use serde_json::json;
+
+    /// A compaction is counted from its own record, once, whether or not the
+    /// event that announces it is there too.
+    #[test]
+    fn a_compaction_is_counted_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"timestamp":"t","type":"compacted","payload":{"message":""}}"#,
+                "\n",
+                r#"{"timestamp":"t","type":"event_msg","payload":{"type":"context_compacted"}}"#,
+                "\n",
+                r#"{"timestamp":"t","type":"compacted","payload":{"message":""}}"#,
+                "\n",
+            ),
+        )
+        .expect("rollout");
+        assert_eq!(extract(&path).compactions, 2);
+    }
 
     /// "Last" is the newest message, tool call or reasoning in the rollout. The
     /// token tallies and turn contexts after it, and Codex's own `developer`

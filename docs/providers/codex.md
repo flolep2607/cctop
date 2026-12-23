@@ -100,8 +100,9 @@ what is used, `info.model_context_window` for the ceiling, falling back to
 `config::CODEX_DEFAULT_CTX` (258,400). Codex is the only harness that states its
 own window size, which is why nothing here has to consult a table.
 
-No compaction accounting: the rollout does not say when the window was
-reclaimed, so `compacted` is always false and the CTX% chart has no markers.
+Compactions are counted from the top-level `compacted` records, not from the
+`context_compacted` event that usually accompanies one. Only the count is kept:
+`ContextUsage::compacted` stays false and the CTX% chart has no markers.
 
 ## Liveness
 
@@ -112,6 +113,13 @@ so an unmatched Codex PID falls through to the working-directory match, walking
 *ancestors* to find one: the worker is often a child of `codex-linux-sandbox`
 and has no useful cwd, while the parent carries the managed workspace in
 `--command-cwd` or `--sandbox-policy-cwd`.
+
+One background app-server can run every session (`daemon_auto_start`, on by
+default in 0.157). It is no session's process: `codex_daemons` reads its pid
+from `$CODEX_HOME/app-server-daemon/` and leaves it out of attribution, so no
+row shows its CPU or offers to stop it, and each session attaches to its own
+TUI instead. A turn running there with no TUI attached shows as not running,
+and stopping a TUI may leave its turn going.
 
 If that still finds nothing, the PID is dropped rather than turned into a row.
 Every other provider gets a synthetic "running, no transcript" row for an

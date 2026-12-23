@@ -1985,9 +1985,9 @@ pub struct SessionData {
     /// which is decimated past [`MAX_CTX_POINTS`] and can lose a marker, and
     /// which records nothing at all for a compaction no request followed.
     ///
-    /// Claude Code, Pi and OpenCode, the transcripts that say a compaction
-    /// happened: Claude's boundary entry, Pi's `compaction` entry, OpenCode's
-    /// `compaction` part.
+    /// Claude Code, Codex, Pi and OpenCode, the transcripts that say a
+    /// compaction happened: Claude's boundary entry, Codex's `compacted`
+    /// record, Pi's `compaction` entry, OpenCode's `compaction` part.
     #[serde(default)]
     pub compactions: u32,
     /// When the session last went into ultracode, as its transcript stamps it.
