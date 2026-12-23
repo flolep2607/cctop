@@ -236,6 +236,10 @@ export function useSessions(only?: string): { sessions: Session[] | null; feed: 
       });
       mine.addEventListener("error", () => {
         if (source !== mine) return;
+        // The browser may reopen this same source. Its first event then has to
+        // stop the polling as a new one's would: with both writing the table,
+        // a poll's patch lands on rows the stream moved past its tag.
+        spoke = false;
         // Polling covers the gap; it says `polling` itself once it lands.
         if (poller === undefined) setFeed("down");
         startPolling();
