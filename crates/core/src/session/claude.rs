@@ -2140,6 +2140,35 @@ mod tests {
         assert_eq!(breakdown.total, 1004, "the advisor has its own window");
     }
 
+    /// The long-prompt rates go by the size of one call's prompt, cache
+    /// included, and not by what the calls behind one response add up to.
+    #[test]
+    fn a_long_prompt_is_billed_at_the_long_rates_and_a_long_sum_is_not() {
+        let _rates = pricing::install_test_table(&[(
+            "claude-haiku-5-5",
+            serde_json::json!({
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 5e-7,
+                "cache_read_input_token_cost": 1e-8,
+                "input_cost_per_token_above_100k_tokens": 5e-7,
+                "output_cost_per_token_above_100k_tokens": 2.5e-6,
+                "cache_read_input_token_cost_above_100k_tokens": 5e-8,
+            }),
+        )]);
+        let cost = |tag: &str, iterations: &str| {
+            let line = format!(
+                r#"{{"type":"assistant","requestId":"r1","timestamp":"2026-12-01T10:00:00Z","message":{{"id":"m1","role":"assistant","model":"claude-haiku-5-5","content":[],"usage":{{"input_tokens":10000,"cache_read_input_tokens":80000,"cache_creation_input_tokens":20000,"output_tokens":1000{iterations}}}}}}}"#
+            );
+            extract_lines(tag, &[line]).model_breakdown[0].total
+        };
+        // No part of the prompt is over 100K; the 110K they make together is.
+        let long = cost("long-prompt", "");
+        assert!((long - 0.024).abs() < 1e-9, "{long}");
+        let half = r#"{"type":"message","input_tokens":5000,"cache_read_input_tokens":40000,"cache_creation_input_tokens":10000,"output_tokens":500}"#;
+        let split = cost("split-prompt", &format!(r#","iterations":[{half},{half}]"#));
+        assert!((split - 0.0048).abs() < 1e-9, "{split}");
+    }
+
     /// Fast mode is billed at twice every rate, and `speed` is the only thing
     /// that says a request ran in it.
     #[test]
