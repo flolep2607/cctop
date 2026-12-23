@@ -359,6 +359,9 @@ pub static COST_CACHE_FILE: LazyLock<PathBuf> = LazyLock::new(|| CACHE_DIR.join(
 pub static PRICING_CACHE_FILE: LazyLock<PathBuf> =
     LazyLock::new(|| CACHE_DIR.join("litellm-pricing.json"));
 pub static UI_PREFS_FILE: LazyLock<PathBuf> = LazyLock::new(|| CACHE_DIR.join("ui-prefs.json"));
+/// What the New tab launcher started lately: see [`crate::recent`].
+pub static RECENT_LAUNCHES_FILE: LazyLock<PathBuf> =
+    LazyLock::new(|| CACHE_DIR.join("recent-launches.json"));
 /// Chunk vectors for the topical search, and the fingerprints they were built
 /// from. A cache in the full sense: deleting it costs the second it takes to
 /// build again.
@@ -504,6 +507,7 @@ mod tests {
             &*super::COST_CACHE_FILE,
             &*super::PRICING_CACHE_FILE,
             &*super::UI_PREFS_FILE,
+            &*super::RECENT_LAUNCHES_FILE,
             &*super::BURN_LOG_FILE,
         ] {
             assert!(

@@ -79,6 +79,8 @@ pub mod quota;
 /// How to reach the machine a remote row came from: ssh or a sibling.
 pub mod reach;
 pub mod recall;
+/// What the launcher started lately, to start it again.
+pub mod recent;
 pub mod remote_fs;
 pub mod remote_launch;
 pub mod remote_open;
