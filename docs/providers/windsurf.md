@@ -75,5 +75,10 @@ database, which is not a thing to do behind a running Windsurf — and reporting
 the refusal beats returning success and leaving the row on screen.
 
 There is no resume command, no process to match (Windsurf's agent is the editor
-itself), and no hooks: `access.rs` lists a project's `.windsurfrules` and notes
-that the global rules live in the settings UI, where nothing can read them.
+itself), and no hooks.
+
+`access.rs` does list what is in scope: the global rules in
+`~/.codeium/windsurf/memories/global_rules.md`, the workspace's
+`.windsurf/rules/*.md`, `AGENTS.md` and older `.windsurfrules`, the skills in
+`~/.codeium/windsurf/skills`, `.windsurf/skills` and both `.agents/skills`, and
+the MCP servers in `~/.codeium/windsurf/mcp_config.json`.

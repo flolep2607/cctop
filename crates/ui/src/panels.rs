@@ -1969,6 +1969,10 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
                     .map(|p| util::tildify(&p.to_string_lossy()))
                     .unwrap_or_else(|| "unknown".into())
             ))));
+            lines.extend(agent_files(&cctop_core::access::cursor_layout(
+                &session.label_source,
+            )));
+            lines.push(Line::from(dim(cctop_core::access::CURSOR_NOTE)));
         }
         Provider::OpenCode => {
             lines.push(Line::from(Span::styled(
@@ -2120,50 +2124,9 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
             }
         }
         Provider::Devin => {
-            let files = cctop_core::access::devin_layout(&session.label_source);
-
-            lines.push(Line::from(Span::styled(
-                "── Instructions ──".to_string(),
-                theme::title(),
+            lines.extend(agent_files(&cctop_core::access::devin_layout(
+                &session.label_source,
             )));
-            for (path, _) in &files.instructions {
-                let display = util::tildify(&path.to_string_lossy());
-                match file_section(path, &display, 30) {
-                    Some(block) => lines.extend(block),
-                    None => lines.push(missing(format!("{display} not found"))),
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                "── Skills ──".to_string(),
-                theme::title(),
-            )));
-            // Devin reads skills from several directories; an absent one is
-            // not worth a line, but with none at all the gap needs saying.
-            let installed: Vec<&PathBuf> = files
-                .skills_dirs
-                .iter()
-                .filter(|dir| dir.is_dir())
-                .collect();
-            if installed.is_empty() {
-                lines.push(missing("No skills installed".into()));
-            }
-            for dir in installed {
-                lines.push(Line::from(dim(format!(
-                    "({})",
-                    util::tildify(&dir.to_string_lossy())
-                ))));
-                lines.extend(skill_list(dir));
-            }
-            lines.push(Line::from(Span::styled(
-                "── MCP ──".to_string(),
-                theme::title(),
-            )));
-            for (path, scope) in &files.mcp_files {
-                lines.extend(mcp_from_json(path, scope));
-            }
-            for (path, scope) in &files.legacy_mcp_files {
-                lines.extend(mcp_from_config(path, "mcpServers", scope));
-            }
         }
         Provider::Vibe => {
             lines.push(Line::from(Span::styled(
@@ -2192,17 +2155,59 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
             lines.extend(skill_list(&cctop_core::config::VIBE_HOME.join("skills")));
         }
         Provider::Windsurf => {
-            // Windsurf's global rules live in the editor's own settings UI, not
-            // in a file cctop can point at; only the workspace rules are on disk.
-            lines.push(Line::from(Span::styled(
-                "── Instructions ──".to_string(),
-                theme::title(),
+            lines.extend(agent_files(&cctop_core::access::windsurf_layout(
+                &session.label_source,
             )));
-            match file_section(&cwd.join(".windsurfrules"), "./.windsurfrules", 40) {
-                Some(block) => lines.extend(block),
-                None => lines.push(missing("./.windsurfrules not found".into())),
-            }
         }
+    }
+    lines
+}
+
+/// The instructions, skills and MCP servers of a harness whose files
+/// [`cctop_core::access`] maps.
+fn agent_files(files: &cctop_core::access::AgentFiles) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "── Instructions ──".to_string(),
+        theme::title(),
+    )));
+    for (path, _) in &files.instructions {
+        let display = util::tildify(&path.to_string_lossy());
+        match file_section(path, &display, 30) {
+            Some(block) => lines.extend(block),
+            None => lines.push(missing(format!("{display} not found"))),
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "── Skills ──".to_string(),
+        theme::title(),
+    )));
+    // Skills come from several directories; an absent one is
+    // not worth a line, but with none at all the gap needs saying.
+    let installed: Vec<&PathBuf> = files
+        .skills_dirs
+        .iter()
+        .filter(|dir| dir.is_dir())
+        .collect();
+    if installed.is_empty() {
+        lines.push(missing("No skills installed".into()));
+    }
+    for dir in installed {
+        lines.push(Line::from(dim(format!(
+            "({})",
+            util::tildify(&dir.to_string_lossy())
+        ))));
+        lines.extend(skill_list(dir));
+    }
+    lines.push(Line::from(Span::styled(
+        "── MCP ──".to_string(),
+        theme::title(),
+    )));
+    for (path, scope) in &files.mcp_files {
+        lines.extend(mcp_from_json(path, scope));
+    }
+    for (path, scope) in &files.legacy_mcp_files {
+        lines.extend(mcp_from_config(path, "mcpServers", scope));
     }
     lines
 }

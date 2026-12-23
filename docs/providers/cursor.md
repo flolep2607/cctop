@@ -108,6 +108,19 @@ back up. Callers show the transcript path instead of inventing a flag.
 
 `--install-hooks` writes `~/.cursor/hooks.json` (a flat shape, unlike Claude's
 and Gemini's nested one), so a live Cursor session can report the states its
-transcript cannot express. And `access.rs` lists the project's own
-`.cursorrules`-style file with a note saying the rest — models, settings — lives
-in the editor UI where nothing can read it.
+transcript cannot express. The new-tab launcher and the handoff picker offer
+`cursor-agent` where it is installed.
+
+`access.rs` lists the project's `AGENTS.md`, `.cursor/rules/**/*.mdc` and the
+deprecated `.cursorrules`; the skills in `.agents/skills` and `.cursor/skills`,
+the project's and the home's; and the MCP servers in `~/.cursor/mcp.json` and
+the project's `.cursor/mcp.json`. User Rules, Team Rules and the model settings
+live in the app, and a note says so. An `AGENTS.md` in a subdirectory applies
+there too, and is not listed.
+
+## What is not read: `grok`
+
+The desktop app and the older `cursor-agent` use `~/.cursor`, which is what this
+page covers. The newer `grok` command (Grok Build) keeps its sessions under
+`~/.grok` (`$GROK_HOME`), in a format its docs do not describe, and cctop does
+not read them.
