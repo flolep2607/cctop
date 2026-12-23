@@ -389,7 +389,7 @@ The server tells the agent at start-up what it is for, through MCP's own
 what makes an agent reach for `recall` unprompted, without cctop editing anybody's
 `CLAUDE.md` or `AGENTS.md`.
 
-Seven tools, all read-only — and two more that act, off until you turn them on
+Nine tools, all read-only — and two more that act, off until you turn them on
 (see [Letting agents drive agents](#letting-agents-drive-agents)):
 
 - **`recall`** — the passages of past sessions, from any agent, that answer a
@@ -411,6 +411,10 @@ Seven tools, all read-only — and two more that act, off until you turn them on
   running agents in the same repository and which of those files they have
   already written. The one question an agent cannot answer for itself and pays
   for getting wrong, since a lost edit arrives with no error attached.
+- **`list_worktrees`** — the [`C` view](the-table.md#c--what-is-left-in-every-worktree),
+  read-only: every git worktree and what is left in it, worst first. Give it a
+  `directory` for that repository alone, which is how an agent checks its own
+  leftovers before it finishes.
 - **`get_session_context`** — the same brief `O` writes, for one session.
 - **`search_sessions`** — the full text of every transcript on the machine,
   with a snippet of each match: which *sessions* mention a string, literally.
@@ -435,7 +439,7 @@ Seven tools, all read-only — and two more that act, off until you turn them on
   the server, found among the server's parent processes, so an agent can only
   ever set its own. It writes cctop's record of that plan and nothing else.
 
-None of those eight starts, stops, or types at anything. An agent that can
+None of those nine starts, stops, or types at anything. An agent that can
 *drive* other agents is a much larger proposition than one that can *see* them,
 and the visibility is the half with no downside.
 
