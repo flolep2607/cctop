@@ -1331,6 +1331,31 @@ mod tests {
         );
     }
 
+    /// One listing that timed out is not the directory's answer for the run:
+    /// opening the field again asks again.
+    #[test]
+    fn a_failed_listing_is_asked_again_when_the_field_reopens() {
+        let (mut app, rx) = app_with_requests();
+        told_agents(&mut app, &[]);
+        let dirs = |app: &mut App, dir: Dir| {
+            let state = app.ssh_states.get_mut("devbox").unwrap();
+            state.dirs.insert("~/src".into(), dir);
+        };
+        for broken in [Dir::Failed("timed out".into()), Dir::Missing] {
+            dirs(&mut app, broken);
+            app.edit_launch_cwd();
+            app.launch_cwd_input.set("devbox:~/src/".to_string());
+            app.launch_cwd_edited();
+            assert!(
+                rx.try_iter().any(|r| matches!(
+                    r,
+                    worker::Request::Location(Ask::List { dir, .. }) if dir == "~/src"
+                )),
+                "the directory was not asked about again"
+            );
+        }
+    }
+
     /// `t` on a `--host` row asks the host which agents it has, though it was
     /// never typed in the field, and starts its own. A lookup that failed is
     /// neither "it has none" nor the last word.
