@@ -474,15 +474,19 @@ pub fn find_query(session: &Target, query: &Query) -> Option<Hit> {
                 }
             }
         }
-        // ponytail: an Antigravity row's subagents keep transcripts of their
-        // own that this does not scan; their work is searched from their own
-        // conversation, not their parent's.
-        Provider::Codex
-        | Provider::Cursor
-        | Provider::Devin
-        | Provider::Gemini
-        | Provider::Pi
-        | Provider::Antigravity => {
+        // As for Claude, and an Antigravity subagent has no row of its own to
+        // be found from. The index is only opened when the parent's own
+        // transcript was not enough.
+        Provider::Antigravity => {
+            if !scan_file(file, &mut progress) {
+                for path in super::antigravity::subagent_transcripts(file) {
+                    if scan_file(&path, &mut progress) {
+                        break;
+                    }
+                }
+            }
+        }
+        Provider::Codex | Provider::Cursor | Provider::Devin | Provider::Gemini | Provider::Pi => {
             scan_file(file, &mut progress);
         }
         // `meta.json` is the session's title and stats; the conversation is

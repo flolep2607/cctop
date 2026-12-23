@@ -45,7 +45,7 @@ use cctop_discovery::session::antigravity::{
 };
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn list_sessions() -> Vec<Session> {
     found::list().into_iter().map(Session::from_found).collect()
@@ -304,6 +304,17 @@ pub fn extract(path: &Path) -> SessionData {
     data
 }
 
+/// The transcripts of every subagent a conversation started, at any depth.
+pub(super) fn subagent_transcripts(path: &Path) -> Vec<PathBuf> {
+    let Some((app_dir, id)) = locate(path) else {
+        return Vec::new();
+    };
+    descendants(&summaries(app_dir), &id)
+        .iter()
+        .map(|child| transcript_in(app_dir, child))
+        .collect()
+}
+
 /// The newest step in the transcript's tail that `f` answers for.
 fn last_step<T>(path: &Path, mut f: impl FnMut(&Value) -> Option<T>) -> Option<T> {
     util::scan_tail_escalating(path, |text| {
@@ -386,7 +397,6 @@ mod tests {
     use super::*;
     use crate::pricing::Provider;
     use cctop_discovery::session::antigravity::SUMMARIES_DB;
-    use std::path::PathBuf;
 
     /// An app directory with the summaries index and the given transcripts.
     fn app(name: &str, convs: &[(&str, &str, &str)]) -> PathBuf {
@@ -546,6 +556,17 @@ mod tests {
         assert_eq!(context_window("gemini-4-neon-xhigh"), 524_288);
         assert_eq!(context_window("gemini-pro-orchestrator-neon"), 524_288);
         assert_eq!(context_window("gemini-helium-high"), 524_288);
+    }
+
+    #[test]
+    fn a_subagents_words_are_found_from_its_parent() {
+        let dir = app("search", &[(P, "", PARENT), (C, P, CHILD)]);
+        let mut session = Session::new(Provider::Antigravity, P.into());
+        session.data_file = Some(transcript_in(&dir, P));
+        let hit =
+            super::super::search::find(&super::super::search::Target::of(&session), "README.md");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(hit.is_some());
     }
 
     #[test]
