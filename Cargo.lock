@@ -450,7 +450,6 @@ dependencies = [
  "crossterm",
  "libc",
  "mimalloc",
- "rayon",
  "serde",
  "serde_json",
 ]
