@@ -256,7 +256,8 @@ fn claude_root(session: &Session) -> PathBuf {
     }
 }
 
-type Layout = (
+/// Instruction files, config files, skill directories, and a note.
+pub type Layout = (
     Vec<(PathBuf, &'static str)>,
     Vec<(PathBuf, &'static str)>,
     Vec<PathBuf>,
@@ -305,10 +306,7 @@ fn layout(session: &Session, root: &Path) -> Layout {
             ));
         }
         Provider::Pi => {
-            instructions.push((crate::config::PI_AGENT_DIR.join("AGENTS.md"), "user"));
-            instructions.extend(project("AGENTS.md"));
-            configs.push((crate::config::PI_AGENT_DIR.join("settings.json"), "user"));
-            skills = vec![crate::config::PI_AGENT_DIR.join("skills")];
+            return pi_layout(&session.label_source);
         }
         Provider::Gemini => {
             instructions.push((crate::config::GEMINI_HOME.join("GEMINI.md"), "user"));
@@ -365,6 +363,101 @@ fn layout(session: &Session, root: &Path) -> Layout {
         }
     }
     (instructions, configs, skills, note)
+}
+
+/// Pi's file layout for a session running in `label_source`, shared by
+/// [`layout`] and the terminal panel.
+///
+/// ponytail: Pi also reads context files in every parent of the working
+/// directory, and a `SYSTEM.md` or `APPEND_SYSTEM.md` beside its settings;
+/// none of those are listed.
+pub fn pi_layout(label_source: &str) -> Layout {
+    let agent = &*crate::config::PI_AGENT_DIR;
+    let mut instructions = vec![(pi_context_file(agent), "user")];
+    let mut configs = vec![(agent.join("settings.json"), "user")];
+    let mut skills = vec![
+        agent.join("skills"),
+        crate::config::HOME.join(".agents").join("skills"),
+    ];
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        instructions.push((pi_context_file(cwd), "project"));
+        configs.push((cwd.join(".pi").join("settings.json"), "project"));
+        skills.extend([
+            cwd.join(".pi").join("skills"),
+            cwd.join(".agents").join("skills"),
+        ]);
+    }
+    (instructions, configs, skills, None)
+}
+
+/// The one context file Pi reads in `dir`: the first of these that exists, or
+/// `AGENTS.md` to report as missing.
+fn pi_context_file(dir: &Path) -> PathBuf {
+    [
+        "AGENTS.override.md",
+        "AGENTS.md",
+        "AGENTS.MD",
+        "CLAUDE.md",
+        "CLAUDE.MD",
+    ]
+    .iter()
+    .map(|name| dir.join(name))
+    .find(|path| path.is_file())
+    .unwrap_or_else(|| dir.join("AGENTS.md"))
+}
+
+/// The MCP servers Pi connects to for a session running in `label_source`.
+pub fn pi_mcp_servers(label_source: &str) -> Vec<McpServer> {
+    let project =
+        (!label_source.is_empty()).then(|| Path::new(label_source).join(".pi").join("mcp.json"));
+    pi_mcp_from(
+        &crate::config::PI_AGENT_DIR.join("mcp.json"),
+        project.as_deref(),
+    )
+}
+
+/// Pi's own merge of its two `mcp.json` files. A project entry that says how to
+/// reach a server replaces the person's of that name; one that does not only
+/// adjusts it, and a server switched off is not one the session has.
+///
+/// ponytail: a project's file counts only once the person has trusted the
+/// project, which no file here says, so its servers are listed either way.
+fn pi_mcp_from(user: &Path, project: Option<&Path>) -> Vec<McpServer> {
+    let mut servers: Vec<(McpServer, bool)> = Vec::new();
+    for (path, scope) in [(Some(user), "user"), (project, "project")] {
+        let file = path
+            .and_then(|path| util::read_head(path, 64 * 1024))
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let entries = file
+            .as_ref()
+            .and_then(|file| file.get("mcpServers")?.as_object());
+        for (name, cfg) in entries.into_iter().flatten() {
+            let enabled = cfg.get("enabled").and_then(Value::as_bool);
+            let at = servers.iter().position(|(s, _)| s.name == *name);
+            if ["command", "url", "type"]
+                .iter()
+                .any(|key| cfg.get(key).is_some())
+            {
+                let server = McpServer {
+                    name: name.clone(),
+                    scope,
+                    command: command_of(cfg),
+                };
+                let entry = (server, enabled.unwrap_or(true));
+                match at {
+                    Some(at) => servers[at] = entry,
+                    None => servers.push(entry),
+                }
+            } else if let (Some(at), Some(enabled)) = (at, enabled) {
+                servers[at].1 = enabled;
+            }
+        }
+    }
+    servers
+        .into_iter()
+        .filter_map(|(server, enabled)| enabled.then_some(server))
+        .collect()
 }
 
 /// Devin CLI's documented file layout for a session running in `label_source`.
@@ -572,13 +665,7 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
                 ));
             }
         }
-        Provider::Pi => {
-            out.extend(mcp_from_config(
-                &crate::config::PI_AGENT_DIR.join("settings.json"),
-                "mcpServers",
-                "user",
-            ));
-        }
+        Provider::Pi => out.extend(pi_mcp_servers(&session.label_source)),
         Provider::OpenCode => {
             out.extend(mcp_from_config(
                 &crate::config::OPENCODE_CONFIG_DIR.join("opencode.json"),
@@ -617,8 +704,8 @@ pub fn mcp_from_json(path: &Path, scope: &'static str) -> Vec<McpServer> {
     servers_from(value.get("mcpServers").unwrap_or(&value), scope)
 }
 
-/// Servers out of one key of a general config file — `mcpServers` for Claude,
-/// Gemini and Pi settings, `mcp` for OpenCode's `opencode.json`.
+/// Servers out of one key of a general config file — `mcpServers` for Claude
+/// and Gemini settings, `mcp` for OpenCode's `opencode.json`.
 pub fn mcp_from_config(path: &Path, key: &str, scope: &'static str) -> Vec<McpServer> {
     let Some(text) = util::read_head(path, 64 * 1024) else {
         return Vec::new();
@@ -904,6 +991,53 @@ mod tests {
         )
         .unwrap();
         assert!(mcp_from_config(&settings, "mcpServers", "user").is_empty());
+    }
+
+    /// Pi's project file replaces a server, adjusts one, or switches one off;
+    /// an adjustment to a server nobody defined is not a server.
+    #[test]
+    fn pis_two_mcp_files_are_merged_as_pi_merges_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, project) = (dir.path().join("user.json"), dir.path().join("p.json"));
+        fs::write(
+            &user,
+            r#"{"mcpServers":{"kept":{"command":"a"},"replaced":{"command":"b"},"off":{"url":"https://c"},"on":{"command":"d","enabled":false}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &project,
+            r#"{"$schema":"s","mcpServers":{"replaced":{"url":"https://e"},"kept":{"exposure":"direct"},"off":{"enabled":false},"on":{"enabled":true},"stray":{"exposure":"direct"}}}"#,
+        )
+        .unwrap();
+        let listed = |project: Option<&Path>| -> Vec<(String, &str, String)> {
+            pi_mcp_from(&user, project)
+                .into_iter()
+                .map(|s| (s.name, s.scope, s.command.unwrap_or_default()))
+                .collect()
+        };
+        assert_eq!(
+            listed(Some(&project)),
+            [
+                ("kept".into(), "user", "a".into()),
+                ("replaced".into(), "project", "https://e".into()),
+                ("on".into(), "user", "d".into()),
+            ]
+        );
+        assert_eq!(listed(None).len(), 3, "`on` is off without the project");
+    }
+
+    #[test]
+    fn pi_reads_one_context_file_per_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = || {
+            let (files, ..) = pi_layout(&dir.path().to_string_lossy());
+            files[1].0.file_name().unwrap().to_owned()
+        };
+        assert_eq!(project(), "AGENTS.md", "named as missing");
+        fs::write(dir.path().join("CLAUDE.md"), "x").unwrap();
+        assert_eq!(project(), "CLAUDE.md");
+        fs::write(dir.path().join("AGENTS.override.md"), "x").unwrap();
+        assert_eq!(project(), "AGENTS.override.md");
     }
 
     /// OpenCode keeps its servers under `mcp`, not `mcpServers`, and spells a
