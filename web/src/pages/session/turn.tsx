@@ -43,7 +43,7 @@ function PlainCall({ tool, openAll }: { tool: Tool; openAll: boolean }) {
       <button
         type="button"
         onClick={() => setOpen(!open)}
-        className="hover:bg-muted/70 flex w-full min-w-0 items-baseline gap-2 px-2.5 py-1.5 text-left text-[12.5px]"
+        className="hover:bg-muted/70 flex w-full min-w-0 items-baseline gap-2 px-2.5 py-1.5 text-left text-[12.5px] pointer-coarse:min-h-11 pointer-coarse:items-center"
         aria-expanded={open}
       >
         <ChevronRight className={cn("text-muted-foreground size-3 shrink-0 self-center transition-transform", open && "rotate-90")} />
@@ -123,7 +123,7 @@ export const TurnView = memo(function TurnView({
           <button
             type="button"
             onClick={() => onLink(turn.seq)}
-            className="hover:text-primary ml-auto opacity-0 transition-opacity group-hover:opacity-70 focus-visible:opacity-100"
+            className="hover:text-primary ml-auto opacity-0 transition-opacity group-hover:opacity-70 focus-visible:opacity-100 pointer-coarse:-m-[15px] pointer-coarse:ml-auto pointer-coarse:p-[15px] pointer-coarse:opacity-70"
             title="Copy a link to this turn"
             aria-label="Copy a link to this turn"
           >
@@ -154,7 +154,7 @@ function AgentLink({ id }: { id: string }) {
     <button
       type="button"
       onClick={() => jump(call.seq)}
-      className="hover:text-primary inline-flex min-w-0 items-center gap-0.5 normal-case tracking-normal"
+      className="hover:text-primary inline-flex min-w-0 items-center gap-0.5 normal-case tracking-normal pointer-coarse:-my-3.5 pointer-coarse:min-h-11"
       title="Go to the call that started this agent"
     >
       <ArrowUpRight className="size-3 shrink-0" />
@@ -172,9 +172,9 @@ function HandBack({ turn, marks, isNew }: { turn: Turn; marks: string; isNew: bo
   const call = turn.agent ? calls.get(turn.agent) : undefined;
   const name = call ? agentTitle(call.agent) : turn.from || "";
   return (
-    <div id={"turn-" + turn.seq} className={cn("turn border-t px-4 py-2 first:border-t-0", marks)}>
+    <div id={"turn-" + turn.seq} className={cn("turn border-t px-4 py-2 first:border-t-0 pointer-coarse:py-0", marks)}>
       <div className="text-muted-foreground flex min-w-0 items-center gap-2 text-xs">
-        <button type="button" onClick={() => setOpen(!open)} className="hover:text-foreground flex min-w-0 flex-1 items-center gap-1.5 text-left" aria-expanded={open}>
+        <button type="button" onClick={() => setOpen(!open)} className="hover:text-foreground flex min-w-0 flex-1 items-center gap-1.5 text-left pointer-coarse:min-h-11" aria-expanded={open}>
           <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} />
           <Bot className="size-3.5 shrink-0" />
           <span className="shrink-0 tracking-wider uppercase text-[11px]">from an agent</span>
@@ -182,7 +182,7 @@ function HandBack({ turn, marks, isNew }: { turn: Turn; marks: string; isNew: bo
         </button>
         {isNew && <span className="bg-primary size-1.5 shrink-0 rounded-full" title="New since your last visit" />}
         {call && (
-          <button type="button" onClick={() => jump(call.seq)} className="hover:text-primary inline-flex shrink-0 items-center gap-0.5" title="Go to the call that started this agent">
+          <button type="button" onClick={() => jump(call.seq)} className="hover:text-primary inline-flex shrink-0 items-center gap-0.5 pointer-coarse:min-h-11 pointer-coarse:px-1.5" title="Go to the call that started this agent">
             <ArrowUpRight className="size-3" />
             its call
           </button>
@@ -190,7 +190,7 @@ function HandBack({ turn, marks, isNew }: { turn: Turn; marks: string; isNew: bo
         {turn.ts && <span className="shrink-0 opacity-80">{clock(turn.ts, true)}</span>}
       </div>
       {open && turn.text && (
-        <div className="text-muted-foreground mt-2 pl-5 [&_.md]:text-[13px]">
+        <div className="text-muted-foreground mt-2 pl-5 pointer-coarse:mt-0 pointer-coarse:pb-2 [&_.md]:text-[13px]">
           <Markdown html={turn.html} text={turn.text} />
         </div>
       )}
@@ -228,7 +228,7 @@ function AgentBlock({ tool, agent }: { tool: Tool; agent: AgentCall }) {
   const reportedAt = agent.handback != null ? reported.get(agent.handback) : undefined;
   return (
     <div className={cn("bg-muted/40 mt-2 overflow-hidden rounded-md border", agent.status === "failed" && "border-destructive/50")}>
-      <button type="button" onClick={() => setOpen(!open)} className="hover:bg-muted/70 flex w-full min-w-0 items-start gap-2 px-2.5 py-2 text-left" aria-expanded={open}>
+      <button type="button" onClick={() => setOpen(!open)} className="hover:bg-muted/70 flex w-full min-w-0 items-start gap-2 px-2.5 py-2 text-left pointer-coarse:py-3" aria-expanded={open}>
         <ChevronRight className={cn("text-muted-foreground mt-1 size-3 shrink-0 transition-transform", open && "rotate-90")} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -256,7 +256,7 @@ function AgentBlock({ tool, agent }: { tool: Tool; agent: AgentCall }) {
         <button
           type="button"
           onClick={() => jump(agent.handback!)}
-          className="text-muted-foreground hover:text-primary flex w-full items-center gap-1 border-t px-2.5 py-1.5 text-left text-xs"
+          className="text-muted-foreground hover:text-primary flex w-full items-center gap-1 border-t px-2.5 py-1.5 text-left text-xs pointer-coarse:min-h-11"
         >
           <ArrowUpRight className="size-3 rotate-90" />
           reported back at {clock(reportedAt)}
@@ -275,7 +275,7 @@ function AgentBody({ tool, agent }: { tool: Tool; agent: AgentCall }) {
     <div className="border-t">
       {text && (
         <div className="border-b px-3 py-2">
-          <button type="button" onClick={() => setBrief(!brief)} className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs" aria-expanded={brief}>
+          <button type="button" onClick={() => setBrief(!brief)} className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs pointer-coarse:-my-2 pointer-coarse:min-h-11" aria-expanded={brief}>
             <ChevronRight className={cn("size-3 transition-transform", brief && "rotate-90")} />
             The brief
           </button>
@@ -318,7 +318,7 @@ function AgentTurns({ session, agent, brief }: { session: string; agent: AgentCa
         <button
           type="button"
           onClick={() => loadEarlier().catch((e) => toast.error("Could not read earlier turns: " + String((e as Error).message || e)))}
-          className="text-muted-foreground hover:text-primary w-full px-4 py-2 text-left text-xs"
+          className="text-muted-foreground hover:text-primary w-full px-4 py-2 text-left text-xs pointer-coarse:min-h-11"
         >
           Show earlier turns — {earlier} not drawn
         </button>

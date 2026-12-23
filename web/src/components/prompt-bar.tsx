@@ -44,14 +44,20 @@ export function PromptBar({ session, className, compact }: { session: Session; c
     <div
       role="group"
       aria-label="Permission prompt"
+      // An answer tapped while typing leaves the focus in the box. Taking it
+      // would close the phone's keyboard, and the page would move under the
+      // finger before the tap became a click.
+      onMouseDown={(e) => {
+        if ((e.target as Element).closest("button")) e.preventDefault();
+      }}
       className={cn(
-        "flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5",
+        "flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5 max-sm:flex-wrap",
         question ? "bg-warning/[0.08] border-warning/40" : "bg-destructive/[0.07] border-destructive/30",
         className,
       )}
     >
       {question ? <MessageCircleQuestion className="text-warning size-4 shrink-0" /> : <ShieldAlert className="text-destructive size-4 shrink-0" />}
-      <span className="text-muted-foreground min-w-0 flex-1 truncate text-xs" title={session.asking_for ?? ""}>
+      <span className="text-muted-foreground min-w-0 flex-1 truncate text-xs phone:overflow-y-auto phone:break-words phone:whitespace-pre-wrap max-sm:max-h-32 max-sm:basis-[calc(100%-2rem)] short:max-h-12" title={session.asking_for ?? ""}>
         {session.asking_for ? (
           question ? <span className="text-foreground">{session.asking_for}</span> : <code className="text-foreground font-mono">{session.asking_for}</code>
         ) : question ? "Asking you a question" : "Waiting on a permission prompt"}
@@ -59,11 +65,11 @@ export function PromptBar({ session, className, compact }: { session: Session; c
       {said && <span className={cn("shrink-0 text-xs", said.ok ? "text-success" : "text-destructive")}>{said.text}</span>}
       {answerable ? (
         <>
-          <Button size={compact ? "xs" : "sm"} disabled={busy} onClick={() => go("allow")} title="Press the first option — allow this once">
+          <Button size={compact ? "xs" : "sm"} className="max-sm:h-11 max-sm:flex-1" disabled={busy} onClick={() => go("allow")} title="Press the first option — allow this once">
             <Check />
             Allow
           </Button>
-          <Button size={compact ? "xs" : "sm"} variant="outline" disabled={busy} onClick={() => go("deny")} title="Press Esc — refuse it">
+          <Button size={compact ? "xs" : "sm"} variant="outline" className="max-sm:h-11 max-sm:flex-1" disabled={busy} onClick={() => go("deny")} title="Press Esc — refuse it">
             <X />
             Deny
           </Button>

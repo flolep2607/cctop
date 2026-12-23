@@ -2,7 +2,7 @@
 // the stand-in is the one xterm.js turns into `ESC CR`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { altEnter, isShiftEnter } from "../src/lib/keys.ts";
+import { altEnter, CTRL_KEYS, isShiftEnter, press as pressIn } from "../src/lib/keys.ts";
 
 const press = (key: string, held: Partial<Record<"shiftKey" | "altKey" | "ctrlKey" | "metaKey" | "isComposing", boolean>> = {}) => ({
   key,
@@ -31,14 +31,14 @@ test("only Shift+Enter alone is re-spelled", () => {
 // `keyCode` is the prototype's 0 as a browser's synthetic event's is.
 class FakeKeyboardEvent extends Event {
   key: string;
-  code: string;
   altKey: boolean;
+  ctrlKey: boolean;
   shiftKey: boolean;
-  constructor(type: string, init: { key: string; code: string; altKey: boolean; shiftKey?: boolean; bubbles: boolean; cancelable: boolean }) {
+  constructor(type: string, init: { key: string; altKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; bubbles: boolean; cancelable: boolean }) {
     super(type, init);
     this.key = init.key;
-    this.code = init.code;
-    this.altKey = init.altKey;
+    this.altKey = init.altKey ?? false;
+    this.ctrlKey = init.ctrlKey ?? false;
     this.shiftKey = init.shiftKey ?? false;
   }
   get keyCode() {
@@ -60,4 +60,10 @@ test("the stand-in is Alt+Enter with the keyCode xterm.js reads", () => {
   assert.equal(e.bubbles, true);
   // Not a Shift+Enter itself, or the listener would take its own press.
   assert.ok(!isShiftEnter(e));
+});
+
+test("the touch row's ^C is the press xterm.js turns into 0x03", () => {
+  const c = CTRL_KEYS.find((k) => k.label === "^C")!;
+  const e = pressIn({ KeyboardEvent: FakeKeyboardEvent } as unknown as Window & typeof globalThis, c.key, c.keyCode, { ctrlKey: c.ctrlKey });
+  assert.deepEqual([e.key, e.keyCode, e.ctrlKey, e.altKey], ["c", 67, true, false]);
 });

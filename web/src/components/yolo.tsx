@@ -145,7 +145,7 @@ export function AllowAllButton({ session, compact }: { session: Session; compact
         size={compact ? "xs" : "sm"}
         variant="ghost"
         disabled={busy}
-        className="text-muted-foreground"
+        className="text-muted-foreground max-sm:basis-full"
         onClick={() => setAsking(true)}
         title="Turn on YOLO: this prompt and every later one allowed"
       >
