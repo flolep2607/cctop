@@ -739,6 +739,18 @@ impl App {
         argv: &[String],
         target: &RemoteTarget,
     ) -> Result<(String, Vec<String>), String> {
+        let profile =
+            Self::profile_provider(&[agent_of(argv)]).and_then(|p| self.chosen_profile(p));
+        self.remote_argv_as(argv, target, profile)
+    }
+
+    /// [`App::remote_argv`], under `profile`.
+    fn remote_argv_as(
+        &self,
+        argv: &[String],
+        target: &RemoteTarget,
+        profile: Option<&cctop_core::config::Profile>,
+    ) -> Result<(String, Vec<String>), String> {
         let agent = agent_of(argv);
         let reach = reach_of(argv);
         // A shell is a command, not one of the agents the scan asks about: it
@@ -777,13 +789,11 @@ impl App {
         argv.extend(self.options_for(&agent).options.flags(&agent)?);
         // The account `p` picked, carried the way a local launch carries it:
         // as the environment the sandbox, and so the agent it starts,
-        // inherits. Over ssh it is `env` on the host's line, which is the same
-        // thing said there.
-        let argv = match Self::profile_provider(std::slice::from_ref(&agent))
-            .and_then(|p| self.chosen_profile(p))
-        {
-            Some(profile) => cctop_core::config::argv_under_profile(argv, profile),
-            None => argv,
+        // inherits. Not to the host's own agent: an account is a directory or
+        // a token of this machine's, and the host has neither.
+        let argv = match profile {
+            Some(profile) if !native => cctop_core::config::argv_under_profile(argv, profile),
+            _ => argv,
         };
         Ok(match native {
             true => (
@@ -842,8 +852,20 @@ impl App {
         pane.label = label.clone();
         // A shell is ssh, and a sandbox's files are on the host over ssh.
         pane.transport = Some(cctop_core::reach::Transport::Ssh);
-        if let Some(provider) = Self::profile_provider(std::slice::from_ref(&agent)) {
-            pane.profile = self.chosen_profile(provider).map(|p| p.name.clone());
+        let picked = Self::profile_provider(std::slice::from_ref(&agent))
+            .and_then(|provider| self.chosen_profile(provider));
+        // The host's own agent has the host's own login, whatever was picked;
+        // said only when the pick would have changed something.
+        let mut login = String::new();
+        match self.remote_has(&host, &agent) {
+            false => pane.profile = picked.map(|p| p.name.clone()),
+            true if picked.is_some_and(|p| {
+                !cctop_core::config::argv_under_profile(Vec::new(), p).is_empty()
+            }) =>
+            {
+                login = format!(" with {host}'s own login");
+            }
+            true => {}
         }
         let kept = match pane.outlives_cctop() {
             true => " — it will outlive cctop",
@@ -859,7 +881,10 @@ impl App {
                 self.go_to_tab(self.tabs.len());
             }
         }
-        self.set_status(format!("Started {label} in {}{kept}", target.spelled()));
+        self.set_status(format!(
+            "Started {label} in {}{login}{kept}",
+            target.spelled()
+        ));
     }
 
     /// Start the launcher's pick on a sibling: a tab here running this
