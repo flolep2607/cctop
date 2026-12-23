@@ -1,6 +1,18 @@
 // What the page does inside the framed terminal (rmux's app, under /term/),
 // which is same-origin and vendored unmodified: its patches live out here.
 
+/**
+ * The frame's own window, while there is one this page may touch.
+ *
+ * A frame between two documents has no `documentElement` yet, and one whose
+ * load failed holds the browser's error page, where any touch of the window
+ * throws. Either way a `load` follows once there is something to attach to.
+ */
+export const frameWindow = (frame: HTMLIFrameElement | null) => {
+  const doc = frame?.contentDocument;
+  return doc?.documentElement ? (doc.defaultView as (Window & typeof globalThis) | null) : null;
+};
+
 /** rmux's own word on its socket: "true", "false", or nothing before it loads. */
 const connected = (doc: Document | null | undefined) =>
   doc?.querySelector<HTMLElement>(".share-app")?.dataset.connected;
@@ -61,7 +73,8 @@ export function swipeToWheel(win: Window & typeof globalThis) {
     .share-terminal-shell, .share-terminal-shell * { touch-action: none }
     .share-terminal-shell .xterm-rows { pointer-events: none }
   }`;
-  win.document.head.append(style);
+  // Not in the head, which a document still being read may not have yet.
+  root.append(style);
 
   let drag: { id: number; y: number; moving: boolean } | null = null;
   win.addEventListener("pointerdown", (e) => {

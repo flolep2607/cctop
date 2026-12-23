@@ -1,9 +1,11 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { Component, memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { getJson } from "@/lib/api";
 import { withToken } from "@/lib/config";
-import { freshLinks, swipeToWheel } from "@/lib/frame";
+import { frameWindow, freshLinks, swipeToWheel } from "@/lib/frame";
 import { altEnter, CTRL_KEYS, isShiftEnter, press, TOUCH_KEYS, type TouchKey } from "@/lib/keys";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Empty } from "@/components/empty";
 import { windowRoute } from "@/lib/remote";
 
 // A session's terminal, drawn inside the page. rmux's terminal app is served
@@ -34,8 +36,33 @@ type WindowInfo = { cols: number; rows: number; web?: [number, number][] };
 // Any browser counts — two frames on one agent must not take it in turns.
 const heldByBrowser = (w: WindowInfo) => (w.web ?? []).some(([c, r]) => c === w.cols && r === w.rows);
 
+type FrameProps = {
+  url: string; title: string; name?: string;
+  /** The frame says its link would not connect; the caller mints a fresh one. */
+  onBroken?: () => void;
+};
+
 /**
- * The terminal frame, which also takes the rmux window back when you use it.
+ * The terminal frame, and the end of the road for anything it throws: React
+ * takes the whole page down for an error nobody catches, and the other
+ * terminals and the conversation have nothing to do with this one's.
+ */
+export class TerminalFrame extends Component<FrameProps, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError = () => ({ failed: true });
+  render(): ReactNode {
+    if (!this.state.failed) return <Frame {...this.props} />;
+    return (
+      <Empty on="terminal" bad>
+        This terminal could not be shown. Its agent is still running.
+        <Button size="sm" variant="secondary" onClick={() => this.setState({ failed: false })}>Retry</Button>
+      </Empty>
+    );
+  }
+}
+
+/**
+ * The terminal frame's inside, which also takes the rmux window back when you use it.
  *
  * rmux fits a window to one client — the TUI's or a browser's — and its
  * `latest` setting only moves on attach or resize, never on input. So on the
@@ -50,11 +77,7 @@ const heldByBrowser = (w: WindowInfo) => (w.web ?? []).some(([c, r]) => c === w.
  * size changes. A nudge that does not work, repeated, is a terminal that
  * reflows on every keystroke, which is worse than one at the wrong size.
  */
-export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onBroken }: {
-  url: string; title: string; name?: string;
-  /** The frame says its link would not connect; the caller mints a fresh one. */
-  onBroken?: () => void;
-}) {
+const Frame = memo(function Frame({ url, title, name, onBroken }: FrameProps) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [narrow, setNarrow] = useState(false);
   // rmux's app says so in its own words when its socket is refused or lost —
@@ -96,7 +119,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     const onKey = (e: KeyboardEvent) => {
       // The frame's own realm: an `instanceof` against this window's classes
       // is false for every element in it.
-      const win = frame.contentWindow as (Window & typeof globalThis) | null;
+      const win = frameWindow(frame);
       const target = e.target;
       if (!win || !isShiftEnter(e) || !(target instanceof win.HTMLTextAreaElement)) return;
       if (!target.classList.contains("xterm-helper-textarea")) return;
@@ -104,18 +127,20 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
       e.stopImmediatePropagation();
       target.dispatchEvent(altEnter(win));
     };
-    let wired: Window | null = null;
+    // A signal rather than `removeEventListener`: by then the frame may hold a
+    // document this page may not touch, and asking it anything throws.
+    const off = new AbortController();
     const wire = () => {
-      wired?.removeEventListener("keydown", onKey, true);
-      wired = frame.contentWindow;
-      wired?.addEventListener("keydown", onKey, true);
-      if (wired) swipeToWheel(wired as Window & typeof globalThis);
+      const win = frameWindow(frame);
+      if (!win) return;
+      win.addEventListener("keydown", onKey, { capture: true, signal: off.signal });
+      swipeToWheel(win);
     };
     frame.addEventListener("load", wire);
     wire();
     return () => {
       frame.removeEventListener("load", wire);
-      wired?.removeEventListener("keydown", onKey, true);
+      off.abort();
     };
   }, [url]);
   useEffect(() => {
@@ -159,7 +184,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     // `focus`: it fires on every switch of window and on xterm's own
     // refocusing, which is not someone starting to use this terminal.
     const wire = () => {
-      const win = frame.contentWindow;
+      const win = frameWindow(frame);
       if (!win) return;
       for (const kind of ["keydown", "pointerdown", "wheel"]) win.addEventListener(kind, touched, { capture: true, passive: true });
     };
@@ -197,7 +222,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
 function TouchKeys({ frame }: { frame: React.RefObject<HTMLIFrameElement | null> }) {
   const [ctrl, setCtrl] = useState(false);
   const send = (make: (win: Window & typeof globalThis) => Event) => {
-    const win = frame.current?.contentWindow as (Window & typeof globalThis) | null | undefined;
+    const win = frameWindow(frame.current);
     if (win) win.document.querySelector(".xterm-helper-textarea")?.dispatchEvent(make(win));
   };
   const tap = (k: TouchKey) => {
