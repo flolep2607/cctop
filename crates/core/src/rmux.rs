@@ -318,8 +318,8 @@ pub fn share_link(
 
 /// How long a minted share is kept and handed out again. Well inside the
 /// share's own lifetime ([`SHARE_TTL`]), so a link is never served after the
-/// daemon has expired it; and short enough that a link minted while the way out
-/// was down — a loopback fallback — is retried for a tunnel before long.
+/// daemon has expired it. A loopback link handed out because the way out was
+/// down is not kept at all: see [`worth_keeping`].
 const SHARE_REUSE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// How long rmux keeps a share cctop minted, stated rather than left to the
@@ -354,6 +354,14 @@ pub fn share_link_at(
     fresh: bool,
 ) -> Result<(Share, bool), String> {
     share_link_on(name, false, None, address, fresh)
+}
+
+/// Whether a minted share is the one to hand out again: it leaves this
+/// machine, or the page asking (`page`, its origin) is on this machine and
+/// wanted no more. Any other loopback share stands in for a tunnel that would
+/// not open, and the next ask should try that again.
+fn worth_keeping(tunnelled: bool, page: Option<&str>) -> bool {
+    tunnelled || page.is_some_and(is_loopback_url)
 }
 
 fn share_link_on(
@@ -447,7 +455,9 @@ fn share_link_on(
         }
         None => tunnelled(name, mint, address)?,
     };
-    if let Ok(mut cache) = CACHE.lock() {
+    if worth_keeping(made.1, frontend.filter(|_| embedded))
+        && let Ok(mut cache) = CACHE.lock()
+    {
         cache.get_or_insert_with(HashMap::new).insert(
             key,
             (
@@ -1921,6 +1931,15 @@ mod tests {
         drop_dead_road();
         assert!(!PUBLIC.lock().unwrap().contains_key(&1));
         assert_ne!(crate::tunnel::share_generation(), before);
+    }
+
+    /// One failed tunnel must not leave `W` on a this-machine-only link.
+    #[test]
+    fn a_loopback_link_standing_in_for_a_tunnel_is_not_kept() {
+        assert!(!worth_keeping(false, None));
+        assert!(!worth_keeping(false, Some("https://box.example.test")));
+        assert!(worth_keeping(true, None));
+        assert!(worth_keeping(false, Some("http://127.0.0.1:7777")));
     }
 
     /// A parent link is a cctop session name and nothing else.
