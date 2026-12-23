@@ -1,0 +1,15 @@
+# Advisories `cargo audit` is told to pass over, each because the code it is
+# about is not reached here and the fixed version cannot be taken yet. Remove
+# an entry when its crate moves.
+[advisories]
+ignore = [
+    # capnp: unsound `constant::Reader` and `StructSchema`. The tunnel's
+    # generated code only names `StructSchema` in conversions to capnp's dynamic
+    # values, which nothing calls. The fix is 0.24, which means regenerating
+    # `crates/tunnel/src/proto_gen`.
+    "RUSTSEC-2025-0143",
+    # curve25519-dalek: wrong results from the AVX-512 backend, which 4.x only
+    # compiles on a nightly Rust. The fix is 5.1, and the crate that asks for 4
+    # is `cctop-rmux-web-crypto`.
+    "RUSTSEC-2026-0620",
+]
