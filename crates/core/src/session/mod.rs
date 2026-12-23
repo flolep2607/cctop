@@ -683,6 +683,23 @@ impl Session {
         self.session_id.starts_with("_pid_")
     }
 
+    /// Why this session cannot be resumed as it stands, when Codex has it
+    /// archived: `codex resume` refuses one, naming the command that restores
+    /// it, and would do so in a tab that closes at once.
+    pub fn archived_refusal(&self) -> Option<String> {
+        let archived = self.provider == Provider::Codex
+            && self
+                .data_file
+                .as_ref()
+                .is_some_and(|f| f.iter().any(|part| part == crate::config::CODEX_ARCHIVE));
+        archived.then(|| {
+            format!(
+                "archived in Codex — run `codex unarchive {}` first",
+                self.session_id
+            )
+        })
+    }
+
     /// The command that reopens this session in a terminal, if its provider
     /// has one.
     ///
@@ -1110,6 +1127,21 @@ mod tests {
         for provider in [Provider::Cursor, Provider::Gemini, Provider::Windsurf] {
             assert_eq!(argv(provider), None, "{provider:?} has no resume command");
         }
+    }
+
+    /// `codex resume` refuses an archived session, so cctop says how to restore
+    /// it instead of starting an agent that exits.
+    #[test]
+    fn an_archived_codex_session_says_how_to_restore_it() {
+        let mut s = Session::new(Provider::Codex, "sid".into());
+        s.data_file = Some("/h/.codex/sessions/2026/08/20/rollout-sid.jsonl".into());
+        assert_eq!(s.archived_refusal(), None);
+        s.data_file = Some("/h/.codex/archived_sessions/rollout-sid.jsonl".into());
+        assert!(
+            s.archived_refusal()
+                .unwrap()
+                .contains("codex unarchive sid")
+        );
     }
 
     /// A `_pid_` id names a process, not a conversation — proc::collect mints

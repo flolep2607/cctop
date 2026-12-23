@@ -864,9 +864,16 @@ pub fn claude_projects_roots() -> Vec<PathBuf> {
     profile_roots(Provider::Claude, "projects")
 }
 
+/// `archived_sessions` too: `codex archive` moves a rollout there to tidy
+/// Codex's own picker, and what it cost was spent all the same.
 pub fn codex_sessions_roots() -> Vec<PathBuf> {
-    profile_roots(Provider::Codex, "sessions")
+    let mut roots = profile_roots(Provider::Codex, "sessions");
+    roots.extend(profile_roots(Provider::Codex, CODEX_ARCHIVE));
+    roots
 }
+
+/// Where Codex moves a rollout it has archived, beside `sessions`.
+pub const CODEX_ARCHIVE: &str = "archived_sessions";
 
 pub fn cursor_projects_roots() -> Vec<PathBuf> {
     roots_across_homes(&CURSOR_PROJECTS_ROOT, |h| {

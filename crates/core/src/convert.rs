@@ -933,15 +933,16 @@ fn free_id_codex(home: &Path, wanted: &str) -> (String, bool) {
 }
 
 pub fn codex_id_taken(home: &Path, id: &str) -> bool {
-    let sessions = home.join("sessions");
-    walk(&sessions, 0, &mut |path| {
-        // The stem, not the name: the trailing 36 bytes of `…-<uuid>.jsonl` are
-        // not the uuid, so asking the whole filename for one finds nothing and
-        // every id looks free.
-        path.file_stem()
-            .and_then(|n| n.to_str())
-            .and_then(config::trailing_uuid)
-            == Some(id)
+    ["sessions", config::CODEX_ARCHIVE].iter().any(|root| {
+        walk(&home.join(root), 0, &mut |path| {
+            // The stem, not the name: the trailing 36 bytes of `…-<uuid>.jsonl`
+            // are not the uuid, so asking the whole filename for one finds
+            // nothing and every id looks free.
+            path.file_stem()
+                .and_then(|n| n.to_str())
+                .and_then(config::trailing_uuid)
+                == Some(id)
+        })
     })
 }
 
@@ -1516,6 +1517,10 @@ mod tests {
         let mut t = sample();
         t.session_id = taken.into();
         assert!(!write_codex(&t, &home).unwrap().id_kept);
+
+        // Nor is an archived one free: restoring it would meet the copy.
+        std::fs::rename(home.join("sessions"), home.join(config::CODEX_ARCHIVE)).unwrap();
+        assert!(codex_id_taken(&home, taken));
     }
 
     #[test]

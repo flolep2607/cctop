@@ -13,6 +13,10 @@ Codex files rollouts under `YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`, but
 discovery uses `config::rglob(root, ".jsonl")` — any depth, any name — so a
 layout change costs nothing.
 
+`$CODEX_HOME/archived_sessions/` is read the same way: `codex archive` moves a
+rollout there, and its cost and its text still count. Nothing marks the row as
+archived; resuming it says to run `codex unarchive <id>` first, as Codex would.
+
 Files are sorted by *filename*, not path, before anything is read: the rollout
 name carries its timestamp, and sorting by path would order by whose home the
 file sits in first.

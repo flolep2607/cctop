@@ -317,6 +317,9 @@ pub fn resume(session: &Session) -> Result<Done, Failed> {
     if let Some(moved) = crate::migrate::moved_to(session.provider, &session.session_id) {
         return Err((409, crate::migrate::moved_refusal(&moved)));
     }
+    if let Some(why) = session.archived_refusal() {
+        return Err((409, why));
+    }
     let Some(argv) = session.resume_argv() else {
         return Err((
             409,
