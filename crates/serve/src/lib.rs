@@ -227,10 +227,6 @@ const FAVICON: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 6
     <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#16151a\"/>\
     <circle cx=\"32\" cy=\"32\" r=\"10\" fill=\"#e0a52c\"/></svg>";
 
-/// The web manifest, for a browser that wants to install the page as an app.
-///
-/// Its own route rather than a data: URL in a `<link>` because manifest fetches
-/// are governed by `manifest-src`, which `data:` is not a part of here.
 static FAVICON_P: std::sync::LazyLock<http::Packed> =
     std::sync::LazyLock::new(|| http::Packed::plain(FAVICON.as_bytes()));
 
@@ -244,16 +240,51 @@ static FAVICON_P: std::sync::LazyLock<http::Packed> =
 static SERVICE_WORKER: std::sync::LazyLock<http::Packed> =
     std::sync::LazyLock::new(|| http::Packed::plain(include_bytes!("assets/app/sw.js")));
 
-static MANIFEST_P: std::sync::LazyLock<http::Packed> =
-    std::sync::LazyLock::new(|| http::Packed::plain(MANIFEST.as_bytes()));
+/// The web manifest, for a browser that wants to install the page as an app.
+///
+/// `start_url` carries the token the manifest was asked for with, because an
+/// app on a phone's home screen opens in a cookie jar of its own and would
+/// meet the gate with nothing. It tells the browser nothing new: the request
+/// presented that token. An Access login presents none and gets a bare `/`.
+/// `id` is fixed so a new token is the same app, not a second one.
+///
+/// Its own route rather than a data: URL in a `<link>` because manifest fetches
+/// are governed by `manifest-src`, which `data:` is not a part of here.
+fn manifest(credential: &str) -> String {
+    let start = match credential {
+        "" => "/".to_string(),
+        token => format!("/?t={token}"),
+    };
+    let icon = |src: &str, sizes: &str| serde_json::json!({"src": src, "sizes": sizes, "type": "image/png", "purpose": "any maskable"});
+    serde_json::json!({
+        "name": "cctop",
+        "short_name": "cctop",
+        "id": "/",
+        "display": "standalone",
+        "start_url": start,
+        "icons": [
+            icon("/icon-192.png", "192x192"),
+            icon("/icon-512.png", "512x512"),
+        ],
+        "theme_color": "#16151a",
+        "background_color": "#16151a",
+    })
+    .to_string()
+}
 
-const MANIFEST: &str = concat!(
-    r#"{"name":"cctop","short_name":"cctop","display":"standalone","#,
-    r#""start_url":"/","icons":[{"src":"/favicon.svg","sizes":"any","#,
-    // `r##` rather than `r#` here: the colour hex begins `"#`, which is the
-    // short delimiter's own terminator.
-    r##""type":"image/svg+xml"}],"theme_color":"#16151a","background_color":"#16151a"}"##
-);
+/// The favicon as the PNGs a home screen wants, which takes no SVG: square to
+/// the edge, since the phone cuts its own corners. `None` for any other path.
+fn home_screen_icon(path: &str) -> Option<&'static http::Packed> {
+    static SMALL: std::sync::LazyLock<http::Packed> =
+        std::sync::LazyLock::new(|| http::Packed::plain(include_bytes!("assets/icon-192.png")));
+    static LARGE: std::sync::LazyLock<http::Packed> =
+        std::sync::LazyLock::new(|| http::Packed::plain(include_bytes!("assets/icon-512.png")));
+    match path {
+        "/icon-192.png" => Some(&SMALL),
+        "/icon-512.png" => Some(&LARGE),
+        _ => None,
+    }
+}
 
 /// Baseline gap between usage checks for a standalone `serve`.
 ///
@@ -1361,7 +1392,7 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
         return http::respond_error(stream, Some(&request), 404, share_host::NOT_HERE);
     }
 
-    // The one route in front of the gate. It is aggregate counts, costs and
+    // The one report in front of the gate. It is aggregate counts, costs and
     // short session ids — no transcript, title or prompt — and what it says is
     // meant to be copied into a metrics store, so a scrape config should not
     // have to hold a secret to say it. GET and HEAD only: it is a read, and a
@@ -1384,6 +1415,22 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
             200,
             metrics::CONTENT_TYPE,
             body.as_bytes(),
+        );
+    }
+
+    // A phone fetches a home-screen icon with no credential, and it is a dot on
+    // a tile: nothing about this machine or its sessions.
+    if let Some(icon) = home_screen_icon(&request.path)
+        && request.method != "POST"
+    {
+        return http::respond_packed(
+            stream,
+            &request,
+            "image/png",
+            icon,
+            http::REVALIDATE,
+            "",
+            None,
         );
     }
 
@@ -1586,14 +1633,13 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
             "",
             None,
         ),
-        "/manifest.webmanifest" => http::respond_packed(
+        // `no-store`, which `respond` is: it can carry the token.
+        "/manifest.webmanifest" => http::respond(
             stream,
-            &request,
+            Some(&request),
+            200,
             "application/manifest+json",
-            &MANIFEST_P,
-            http::REVALIDATE,
-            "",
-            None,
+            manifest(credential_of(shared, handed)).as_bytes(),
         ),
         // Behind the token like everything else, which is why the page
         // registers it as `/sw.js?t=…`: the worker reads the token back off its
@@ -2031,11 +2077,7 @@ fn current(shared: &Shared) -> Arc<Snapshot> {
 /// The tag names the build, so it is the same for both credentials, which is
 /// now right: the page carries neither.
 fn app_page(shared: &Shared, stream: &mut TcpStream, request: &Request, handed: Option<Access>) {
-    let credential = match handed {
-        Some(Access::Full) => shared.token.as_str(),
-        Some(Access::ReadOnly) => shared.readonly.as_str(),
-        None => "",
-    };
+    let credential = credential_of(shared, handed);
 
     // Hand the credential back as a cookie so a reload — which has no `?t=`
     // left, the page having stripped it — still gets in. Only a request that
@@ -2228,13 +2270,18 @@ fn config_route(
     access: Access,
     handed: Option<Access>,
 ) {
-    let credential = match handed {
+    let credential = credential_of(shared, handed);
+    let actions = access == Access::Full && shared.actions;
+    http::respond_json(stream, request, &app_config(credential, actions));
+}
+
+/// The token a request may be handed back — the one it presented — or nothing.
+fn credential_of(shared: &Shared, handed: Option<Access>) -> &str {
+    match handed {
         Some(Access::Full) => shared.token.as_str(),
         Some(Access::ReadOnly) => shared.readonly.as_str(),
         None => "",
-    };
-    let actions = access == Access::Full && shared.actions;
-    http::respond_json(stream, request, &app_config(credential, actions));
+    }
 }
 
 /// The config [`config_route`] answers with, as JSON.
@@ -3719,6 +3766,30 @@ mod tests {
         // And what holds a transcript is still never kept.
         let (head, _) = exchange(&guarded, "/api/sessions", auth);
         assert_eq!(header(&head, "Cache-Control"), Some("no-store"));
+    }
+
+    /// An installed page has a cookie jar of its own, so the app starts with the
+    /// token the manifest was fetched with, and that one alone. The icons are
+    /// fetched with nothing; the manifest is not to be had that way.
+    #[test]
+    fn the_manifest_starts_the_app_with_the_token_it_was_asked_for_with() {
+        let guarded = shared("full", "view");
+        let start = |server: &Shared, headers: &str| {
+            let raw = response_of(server, "GET", "/manifest.webmanifest", headers);
+            assert!(raw.contains("Cache-Control: no-store"), "{raw}");
+            let body = raw.split("\r\n\r\n").nth(1).unwrap().to_string();
+            let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+            doc["start_url"].as_str().unwrap().to_string()
+        };
+        let cookie = |t: &str| format!("Cookie: {}={t}\r\n", cookie_name(guarded.port));
+        assert_eq!(start(&guarded, &cookie("full")), "/?t=full");
+        assert_eq!(start(&guarded, &cookie("view")), "/?t=view");
+        assert_eq!(start(&shared("", ""), ""), "/", "--no-token has none");
+        assert!(status_of(&guarded, "GET", "/manifest.webmanifest", "").contains(" 403 "));
+        for icon in ["/icon-192.png", "/icon-512.png"] {
+            // HEAD, since a PNG is not the text `status_of` reads.
+            assert!(status_of(&guarded, "HEAD", icon, "").contains(" 200 "));
+        }
     }
 
     /// The table a page polls when its stream is held up is never kept, yet
