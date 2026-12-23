@@ -296,13 +296,13 @@ export function WorkspacePage() {
 
   return (
     <AppShell live={{ sessions, tabs }}>
-      <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5" data-rendered={tabs !== null || error ? "" : undefined}>
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label="Tabs not on screen">
+      <div className={cn("flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5 phone:flex-nowrap phone:px-2 phone:py-1", maximized && "phone:hidden")} data-rendered={tabs !== null || error ? "" : undefined}>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 phone:flex-nowrap phone:overflow-x-auto phone:[scrollbar-width:none]" aria-label="Tabs not on screen">
           {tabs === null ? (
             <span className="text-muted-foreground text-sm">Reading the tabs…</span>
           ) : closed.length ? (
             closed.map((t) => (
-              <Button key={t.name} variant="outline" size="sm" className="max-w-60 rounded-full" onClick={() => add(t.name)} title={"Add to the workspace · " + shortPath(t.cwd)}>
+              <Button key={t.name} variant="outline" size="sm" className="max-w-60 shrink-0 rounded-full" onClick={() => add(t.name)} title={"Add to the workspace · " + shortPath(t.cwd)}>
                 <StateDot state={dotOfTab(t.state)} />
                 <TransportMark transport={t.transport} />
                 <span className="truncate">{t.label}</span>
@@ -345,8 +345,9 @@ export function WorkspacePage() {
           className={cn(
             "grid min-h-0 flex-1 gap-2.5 px-4 pb-2 phone:grid-cols-1 phone:overflow-y-auto phone:px-2 desk:auto-rows-[minmax(240px,1fr)] desk:grid-cols-[repeat(var(--cols),minmax(0,1fr))]",
             // A tile to a screen, whatever the keyboard leaves of it, with
-            // the next one's edge showing that there is more below.
-            maximized || order.length === 1 ? "phone:auto-rows-[100%]" : "phone:auto-rows-[92%]",
+            // the next one's edge showing that there is more below. Never so
+            // little that the agent's real pty is a few rows: the grid scrolls.
+            maximized || order.length === 1 ? "phone:auto-rows-[max(100%,16rem)]" : "phone:auto-rows-[max(92%,16rem)]",
             dragging && "[&_iframe]:pointer-events-none",
           )}
           style={{ "--cols": maximized ? 1 : n } as React.CSSProperties}
