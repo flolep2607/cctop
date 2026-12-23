@@ -7,7 +7,7 @@
 //! window is.
 
 use super::extract;
-use super::lenient::Lenient;
+use super::lenient::{Lenient, Str};
 use super::pi_line;
 use super::{ContextUsage, Costs, FallbackRates, ModelBreakdown, Session, SessionData, Tokens};
 use crate::util;
@@ -86,6 +86,123 @@ fn dollars(n: &Lenient<f64>) -> f64 {
     n.value().unwrap_or(0.0)
 }
 
+/// The model a usage record that names none is put down to: the one the
+/// conversation was on.
+fn spender(data: &SessionData) -> String {
+    match data.last_model.as_str() {
+        "" => "unknown".to_string(),
+        model => model.to_string(),
+    }
+}
+
+/// What a Pi session was billed for, one usage record at a time.
+///
+/// Every kind of record that carries usage comes through here — a turn, a
+/// tool's own model work, a compaction, a branch summary, cache warming — so
+/// the total is the one Pi's `/session` shows.
+#[derive(Default)]
+struct Spend {
+    breakdown: HashMap<String, (Tokens, Costs)>,
+    rates: FallbackRates,
+    /// When this file was forked from another, if it was. Pi copies the
+    /// history it keeps with its stamps intact, so whatever is older was paid
+    /// for, and is counted, in the parent.
+    ///
+    /// ponytail: with the parent's file deleted, that spend is shown nowhere.
+    forked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Spend {
+    /// `stamp` is the entry's own, which says whether a fork copied it; `ts`
+    /// is when the work was done.
+    fn add(
+        &mut self,
+        data: &mut SessionData,
+        stamp: &Str,
+        model: &str,
+        usage: &pi_line::Usage,
+        ts: &str,
+    ) {
+        if let Some(forked) = self.forked_at
+            && util::parse_ts(stamp.or_empty()).is_some_and(|at| at < forked)
+        {
+            return;
+        }
+        let cache_write = count(&usage.cache_write);
+        let cache_write_1h = count(&usage.cache_write_1h).min(cache_write);
+        let tokens = Tokens {
+            input: count(&usage.input),
+            output: count(&usage.output),
+            cache_read: count(&usage.cache_read),
+            cache_write_5m: cache_write - cache_write_1h,
+            cache_write_1h,
+            reasoning_output: count(&usage.reasoning),
+            total: count(&usage.total_tokens),
+            ..Default::default()
+        };
+        let reported = usage.cost.get().map_or_else(Costs::default, |cost| Costs {
+            input: dollars(&cost.input),
+            output: dollars(&cost.output),
+            cache_read: dollars(&cost.cache_read),
+            cache_write_5m: dollars(&cost.cache_write),
+            total: dollars(&cost.total),
+            ..Default::default()
+        });
+        let billable = tokens.input + tokens.output + tokens.cache_read + tokens.cache_write_5m;
+        let costs = if reported.total > 0.0 || billable == 0 {
+            reported
+        } else {
+            self.rates.costs(model, &tokens).unwrap_or(reported)
+        };
+
+        data.tokens.input += tokens.input;
+        data.tokens.output += tokens.output;
+        data.tokens.cache_read += tokens.cache_read;
+        data.tokens.cache_write_5m += tokens.cache_write_5m;
+        data.tokens.cache_write_1h += tokens.cache_write_1h;
+        data.tokens.reasoning_output += tokens.reasoning_output;
+        data.tokens.total += tokens.total;
+        data.costs.input += costs.input;
+        data.costs.output += costs.output;
+        data.costs.cache_read += costs.cache_read;
+        data.costs.cache_write_5m += costs.cache_write_5m;
+        data.costs.total += costs.total;
+
+        let (mt, mc) = self.breakdown.entry(model.to_string()).or_default();
+        mt.input += tokens.input;
+        mt.output += tokens.output;
+        mt.cache_read += tokens.cache_read;
+        mt.cache_write_5m += tokens.cache_write_5m;
+        mt.cache_write_1h += tokens.cache_write_1h;
+        mt.reasoning_output += tokens.reasoning_output;
+        mt.total += tokens.total;
+        mc.input += costs.input;
+        mc.output += costs.output;
+        mc.cache_read += costs.cache_read;
+        mc.cache_write_5m += costs.cache_write_5m;
+        mc.total += costs.total;
+
+        if let Some(dt) = util::parse_ts(ts) {
+            data.record_cost(&dt, model, costs.total);
+            // `billable` above is only a did-anything-happen check and skips
+            // the 1h cache-write split; the bucket counts everything billed.
+            let billed = tokens.all_input() + tokens.output;
+            *data
+                .tokens_by_day
+                .entry(util::local_date_key(&dt))
+                .or_default()
+                .entry(model.to_string())
+                .or_insert(0) += billed;
+            *data
+                .tokens_by_hour
+                .entry(util::local_hour_key(&dt))
+                .or_default()
+                .entry(model.to_string())
+                .or_insert(0) += billed;
+        }
+    }
+}
+
 /// Parse Pi's documented session JSONL format.
 ///
 /// Usage costs are recorded by Pi and preserved exactly rather than re-estimated
@@ -97,13 +214,18 @@ fn dollars(n: &Lenient<f64>) -> f64 {
 /// whether it failed and, by its own stamp, when it finished.
 pub fn extract(path: &Path) -> SessionData {
     let mut data = SessionData::default();
-    let mut breakdown: HashMap<String, (Tokens, Costs)> = HashMap::new();
-    let mut rates = FallbackRates::default();
+    let mut spend = Spend::default();
     // Call id -> the tool it called, and when the turn that made it was sealed.
     let mut open_calls: HashMap<String, (String, Option<i64>)> = HashMap::new();
 
     let result = pi_line::for_each(path, |entry| {
         match entry.kind.or_empty() {
+            "session" => {
+                if entry.parent_session.get().is_some() {
+                    spend.forked_at = util::parse_ts(entry.timestamp.or_empty());
+                }
+                return;
+            }
             "session_info" => {
                 data.title = entry.name.get().map(str::to_string);
                 return;
@@ -112,8 +234,15 @@ pub fn extract(path: &Path) -> SessionData {
                 data.reasoning_effort = entry.thinking_level.get().map(str::to_string);
                 return;
             }
-            "compaction" => {
-                data.compactions += 1;
+            kind @ ("compaction" | "branch_summary" | "usage") => {
+                data.compactions += u32::from(kind == "compaction");
+                if let Some(usage) = entry.usage.get() {
+                    let model = entry
+                        .model
+                        .get()
+                        .map_or_else(|| spender(&data), str::to_string);
+                    spend.add(&mut data, &entry.timestamp, &model, usage, &entry.ts());
+                }
                 return;
             }
             _ => {}
@@ -122,6 +251,22 @@ pub fn extract(path: &Path) -> SessionData {
             return;
         };
         if message.role.is("toolResult") {
+            if let Some(usage) = message.usage.get() {
+                let model = spender(&data);
+                spend.add(&mut data, &entry.timestamp, &model, usage, &entry.ts());
+            }
+            // Counted as MCP calls only: `tools` already has the one call that
+            // made them.
+            for call in message
+                .nested_calls
+                .get()
+                .and_then(|n| n.calls.get())
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.get()?.name.get())
+            {
+                data.metrics.note_mcp(call);
+            }
             let Some(id) = message.tool_call_id.get() else {
                 return;
             };
@@ -150,81 +295,10 @@ pub fn extract(path: &Path) -> SessionData {
 
         let model = message.model.get().unwrap_or("unknown").to_string();
         data.last_model = model.clone();
+        let ts = entry.ts();
         let no_usage = pi_line::Usage::default();
         let usage = message.usage.get().unwrap_or(&no_usage);
-        let cache_write = count(&usage.cache_write);
-        let cache_write_1h = count(&usage.cache_write_1h).min(cache_write);
-        let tokens = Tokens {
-            input: count(&usage.input),
-            output: count(&usage.output),
-            cache_read: count(&usage.cache_read),
-            cache_write_5m: cache_write - cache_write_1h,
-            cache_write_1h,
-            reasoning_output: count(&usage.reasoning),
-            total: count(&usage.total_tokens),
-            ..Default::default()
-        };
-        let reported = usage.cost.get().map_or_else(Costs::default, |cost| Costs {
-            input: dollars(&cost.input),
-            output: dollars(&cost.output),
-            cache_read: dollars(&cost.cache_read),
-            cache_write_5m: dollars(&cost.cache_write),
-            total: dollars(&cost.total),
-            ..Default::default()
-        });
-        let billable = tokens.input + tokens.output + tokens.cache_read + tokens.cache_write_5m;
-        let costs = if reported.total > 0.0 || billable == 0 {
-            reported
-        } else {
-            rates.costs(&model, &tokens).unwrap_or(reported)
-        };
-
-        data.tokens.input += tokens.input;
-        data.tokens.output += tokens.output;
-        data.tokens.cache_read += tokens.cache_read;
-        data.tokens.cache_write_5m += tokens.cache_write_5m;
-        data.tokens.cache_write_1h += tokens.cache_write_1h;
-        data.tokens.reasoning_output += tokens.reasoning_output;
-        data.tokens.total += tokens.total;
-        data.costs.input += costs.input;
-        data.costs.output += costs.output;
-        data.costs.cache_read += costs.cache_read;
-        data.costs.cache_write_5m += costs.cache_write_5m;
-        data.costs.total += costs.total;
-
-        let (mt, mc) = breakdown.entry(model.clone()).or_default();
-        mt.input += tokens.input;
-        mt.output += tokens.output;
-        mt.cache_read += tokens.cache_read;
-        mt.cache_write_5m += tokens.cache_write_5m;
-        mt.cache_write_1h += tokens.cache_write_1h;
-        mt.reasoning_output += tokens.reasoning_output;
-        mt.total += tokens.total;
-        mc.input += costs.input;
-        mc.output += costs.output;
-        mc.cache_read += costs.cache_read;
-        mc.cache_write_5m += costs.cache_write_5m;
-        mc.total += costs.total;
-
-        let ts = entry.ts();
-        if let Some(dt) = util::parse_ts(&ts) {
-            data.record_cost(&dt, &model, costs.total);
-            // `billable` above is only a did-anything-happen check and skips
-            // the 1h cache-write split; the bucket counts everything billed.
-            let billed = tokens.all_input() + tokens.output;
-            *data
-                .tokens_by_day
-                .entry(util::local_date_key(&dt))
-                .or_default()
-                .entry(model.clone())
-                .or_insert(0) += billed;
-            *data
-                .tokens_by_hour
-                .entry(util::local_hour_key(&dt))
-                .or_default()
-                .entry(model.clone())
-                .or_insert(0) += billed;
-        }
+        spend.add(&mut data, &entry.timestamp, &model, usage, &ts);
 
         for call in message.calls() {
             let name = call.name.get().unwrap_or("unknown");
@@ -240,6 +314,7 @@ pub fn extract(path: &Path) -> SessionData {
                 id.clone(),
                 None,
             );
+            data.metrics.note_mcp(name);
             *data.metrics.tools.entry(name.to_string()).or_insert(0) += 1;
             data.metrics.tool_count += 1;
             if let Some(id) = id {
@@ -267,7 +342,7 @@ pub fn extract(path: &Path) -> SessionData {
         ));
         return data;
     }
-    let mut models: Vec<_> = breakdown.into_iter().collect();
+    let mut models: Vec<_> = spend.breakdown.into_iter().collect();
     models.sort_by(|a, b| a.0.cmp(&b.0));
     data.models = models.iter().map(|(m, _)| m.clone()).collect();
     data.model_breakdown = models
@@ -492,6 +567,71 @@ mod tests {
         assert_eq!(data.tokens.total, 1235);
         assert!((data.costs.total - 0.03).abs() < 1e-9);
         assert_eq!(data.last_model, "m-1");
+    }
+
+    /// Spend outside a turn counts as Pi's own `/session` counts it, against
+    /// the model it names or the one the conversation was on, and names no
+    /// session.
+    #[test]
+    fn usage_outside_the_turns_is_billed_too() {
+        let path = scratch(
+            "usage",
+            concat!(
+                r#"{"type":"session","id":"pi-5","timestamp":"2026-08-05T00:00:00Z","cwd":"/w"}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-08-05T00:00:01Z","message":{"role":"assistant","model":"m-1","usage":{"input":10,"totalTokens":10,"cost":{"total":0.01}},"content":[{"type":"toolCall","id":"c1","name":"codemode","arguments":{}},{"type":"toolCall","id":"c2","name":"mcp__a__b","arguments":{}}]}}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-08-05T00:00:02Z","message":{"role":"toolResult","toolCallId":"c1","usage":{"input":10,"totalTokens":10,"cost":{"total":0.02}},"nestedCalls":{"calls":[{"id":"n1","name":"mcp__a__c"},{"id":"n2","name":"read"}],"complete":true}}}"#,
+                "\n",
+                r#"{"type":"usage","timestamp":"2026-08-05T00:00:03Z","kind":"cache_warm","model":"m-2","usage":{"cacheRead":10,"totalTokens":10,"cost":{"total":0.04}}}"#,
+                "\n",
+                r#"{"type":"compaction","timestamp":"2026-08-05T00:00:04Z","usage":{"input":10,"totalTokens":10,"cost":{"total":0.08}}}"#,
+                "\n",
+                r#"{"type":"branch_summary","timestamp":"2026-08-05T00:00:05Z","usage":{"input":10,"totalTokens":10,"cost":{"total":0.16}}}"#,
+                "\n",
+            ),
+        );
+        let data = extract(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            (data.costs.total - 0.31).abs() < 1e-9,
+            "{}",
+            data.costs.total
+        );
+        assert_eq!(data.tokens.total, 50);
+        assert_eq!(data.last_model, "m-1");
+        assert_eq!(data.compactions, 1);
+        assert_eq!(data.models, ["m-1", "m-2"]);
+        let warmed = &data.model_breakdown[1];
+        assert!((warmed.total - 0.04).abs() < 1e-9);
+        // The MCP tools, called by the model and from a script alike, without
+        // the script's calls becoming the model's.
+        assert_eq!(data.metrics.mcp_tools, ["mcp__a__b", "mcp__a__c"]);
+        assert_eq!(data.metrics.tool_count, 2);
+    }
+
+    /// A fork's file opens with a copy of its parent's history, stamps and
+    /// all, and that was paid for once: in the parent.
+    #[test]
+    fn a_forks_copied_history_is_not_billed_again() {
+        let turns = concat!(
+            "\n",
+            r#"{"type":"message","timestamp":"2026-08-05T00:00:01.000Z","message":{"role":"assistant","model":"m","usage":{"input":10,"totalTokens":10,"cost":{"total":0.5}}}}"#,
+            "\n",
+            r#"{"type":"message","timestamp":"2026-08-05T02:00:00.000Z","message":{"role":"assistant","model":"m","usage":{"input":10,"totalTokens":10,"cost":{"total":0.25}}}}"#,
+            "\n",
+        );
+        let cost = |tag: &str, parent: &str| {
+            let header = format!(
+                r#"{{"type":"session","id":"f","timestamp":"2026-08-05T01:00:00.000Z","cwd":"/w"{parent}}}"#
+            );
+            let path = scratch(tag, &format!("{header}{turns}"));
+            let data = extract(&path);
+            std::fs::remove_file(&path).unwrap();
+            data.costs.total
+        };
+        assert!((cost("fork", r#","parentSession":"/s/a.jsonl""#) - 0.25).abs() < 1e-9);
+        assert!((cost("whole", "") - 0.75).abs() < 1e-9);
     }
 
     /// A tool result over the line cap — a read of a big file — still says
