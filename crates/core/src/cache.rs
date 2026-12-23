@@ -471,6 +471,13 @@ pub struct Store {
 
 impl Store {
     pub fn new() -> Self {
+        // Every cached cost is stamped with the pricing table it came from, so
+        // a store opened before the table is loaded matches nothing, reparses
+        // every transcript, and saves stamps the next cctop cannot use either.
+        // Here rather than in each command, because half of them forgot.
+        if !crate::under_test() && crate::pricing::pricing_epoch() == 0 {
+            crate::pricing::load_cached_pricing();
+        }
         Store {
             mem: Mutex::new(HashMap::new()),
             disk: CostCache::load(),
@@ -843,6 +850,56 @@ impl UiPrefs {
             let _ = crate::util::write_atomic(&config::UI_PREFS_FILE, text.as_bytes(), false);
         }
     }
+
+    /// Save only what changed since `baseline`, the preferences as this process
+    /// last read or wrote them, and move `baseline` up to them.
+    ///
+    /// For the dashboard, which holds its copy for hours: writing all of it put
+    /// back whatever another cctop had changed meanwhile, the install id that
+    /// `cctop telemetry off` had just deleted included.
+    ///
+    /// ponytail: no lock, so two saves within the same few milliseconds can
+    /// still lose one. Take `util::lock_within` if that ever shows.
+    pub fn save_changes(&self, baseline: &mut serde_json::Value) {
+        let Ok(mine) = serde_json::to_value(self) else {
+            return;
+        };
+        if !crate::under_test() {
+            let disk = std::fs::read_to_string(&*config::UI_PREFS_FILE).ok();
+            let merged = merge_prefs(baseline, &mine, disk.as_deref()).to_string();
+            // Not on disk, so still to be written by the next save.
+            if crate::util::write_atomic(&config::UI_PREFS_FILE, merged.as_bytes(), false).is_err()
+            {
+                return;
+            }
+        }
+        *baseline = mine;
+    }
+}
+
+/// `disk` with the preferences that differ between `baseline` and `mine` set to
+/// mine; all of mine when there is nothing usable on disk.
+///
+/// Usable means [`UiPrefs::load`] would take it. Merged into, a file with one
+/// field of the wrong type would keep that field, and every later start would
+/// throw the whole file away.
+fn merge_prefs(
+    baseline: &serde_json::Value,
+    mine: &serde_json::Value,
+    disk: Option<&str>,
+) -> serde_json::Value {
+    let disk = disk
+        .filter(|text| serde_json::from_str::<UiPrefs>(text).is_ok())
+        .and_then(|text| serde_json::from_str(text).ok());
+    let (Some(serde_json::Value::Object(mut out)), Some(all)) = (disk, mine.as_object()) else {
+        return mine.clone();
+    };
+    for (key, value) in all {
+        if baseline.get(key) != Some(value) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out.into()
 }
 
 /// The build script, pulled into the test binary so the cache version can be
@@ -857,6 +914,32 @@ mod build_script {
 mod tests {
     use super::*;
     use crate::pricing::Provider;
+
+    /// Regression: a dashboard left open wrote its whole startup copy back on
+    /// quit, over another's settings and over a deleted install id.
+    #[test]
+    fn a_save_leaves_what_another_cctop_changed_alone() {
+        let mut prefs = UiPrefs {
+            telemetry_id: Some("aaaa".into()),
+            ..UiPrefs::default()
+        };
+        let baseline = serde_json::to_value(&prefs).unwrap();
+        let mut disk = baseline.clone();
+        disk["telemetry_id"] = serde_json::Value::Null;
+        disk["tree"] = true.into();
+        prefs.tool_show_diff = true;
+        let mine = serde_json::to_value(&prefs).unwrap();
+
+        let merged: UiPrefs =
+            serde_json::from_value(merge_prefs(&baseline, &mine, Some(&disk.to_string()))).unwrap();
+        assert_eq!(merged.telemetry_id, None);
+        assert!(merged.tree);
+        assert!(merged.tool_show_diff);
+        assert_eq!(merge_prefs(&baseline, &mine, None), mine);
+        // Valid JSON that does not load is repaired, not carried forward.
+        disk["tree"] = "yes".into();
+        assert_eq!(merge_prefs(&baseline, &mine, Some(&disk.to_string())), mine);
+    }
 
     #[test]
     fn reparse_backoff_scales_with_parse_cost() {

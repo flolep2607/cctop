@@ -63,6 +63,22 @@ type Tail = (
     Option<crate::hook::Permission>,
 );
 
+/// Remote reads under way at once. Each is mostly a wait, and an ssh process;
+/// the requests come one per row the selection crosses, so something has to cap
+/// them.
+const REMOTE_THREADS: usize = 4;
+
+fn pool(threads: usize, name: &'static str) -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("cctop-{name}-{i}"))
+        // Without one, rayon aborts the process when a spawned job panics. The
+        // panic hook has recorded it by now, and all that is lost is an answer.
+        .panic_handler(|_| {})
+        .build()
+        .ok()
+}
+
 #[derive(Default)]
 pub struct Loader {
     /// Behind an `Arc` so a parse can be handed to a pool thread — see
@@ -72,6 +88,10 @@ pub struct Loader {
     /// Small pool for background extraction; `None` if one can't be built, which
     /// just means falling back to rayon's default.
     gentle: Option<rayon::ThreadPool>,
+    /// The pool for reads another machine answers, built when there is one. Not
+    /// `gentle`: every full walk needs a thread of that, and a far side slow to
+    /// answer held them all.
+    remote: OnceLock<Option<rayon::ThreadPool>>,
     collector: proc::Collector,
     rates: HashMap<String, RateState>,
     /// Last known-good context reading, so a tail read that misses doesn't
@@ -99,15 +119,21 @@ pub struct Loader {
     walked: Option<Vec<Session>>,
 }
 
+fn spawn_on(pool: Option<&rayon::ThreadPool>, job: impl FnOnce() + Send + 'static) {
+    match pool {
+        Some(pool) => pool.spawn(job),
+        None => {
+            std::thread::spawn(job);
+        }
+    }
+}
+
 impl Loader {
     pub fn new() -> Self {
         Loader {
             store: OnceLock::new(),
-            gentle: rayon::ThreadPoolBuilder::new()
-                .num_threads(gentle_threads())
-                .thread_name(|i| format!("cctop-extract-{i}"))
-                .build()
-                .ok(),
+            gentle: pool(gentle_threads(), "extract"),
+            remote: OnceLock::new(),
             collector: proc::Collector::new(),
             rates: HashMap::new(),
             context_cache: HashMap::new(),
@@ -162,12 +188,13 @@ impl Loader {
     /// answer travels a channel instead. No pool means a plain thread — the
     /// fallback is "somewhere else", never "on the request loop".
     pub fn gently_spawn(&self, job: impl FnOnce() + Send + 'static) {
-        match self.gentle.as_ref() {
-            Some(pool) => pool.spawn(job),
-            None => {
-                std::thread::spawn(job);
-            }
-        }
+        spawn_on(self.gentle.as_ref(), job);
+    }
+
+    /// [`Self::gently_spawn`] for a job that waits on another machine.
+    pub fn remotely_spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let pool = self.remote.get_or_init(|| pool(REMOTE_THREADS, "remote"));
+        spawn_on(pool.as_ref(), job);
     }
 
     /// Discover, extract, and annotate every session.
@@ -226,21 +253,9 @@ impl Loader {
             let verdict = self.corpus.decide(corpus, now);
             crate::trace::fact("corpus", format!("{verdict:?}"));
             if verdict != fingerprint::Verdict::Recompute
-                && let Some(rows) = &self.walked
+                && let Some(sessions) = self.without_walking(plan)
             {
-                let mut sessions = rows.clone();
-                // Processes are re-read even so. A corpus is unchanged by an
-                // agent *exiting* — the transcript it leaves behind is the file
-                // it had already written — and a monitor that went on showing a
-                // dead process as running would be worse than a slow one.
-                self.attach_processes(&mut sessions);
-                // That sweep can append a row for an agent whose transcript does
-                // not exist yet, and a row with no abbreviated label renders as a
-                // blank cell, so the labels are re-derived here as well.
-                self.abbreviate(&mut sessions);
                 on_discovered(&sessions);
-                self.update_rates(&mut sessions);
-                self.walked = Some(sessions.clone());
                 return sessions;
             }
         }
@@ -289,6 +304,26 @@ impl Loader {
         self.walked = Some(sessions.clone());
 
         sessions
+    }
+
+    /// The last walk's rows with the live ones read again.
+    ///
+    /// Processes too: a corpus is unchanged by an agent *exiting* — the
+    /// transcript it leaves behind is the file it had already written — and a
+    /// monitor that went on showing a dead process as running would be worse
+    /// than a slow one. And the live rows' figures, because a walk is deferred
+    /// precisely while they are being written: the rows as last walked are
+    /// older than what the light refreshes since have shown, and serving those
+    /// sent a busy row's cost and tokens backwards until the next refresh.
+    fn without_walking(&mut self, plan: Plan) -> Option<Vec<Session>> {
+        let mut sessions = self.walked.clone()?;
+        self.refresh_live(plan, &mut sessions);
+        // The refresh can append a row for an agent whose transcript does not
+        // exist yet, and a row with no abbreviated label renders as a blank
+        // cell, so the labels are re-derived here as well.
+        self.abbreviate(&mut sessions);
+        self.walked = Some(sessions.clone());
+        Some(sessions)
     }
 
     /// Shorten every row's working directory against the others, so the labels
@@ -1140,6 +1175,37 @@ pub fn compute_stats(sessions: &[Session]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Machines that never answer hold up neither the walks nor the panels.
+    #[test]
+    fn remote_reads_leave_the_gentle_pool_free() {
+        let loader = Loader::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        for _ in 0..REMOTE_THREADS * 2 {
+            let held = Arc::clone(&held);
+            loader.remotely_spawn(move || {
+                let _ = held.lock().map(|held| held.recv());
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        loader.gently_spawn(move || {
+            let _ = tx.send(());
+        });
+        let answered = rx.recv_timeout(std::time::Duration::from_secs(30));
+        drop(release);
+        assert!(answered.is_ok(), "a remote read held the local pool");
+    }
+
+    /// Without the pool's panic handler this does not fail but abort the run.
+    #[test]
+    fn a_background_job_that_panics_costs_only_itself() {
+        let loader = Loader::new();
+        for _ in 0..gentle_threads() {
+            loader.gently_spawn(|| panic!("a parser bug, on purpose"));
+        }
+        assert_eq!(loader.gently(|| 7), 7);
+    }
     use crate::pricing::Provider;
 
     fn live_as(id: &str, pid: u32) -> Session {
@@ -1198,6 +1264,23 @@ mod tests {
         stamp_tabs(&mut rows, &[], |_| unreachable!());
         assert!(!rows[0].in_tab && !rows[1].in_tab);
         assert!(rows[4].in_tab, "a remote row keeps its machine's word");
+    }
+
+    /// A walk put off because a transcript is being written still serves that
+    /// session's figures as they are, not as the last walk left them.
+    #[test]
+    fn a_walk_put_off_reads_the_live_rows_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.jsonl");
+        std::fs::write(&path, r#"{"type":"assistant","timestamp":"2026-12-23T08:00:01Z","message":{"id":"m","role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":42}}}"#).unwrap();
+        let mut row = live_as("live", u32::MAX);
+        row.data_file = Some(path);
+        let mut loader = Loader::new();
+        assert!(loader.without_walking(Plan::Retail).is_none());
+        loader.walked = Some(vec![row]);
+        let rows = loader.without_walking(Plan::Retail).unwrap();
+        let row = rows.iter().find(|s| s.session_id == "live").unwrap();
+        assert_eq!(row.output_tokens, 42);
     }
 
     fn session_with_day(day: &str, amount: f64) -> Session {

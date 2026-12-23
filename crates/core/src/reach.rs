@@ -249,7 +249,7 @@ impl Reach {
     /// asked of a sibling's serve — the same document either way.
     fn ask(&self, args: &[&str], path: &str, query: &str) -> Result<String, String> {
         match self {
-            Reach::Ssh(host) => host.run_within(args, peer::HTTP_TIMEOUT),
+            Reach::Ssh(host) => host.run_within(args, ANSWER_WITHIN),
             Reach::Peer(peer) => {
                 let answer = peer.send("GET", path, query, None)?;
                 if answer.status != 200 {
@@ -261,6 +261,10 @@ impl Reach {
         }
     }
 }
+
+/// How long a far cctop has to answer one read over ssh. Long, because the first
+/// one of a big transcript parses it; a sibling's own limit is its HTTP client's.
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A query value with everything but the unreserved characters escaped. An
 /// agent id is one already, so this is the belt to the session's own check.

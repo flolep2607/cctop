@@ -426,12 +426,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     if args.install_alias || args.remove_alias {
-        let changed = if args.install_alias {
+        let edited = if args.install_alias {
             alias::install()
         } else {
             alias::remove()
         };
-        match changed.as_slice() {
+        match edited.changed.as_slice() {
+            [] if !edited.failed.is_empty() => {}
             [] => eprintln!("No shell startup file needed changing."),
             files => {
                 for f in files {
@@ -439,6 +440,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 eprintln!("Restart your shell, or source the file, to pick it up.");
             }
+        }
+        if !edited.failed.is_empty() {
+            anyhow::bail!("{}", edited.failed.join("\n"));
         }
         return Ok(());
     }

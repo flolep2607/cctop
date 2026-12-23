@@ -382,6 +382,11 @@ const WSL_POWERSHELL: &[&str] = &[
     "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe",
 ];
 
+/// How long a helper has to hand over an image. The person's key press waits for
+/// it, on the thread that draws, so that keys typed after it stay after it; a
+/// PowerShell that hung there froze cctop for good.
+const IMAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Helper {
     /// The command, then the places it might be when the name alone misses.
     fn programs(&self) -> Vec<&'static str> {
@@ -411,14 +416,14 @@ impl Helper {
         // be asking the same clipboard.
         let mut out = None;
         for program in self.programs() {
-            let attempt = Command::new(program)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output();
-            if let Ok(done) = attempt {
-                out = Some(done);
-                break;
+            match crate::util::output_within(Command::new(program).args(&args), IMAGE_DEADLINE) {
+                Ok(done) => {
+                    out = Some(done);
+                    break;
+                }
+                // It is here and hung, which another spelling of it would too.
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Attempt::Empty,
+                Err(_) => {}
             }
         }
         let Some(out) = out else {

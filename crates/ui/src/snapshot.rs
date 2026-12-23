@@ -922,6 +922,7 @@ fn recall_view() {
         ],
         topical: false,
         sessions_matched: 3,
+        elsewhere: 0,
     });
     view.selected = 1;
     app.recall = Some(view);

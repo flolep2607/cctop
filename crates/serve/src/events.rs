@@ -110,11 +110,7 @@ pub(crate) fn events_every(
                 },
                 Some(id) => {
                     let rows = &snapshot.built(&shared.store).rows;
-                    let row = rows
-                        .iter()
-                        .find(|(sid, _)| sid == id)
-                        .or_else(|| rows.iter().find(|(sid, _)| sid.starts_with(id.as_str())))
-                        .map(|(_, r)| r.clone());
+                    let row = row_of(rows, id).map(str::to_string);
                     // Only when it moved: a refresh that changed some other
                     // row is nothing to this page.
                     match row {
@@ -166,6 +162,62 @@ pub(crate) fn events_every(
         "close",
         serde_json::json!({ "by": by, "sent": sent }),
     );
+}
+
+/// The one row a session page follows, by its id or the start of it.
+pub(crate) fn row_of<'a>(rows: &'a [(String, String)], id: &str) -> Option<&'a str> {
+    rows.iter()
+        .find(|(sid, _)| sid == id)
+        .or_else(|| rows.iter().find(|(sid, _)| sid.starts_with(id)))
+        .map(|(_, row)| row.as_str())
+}
+
+/// How long a polled table is remembered: many polls, and no longer than a page
+/// that stopped asking is worth holding memory for.
+pub(crate) const POLLED_FOR: Duration = Duration::from_secs(60);
+
+/// The table for a page that polls it, and the tag to send it under.
+///
+/// A page that says `rows=patch` and names a table it was sent lately, in
+/// `If-None-Match`, is answered with what moved since as [`table_patch`] says
+/// it: an object, where a table is an array. A live row's CPU figure changes
+/// on every refresh, so without this the tag never matched while an agent ran
+/// and a phone behind a quick tunnel fetched every row every five seconds.
+///
+/// By tag rather than by version, which starts again with the server.
+///
+/// Only the rows are remembered, and `publish` drops them after
+/// [`POLLED_FOR`]: eight tables of a busy machine are tens of megabytes, which
+/// outlived the last page that polled.
+pub(crate) fn polled_table(
+    shared: &Shared,
+    snapshot: &Arc<Snapshot>,
+    request: &Request,
+) -> (String, String) {
+    /// How many tables are remembered: one is made per refresh at most, so
+    /// this outlasts a five-second poll with a couple of pages out of step.
+    const KEPT: usize = 8;
+    let now = snapshot.built(&shared.store);
+    let tag = http::etag_of(now.json.as_bytes());
+    if request.query.get("rows").is_none_or(|v| v != "patch") {
+        return (tag, now.json.clone());
+    }
+    let mut held = None;
+    if let Ok(mut polled) = shared.polled.lock() {
+        held = polled
+            .iter()
+            .find(|(t, ..)| request.holds(t))
+            .map(|(_, rows, _)| Arc::clone(rows));
+        // Taken out and put back when it is there, so its age is since a page
+        // last had it and not since it was new.
+        polled.retain(|(t, ..)| *t != tag);
+        polled.push_back((tag.clone(), Arc::clone(&now.rows), Instant::now()));
+        if polled.len() > KEPT {
+            polled.pop_front();
+        }
+    }
+    let delta = held.and_then(|before| table_patch(&before, &now.rows));
+    (tag, delta.unwrap_or_else(|| now.json.clone()))
 }
 
 /// A token that changes when session `id`'s conversation may have, sent to its

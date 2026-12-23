@@ -155,6 +155,13 @@ fn is_api_error_event(item: &serde_json::Value) -> bool {
     if matches!(kind, "error" | "api_error") || matches!(subtype, "api_error" | "error") {
         return true;
     }
+    // Claude Code writes a refused turn — a spent weekly or session limit, an
+    // unreachable API, an expired login — as an ordinary assistant text
+    // message from model `<synthetic>`, flagged only by this. Unread, the
+    // text block made it a finished answer: the user's turn, not an error.
+    if item["isApiErrorMessage"] == true {
+        return true;
+    }
     let payload = item.get("payload").unwrap_or(item);
     matches!(
         payload.get("type").and_then(serde_json::Value::as_str),
@@ -326,6 +333,20 @@ mod tests {
 
         let error = json!({"type": "system", "subtype": "api_error"});
         assert!(is_api_error_event(&error));
+
+        // The shape Claude Code writes for a spent limit, as found on disk.
+        let limit = json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "error": "rate_limit",
+            "message": {"model": "<synthetic>", "role": "assistant", "content": [
+                {"type": "text", "text": "You've hit your weekly limit · resets Nov 1, 6am (Pacific/Auckland)"}
+            ]}
+        });
+        assert_eq!(
+            activity_of(Provider::Claude, &limit),
+            Some(ActivityState::ApiError)
+        );
     }
 
     #[test]

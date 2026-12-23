@@ -291,6 +291,102 @@ pub mod frame {
     }
 }
 
+/// The size to give a vt100 screen for `rows`×`cols`: never under 2×2.
+///
+/// vt100 0.16 panics below that. A line that wraps in a single row counts its
+/// way to row -1, and a wide character never fits a single column. A row or a
+/// column too many is only never drawn.
+pub fn screen_size(rows: u16, cols: u16) -> (u16, u16) {
+    (rows.max(2), cols.max(2))
+}
+
+/// Resize `parser`'s screen, which must never be done with `set_size` alone.
+///
+/// vt100 0.16 cuts a row without looking at what it cut: a double-width
+/// character across the new edge keeps its left half with no right half behind
+/// it, and the next byte that erases or overwrites that cell panics — on the
+/// thread that draws. So the orphans are blanked here, with an insert at the
+/// last column, whose own trim does what the resize forgot. (vt100 0.17 fixes
+/// this, but tui-term still pins 0.16.)
+///
+/// The screen is swapped into a parser of its own for that: the live one may be
+/// halfway through a sequence the agent is still sending, and the callbacks must
+/// not hear from us.
+///
+/// ponytail: in origin mode the cursor cannot leave the scroll region, so an
+/// orphan on a row outside it is missed. Nothing cctop hosts draws that way.
+pub fn resize_screen<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>, rows: u16, cols: u16) {
+    let (rows, cols) = screen_size(rows, cols);
+    let shrinks = cols < parser.screen().size().1;
+    parser.screen_mut().set_size(rows, cols);
+    if !shrinks {
+        return;
+    }
+    let scrollback = parser.screen().scrollback();
+    let mut scratch = vt100::Parser::new(1, 1, 0);
+    std::mem::swap(parser.screen_mut(), scratch.screen_mut());
+    // Both screens were cut, so both are walked, ending on the one in use.
+    let toggles: [&[u8]; 2] = match scratch.screen().alternate_screen() {
+        true => [b"\x1b[?47l", b"\x1b[?47h"],
+        false => [b"\x1b[?47h", b"\x1b[?47l"],
+    };
+    for toggle in toggles {
+        scratch.process(toggle);
+        scratch.screen_mut().set_scrollback(0);
+        let orphans: Vec<u16> = (0..rows)
+            .filter(|row| {
+                let edge = scratch.screen().cell(*row, cols - 1);
+                edge.is_some_and(vt100::Cell::is_wide)
+            })
+            .collect();
+        if orphans.is_empty() {
+            continue;
+        }
+        let (row, col) = scratch.screen().cursor_position();
+        // Where "row 1" is: the top of the scroll region in origin mode.
+        scratch.process(b"\x1b[H");
+        let top = scratch.screen().cursor_position().0;
+        for orphan in orphans.into_iter().filter(|row| *row >= top) {
+            scratch.process(format!("\x1b[{};{cols}H\x1b[@", orphan - top + 1).as_bytes());
+        }
+        let row = row.saturating_sub(top) + 1;
+        scratch.process(format!("\x1b[{row};{}H", col + 1).as_bytes());
+    }
+    scratch.screen_mut().set_scrollback(scrollback);
+    std::mem::swap(parser.screen_mut(), scratch.screen_mut());
+}
+
+/// Input held for an agent that is not reading, beyond which more is refused.
+/// Far past anything typed; a paste is taken whole or not at all, so one paste
+/// may go over.
+const UNSENT_MAX: usize = 1 << 20;
+
+/// The shim's socket, written without ever waiting for it.
+///
+/// Per call rather than `O_NONBLOCK`, which belongs to the open file and so
+/// would also turn the reader thread's blocking read into a busy loop.
+struct NoWait(std::os::unix::net::UnixStream);
+
+impl Write for NoWait {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `buf` is valid for its length and the socket is open.
+        let sent = unsafe {
+            libc::send(
+                self.0.as_raw_fd(),
+                buf.as_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        usize::try_from(sent).map_err(|_| std::io::Error::last_os_error())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// One thing the shim said, kept in order so a resize is applied to the parser
 /// before the redraw the agent sent in response to it.
 enum Event {
@@ -301,6 +397,13 @@ enum Event {
 /// A live connection to the shim driving one agent.
 pub struct Attach {
     input: Box<dyn Write + Send>,
+    /// What the shim had no room for yet, oldest first. An agent that has
+    /// stopped reading its terminal fills the pty and then the socket, and a
+    /// blocking write there stopped the whole dashboard with it — so what does
+    /// not fit waits here, and [`Attach::pump`] offers it again.
+    unsent: Vec<u8>,
+    /// Input was dropped because `unsent` was full, until someone is told.
+    refused: bool,
     /// Closes the connection from both ends when the watcher goes away.
     ///
     /// Dropping the writer is not enough: the reader thread holds its own handle
@@ -340,6 +443,8 @@ pub struct Attach {
 impl Attach {
     /// Fold whatever has arrived into the screen. True when it changed.
     pub fn pump(&mut self) -> bool {
+        // A write that fails here is a hangup, which `closed` reports.
+        let _ = self.offer_unsent();
         let events = {
             let mut pending = self
                 .pending
@@ -366,7 +471,7 @@ impl Attach {
                         cast.resize(cols, rows);
                     }
                     self.size = (cols, rows);
-                    self.parser.screen_mut().set_size(rows, cols);
+                    resize_screen(&mut self.parser, rows, cols);
                 }
             }
         }
@@ -478,6 +583,8 @@ impl Attach {
     pub fn for_test_into(input: Box<dyn Write + Send>) -> Self {
         Attach {
             input,
+            unsent: Vec::new(),
+            refused: false,
             close: Box::new(|| {}),
             pending: std::sync::Arc::default(),
             closed: std::sync::Arc::default(),
@@ -500,6 +607,11 @@ impl Attach {
     /// every watcher at once, and it arrives as a size frame rather than here.
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
         if (cols, rows) == self.requested || cols == 0 || rows == 0 {
+            return true;
+        }
+        // Asked again on a later frame rather than dropped: `requested` is what
+        // says it was asked at all.
+        if self.unsent.len() > UNSENT_MAX {
             return true;
         }
         self.requested = (cols, rows);
@@ -580,12 +692,13 @@ impl Attach {
             true => format!("\x1b[200~{body}\x1b[201~").into_bytes(),
             false => body.into_bytes(),
         };
-        for chunk in bytes.chunks(PASTE_CHUNK) {
-            if !self.send(&frame::encode(frame::KEYS, chunk)) {
-                return false;
-            }
-        }
-        true
+        // Handed over in one go, so it is taken or refused whole: half a paste
+        // would leave the agent inside a bracket that never closes.
+        let frames: Vec<u8> = bytes
+            .chunks(PASTE_CHUNK)
+            .flat_map(|chunk| frame::encode(frame::KEYS, chunk))
+            .collect();
+        self.send(&frames)
     }
 
     /// Scroll the wheel at `(col, row)`, given pane-relative and zero-based.
@@ -714,8 +827,11 @@ impl Attach {
         self.send(&frame::encode(frame::KEYS, &bytes))
     }
 
+    /// Queue `bytes` for the shim and send what fits now. Returns false once the
+    /// connection is gone; input refused because the agent is not reading is
+    /// not that, and is reported by [`Attach::take_refused`].
     fn send(&mut self, bytes: &[u8]) -> bool {
-        // `bytes` is one whole frame: kind byte, four length bytes, payload.
+        // `bytes` is whole frames: kind byte, four length bytes, payload.
         // Split it back out for the log rather than trusting the caller's say.
         if crate::elog::level() >= crate::elog::Level::Events {
             let (kind, payload) = match bytes.len() {
@@ -730,10 +846,37 @@ impl Attach {
                 serde_json::json!({ "frame": kind.to_string() }),
             );
         }
-        self.input
-            .write_all(bytes)
-            .and_then(|()| self.input.flush())
-            .is_ok()
+        if self.unsent.len() > UNSENT_MAX {
+            self.refused = true;
+            return !self.closed();
+        }
+        self.unsent.extend_from_slice(bytes);
+        self.offer_unsent().is_ok()
+    }
+
+    /// Write as much of `unsent` as the shim takes without waiting.
+    fn offer_unsent(&mut self) -> std::io::Result<()> {
+        let mut sent = 0;
+        let result = loop {
+            if sent == self.unsent.len() {
+                break self.input.flush();
+            }
+            match self.input.write(&self.unsent[sent..]) {
+                Ok(0) => break Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        self.unsent.drain(..sent);
+        result
+    }
+
+    /// Whether input was dropped since this was last asked, because the agent
+    /// has stopped reading its terminal.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
     }
 }
 
@@ -1043,8 +1186,11 @@ pub fn attach(pid: u32) -> Option<Attach> {
         hangup.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     let closer = stream.try_clone().ok()?;
+    let (rows, cols) = screen_size(size.1, size.0);
     Some(Attach {
-        input: Box::new(stream),
+        input: Box::new(NoWait(stream)),
+        unsent: Vec::new(),
+        refused: false,
         close: Box::new(move || {
             let _ = closer.shutdown(std::net::Shutdown::Both);
         }),
@@ -1053,7 +1199,7 @@ pub fn attach(pid: u32) -> Option<Attach> {
         size,
         requested: (0, 0),
         assume_extended: false,
-        parser: vt100::Parser::new_with_callbacks(size.1, size.0, SCROLLBACK, Signals::default()),
+        parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Signals::default()),
         cast: None,
     })
 }
@@ -1785,6 +1931,8 @@ mod tests {
         let written = sink.0.clone();
         let attach = Attach {
             input: Box::new(sink),
+            unsent: Vec::new(),
+            refused: false,
             close: Box::new(|| {}),
             pending: std::sync::Arc::default(),
             closed: std::sync::Arc::default(),
@@ -1819,6 +1967,83 @@ mod tests {
             ]
             .concat()
         );
+    }
+
+    /// Regression: these wrote to the socket until it had taken everything, on
+    /// the thread that draws, so a big paste into an agent that had stopped
+    /// reading froze cctop for good.
+    #[test]
+    fn an_agent_that_is_not_reading_does_not_hold_up_a_paste() {
+        use std::io::Read;
+        let (mut shim, ours) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let (mut attach, _) = probe();
+        attach.input = Box::new(NoWait(ours));
+        let text = "x".repeat(2 * UNSENT_MAX);
+        assert!(attach.send_paste(&text));
+        assert!(!attach.take_refused(), "one paste is taken whole");
+        assert!(attach.send_paste("more"));
+        assert!(attach.take_refused());
+        assert!(attach.resize(100, 30));
+        assert_eq!(attach.requested, (0, 0), "a resize not sent is asked again");
+
+        // Reading again, it gets the first paste entire and in order.
+        let mut decoder = frame::Decoder::default();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        while got.len() < text.len() {
+            attach.pump();
+            let n = shim.read(&mut buf).expect("read");
+            decoder.push(&buf[..n]);
+            while let Some((_, payload)) = decoder.next() {
+                got.extend(payload);
+            }
+        }
+        assert_eq!(got, text.as_bytes());
+        // Not a drop: a test forking beside this one holds a copy until it execs.
+        shim.shutdown(std::net::Shutdown::Both).expect("shutdown");
+        assert!(!attach.send_paste("x"), "a hangup is still a hangup");
+    }
+
+    /// Regression: vt100 left half a wide character at the new edge, and the
+    /// next byte to touch it panicked on the UI thread.
+    #[test]
+    fn a_wide_character_cut_by_a_resize_can_be_drawn_over() {
+        for enter in ["", "\x1b[?1049h"] {
+            for after in ["\x1b[J", "\x1b[K", "a"] {
+                let mut parser = vt100::Parser::new(5, 10, 100);
+                for switch in ["\x1b[?47l", "\x1b[?47h", "\x1b[?47l", enter] {
+                    parser.process(switch.as_bytes());
+                    parser.process("\x1b[2;9H\u{4e16}\x1b[3;4H".as_bytes());
+                }
+                // Cut mid-sequence, which has to survive the resize.
+                parser.process(b"\x1b[2;");
+                resize_screen(&mut parser, 5, 9);
+                assert_eq!(parser.screen().cursor_position(), (2, 3));
+                assert_eq!(parser.screen().alternate_screen(), !enter.is_empty());
+                parser.process(b"9H");
+                assert_eq!(parser.screen().cursor_position(), (1, 8));
+                parser.process(after.as_bytes());
+                for other in ["\x1b[?47h", "\x1b[?47l"] {
+                    parser.process(other.as_bytes());
+                    parser.process(b"\x1b[2;9H");
+                    parser.process(after.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Regression: vt100 panics on a wrap in a one-row screen and on a wide
+    /// character in a one-column one, which a short terminal's panes can be.
+    #[test]
+    fn a_screen_of_one_row_or_one_column_takes_any_text() {
+        for (rows, cols) in [(1, 10), (5, 1), (1, 1), (0, 0)] {
+            let text = "hello world hello world \u{4e16}\u{754c}\u{4e16}\u{754c}";
+            let mut shrunk = vt100::Parser::new(24, 80, 0);
+            resize_screen(&mut shrunk, rows, cols);
+            shrunk.process(text.as_bytes());
+            let (rows, cols) = screen_size(rows, cols);
+            vt100::Parser::new(rows, cols, 0).process(text.as_bytes());
+        }
     }
 
     #[test]

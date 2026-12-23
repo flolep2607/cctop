@@ -21,6 +21,52 @@ pub(super) struct Far {
     pub agent: Option<String>,
 }
 
+/// The app's end of the worker's queue, counting what quitting must wait for.
+///
+/// Counted here rather than where each is asked for, so a new key that deletes
+/// or stops something cannot forget to.
+pub(super) struct ToWorker {
+    tx: Sender<Request>,
+    unanswered: std::cell::Cell<usize>,
+}
+
+impl From<Sender<Request>> for ToWorker {
+    fn from(tx: Sender<Request>) -> Self {
+        ToWorker {
+            tx,
+            unanswered: Default::default(),
+        }
+    }
+}
+
+impl ToWorker {
+    pub fn send(&self, request: Request) -> Result<(), ()> {
+        let acts = matches!(
+            request,
+            Request::Delete(_) | Request::Terminate { .. } | Request::SendKeys { .. }
+        );
+        self.tx.send(request).map_err(drop)?;
+        self.unanswered
+            .set(self.unanswered.get() + usize::from(acts));
+        Ok(())
+    }
+
+    /// Told of every answer, to notice the ones to a delete, a stop or a send.
+    pub fn answered(&self, answer: &Response) {
+        if matches!(
+            answer,
+            Response::Deleted { .. } | Response::Terminated { .. } | Response::KeysSent { .. }
+        ) {
+            self.unanswered.set(self.unanswered.get().saturating_sub(1));
+        }
+    }
+
+    /// Deletes, stops and sends asked for and not yet done.
+    pub fn unanswered(&self) -> usize {
+        self.unanswered.get()
+    }
+}
+
 pub(super) enum Request {
     Refresh,
     /// One changed file read whole for the diff view, against `base`.
@@ -576,15 +622,15 @@ fn spawner() -> Spawner {
     Spawner(tx)
 }
 
-/// Start a read where it can wait: the gentle pool for a file here, a thread
-/// of its own when `far` — the answer comes from another machine.
+/// Start a read where it can wait: the gentle pool for a file here, the remote
+/// one when `far` — the answer comes from another machine.
 ///
-/// The pool is two to four threads and the table's own refresh runs on it, so
-/// a few reads of a machine that has stopped answering would take all of them
-/// and freeze the local table until it did.
-fn read_from(loader: &Loader, spawner: &Spawner, far: bool, job: impl FnOnce() + Send + 'static) {
+/// The gentle pool is two to four threads and the table's own refresh runs on
+/// it, so a few reads of a machine that has stopped answering would take all of
+/// them and freeze the local table until it did.
+fn read_from(loader: &Loader, far: bool, job: impl FnOnce() + Send + 'static) {
     match far {
-        true => spawner.spawn(job),
+        true => loader.remotely_spawn(job),
         false => loader.gently_spawn(job),
     }
 }
@@ -713,21 +759,23 @@ pub(super) fn spawn_worker(
                     // refresh, forever.
                     let first_load = !sent_initial_discovery;
                     sent_initial_discovery = true;
-                    let sessions = loader.load_progressive(
-                        plan,
+                    let walked = if first_load {
                         // Only the first table has someone waiting for it.
-                        first_load,
-                        |sessions| {
-                            if first_load {
-                                let _ = tx.send(Response::Discovered(sessions.to_vec()));
-                            }
-                        },
-                        |session| {
-                            if first_load {
-                                let _ = tx.send(Response::Annotated(Box::new(session.clone())));
-                            }
-                        },
-                    );
+                        first_walk(&tx, |discovered, annotated| {
+                            loader.load_progressive(plan, true, discovered, annotated)
+                        })
+                    } else {
+                        survive(|| loader.load_progressive(plan, false, |_| {}, |_| {}))
+                            .ok_or_else(|| std::mem::take(&mut live_rows))
+                    };
+                    let sessions = match walked {
+                        Ok(sessions) => sessions,
+                        Err(shown) => {
+                            live_rows = shown;
+                            let _ = tx.send(nothing_moved(&live_rows));
+                            continue;
+                        }
+                    };
                     let stats = cctop_core::loader::compute_stats(&sessions);
                     // The light path needs its own copy to carry forward; one clone
                     // per full walk replaces one per refresh.
@@ -743,11 +791,13 @@ pub(super) fn spawn_worker(
                     loader.set_hook_claims(claims);
                 }
                 Request::RefreshLive => {
-                    if live_rows.is_empty() {
-                        // Nothing walked yet, so there is nothing to update.
+                    // With no rows too: an answer is what lets the UI ask again,
+                    // and on a machine with no sessions yet this is what finds
+                    // the first one.
+                    let Some(moved) = survive(|| loader.refresh_live(plan, &mut live_rows)) else {
+                        let _ = tx.send(nothing_moved(&live_rows));
                         continue;
-                    }
-                    let moved = loader.refresh_live(plan, &mut live_rows);
+                    };
                     let stats = cctop_core::loader::compute_stats(&live_rows);
                     if tx
                         .send(Response::LiveRows(Box::new((moved, stats))))
@@ -798,13 +848,13 @@ pub(super) fn spawn_worker(
                             colours,
                         });
                     };
-                    read_from(&loader, &spawner, far, job);
+                    read_from(&loader, far, job);
                 }
                 Request::Data(session, Some(far)) => {
                     // The transcript is a file on the other machine: the cctop
                     // there parses it, and only the result crosses.
                     let tx = tx.clone();
-                    spawner.spawn(move || {
+                    read_from(&loader, true, move || {
                         let _ = tx.send(match far.reach.data(&far.id, far.agent.as_deref()) {
                             Ok(data) => Response::Data(session.key(), Arc::new(data)),
                             // A served cctop from before subagents' data takes
@@ -874,7 +924,7 @@ pub(super) fn spawn_worker(
                         };
                         let _ = tx.send(Response::Sidebar { key, answer });
                     };
-                    read_from(&loader, &spawner, far, job);
+                    read_from(&loader, far, job);
                 }
                 Request::Schedules { path } => {
                     let tx = tx.clone();
@@ -1174,7 +1224,7 @@ pub(super) fn spawn_worker(
                             result: result.map(Box::new),
                         });
                     };
-                    read_from(&loader, &spawner, far, job);
+                    read_from(&loader, far, job);
                 }
                 Request::Scan { query, targets } => {
                     let needle = query.to_ascii_lowercase();
@@ -1260,6 +1310,56 @@ pub(super) fn spawn_worker(
     })
 }
 
+/// `job`, or `None` if it panicked, which the panic hook has recorded.
+///
+/// For the table's own refreshes: the UI asks for the next one only once the last
+/// was answered, so a panic that took the worker with it stopped the table for
+/// good without a word.
+fn survive<T>(job: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
+}
+
+/// Run the first `walk`, publishing its rows as they come. If it panics, the
+/// rows already published are the error.
+///
+/// They are on screen by then, so the refreshes after it have to start from
+/// them: from nothing, every running agent would match no transcript and be
+/// added a second time as a bare process.
+fn first_walk(
+    tx: &Sender<Response>,
+    walk: impl FnOnce(&dyn Fn(&[Session]), &(dyn Fn(&Session) + Sync)) -> Vec<Session>,
+) -> Result<Vec<Session>, Vec<Session>> {
+    let shown = std::sync::Mutex::new(Vec::new());
+    let rows = || {
+        shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let walked = survive(|| {
+        walk(
+            &|sessions| {
+                *rows() = sessions.to_vec();
+                let _ = tx.send(Response::Discovered(sessions.to_vec()));
+            },
+            &|session| {
+                if let Some(row) = rows().iter_mut().find(|row: &&mut Session| {
+                    row.provider == session.provider && row.session_id == session.session_id
+                }) {
+                    *row = session.clone();
+                }
+                let _ = tx.send(Response::Annotated(Box::new(session.clone())));
+            },
+        )
+    });
+    walked.ok_or_else(|| std::mem::take(&mut *rows()))
+}
+
+/// The answer to a refresh that failed: the rows are as they were.
+fn nothing_moved(rows: &[Session]) -> Response {
+    let stats = cctop_core::loader::compute_stats(rows);
+    Response::LiveRows(Box::new((Vec::new(), stats)))
+}
+
 /// A conversation that is only a note saying why there is nothing to read.
 fn agent_note(why: &str) -> cctop_core::chat::Conversation {
     cctop_core::chat::Conversation {
@@ -1281,6 +1381,48 @@ fn send_keys(pid: u32, owner: Option<&str>, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: with no rows yet this went unanswered, and the UI, which
+    /// waits for the answer before asking again, never refreshed on its own.
+    #[test]
+    fn a_refresh_of_an_empty_table_is_answered() {
+        let (tx, requests) = channel();
+        let (responses, rx) = channel();
+        let worker = spawn_worker(Plan::Retail, requests, responses);
+        tx.send(Request::RefreshLive).unwrap();
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(matches!(answer, Ok(Response::LiveRows(_))));
+        tx.send(Request::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_refresh_that_panics_still_has_an_answer() {
+        assert_eq!(survive(|| 1), Some(1));
+        assert_eq!(
+            survive(|| -> u8 { panic!("a parser bug, on purpose") }),
+            None
+        );
+    }
+
+    /// Regression: the rows a panicking first walk had already shown were
+    /// forgotten here, and the next refresh added each running agent again.
+    #[test]
+    fn a_first_walk_that_panics_keeps_the_rows_it_showed() {
+        let (tx, _rx) = channel();
+        let row = |id: &str| Session::new(Provider::Claude, id.into());
+        let walked = first_walk(&tx, |discovered, annotated| {
+            discovered(&[row("a"), row("b")]);
+            let mut read = row("b");
+            read.label_source = "read".into();
+            annotated(&read);
+            panic!("a parser bug, on purpose")
+        });
+        let kept = walked.unwrap_err();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].session_id, "a");
+        assert_eq!(kept[1].label_source, "read");
+    }
 
     /// A send that names an owner never reaches the injector: the pid here is
     /// this test's own, so had it been tried the error would be about the

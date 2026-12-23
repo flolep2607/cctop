@@ -15,6 +15,10 @@ use std::sync::LazyLock;
 /// skipped rather than fatal.
 pub fn for_each_jsonl<F: FnMut(&Value)>(path: &Path, mut f: F) -> std::io::Result<()> {
     for_each_line(path, |line, oversized| {
+        // Three quarters of a Claude transcript's bytes, and nobody's to read.
+        if super::claude_line::is_request_record(line) {
+            return;
+        }
         if oversized {
             if let Some(slim) = slim_oversized(line) {
                 f(&slim);

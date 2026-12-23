@@ -115,8 +115,9 @@ pub fn immutable_uri(path: &Path) -> String {
 /// filesystem locks work, and the ordinary open sees uncheckpointed commits
 /// too.
 ///
-/// Opened per call and never pooled: an immutable connection is promised the
-/// file never changes, so one kept open would never see anything new.
+/// An immutable connection is promised the file never changes, so one kept
+/// open past a write never sees anything new: a caller that keeps one has to
+/// drop it when the file moves, as cctop-core's `with_db` does.
 pub fn open(db: &Path) -> rusqlite::Result<Connection> {
     match on_windows_drive_really(db, &MOUNTS) {
         Some(real) => open_immutable(&real),
