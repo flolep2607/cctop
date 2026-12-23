@@ -185,6 +185,11 @@ pub fn items(app: &App) -> Vec<Item> {
                             session.provider.as_str()
                         ))
                     }
+                    _ if session.provider == cctop_core::pricing::Provider::Antigravity
+                        && session.process_only() =>
+                    {
+                        Some("send this agy its first prompt before switching YOLO on".into())
+                    }
                     _ => None,
                 }),
             },

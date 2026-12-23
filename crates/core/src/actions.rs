@@ -262,6 +262,16 @@ pub fn yolo(session: &Session, on: bool, from: crate::yolo_log::Origin) -> Resul
             // The hook is the only way in, so a switch without it is a
             // promise nothing keeps.
             crate::pricing::Provider::Antigravity => {
+                // That hook knows the session by its conversation's id, which
+                // a row standing for a bare process does not have.
+                if session.process_only() {
+                    return Err((
+                        409,
+                        "this agy has no conversation cctop can see yet — send it its first \
+                         prompt, then switch YOLO on"
+                            .into(),
+                    ));
+                }
                 if !crate::hook::agy_yolo_installed(session.work_dir().as_deref()) {
                     return Err((
                         409,
@@ -1199,6 +1209,14 @@ mod tests {
                 .unwrap_err()
                 .1
                 .contains("gemini")
+        );
+        // The hook that answers for agy is told a conversation, never a pid.
+        let fresh = Session::new(Provider::Antigravity, "_pid_7".into());
+        assert!(
+            yolo(&fresh, true, crate::yolo_log::Origin::Tui)
+                .unwrap_err()
+                .1
+                .contains("first prompt")
         );
         assert_eq!(
             yolo(&session(), true, crate::yolo_log::Origin::Tui)
