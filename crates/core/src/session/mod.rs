@@ -1597,6 +1597,19 @@ pub struct Metrics {
     pub api_duration_ms: u64,
 }
 
+impl Metrics {
+    /// Count a call to an MCP server's tool, which Claude Code and Pi both
+    /// name `mcp__<server>__<tool>`; any other name is not one.
+    pub(crate) fn note_mcp(&mut self, name: &str) {
+        if name.starts_with("mcp__") {
+            self.mcp_tool_count += 1;
+            if !self.mcp_tools.iter().any(|t| t == name) {
+                self.mcp_tools.push(name.to_string());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

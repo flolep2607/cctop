@@ -83,9 +83,57 @@ struct Snapshot {
     /// Whether this turn ran in the session's own context rather than a
     /// sidechain, which decides whether its model can name the session.
     main_ctx: bool,
+    /// The largest prompt of the calls behind this response, which is what a
+    /// rate that rises with prompt size goes by.
+    prompt: u64,
+    /// Whether it ran in fast mode, billed at [`FAST_RATE`].
+    fast: bool,
+    /// What the advisor model was asked while answering, each priced as its
+    /// own model. Held here so a streaming partial that is superseded takes
+    /// its advice with it.
+    advisor: Vec<Snapshot>,
 }
 
+/// What fast mode multiplies every rate by. One number because every model
+/// with a fast mode publishes exactly twice its standard rates, as LiteLLM's
+/// table also has it.
+const FAST_RATE: f64 = 2.0;
+
 impl Snapshot {
+    /// The token counts one usage object reports; whose they are and when is
+    /// the caller's to fill in.
+    fn counts(usage: &claude_line::Usage) -> Snapshot {
+        let u = |n: &Lenient<u64>| n.value().unwrap_or(0);
+        let total_cw = u(&usage.cache_creation_input_tokens);
+        let creation = usage.cache_creation.get();
+        let cw5m_raw = creation.map_or(0, |c| u(&c.ephemeral_5m_input_tokens));
+        let cw1h = creation.map_or(0, |c| u(&c.ephemeral_1h_input_tokens));
+        // Older transcripts report only the aggregate; attribute the remainder
+        // to the 5m tier, which is the default TTL.
+        //
+        // Saturating throughout, because these are numbers read out of a file
+        // any process on the machine can write: a `saturating_sub` wrapped
+        // around a plain `+` reads as guarded, and then one transcript
+        // claiming `ephemeral_5m_input_tokens` of u64::MAX panics every debug
+        // build and wraps to a nonsense cost in a release one.
+        let cw5m = cw5m_raw.saturating_add(total_cw.saturating_sub(cw5m_raw.saturating_add(cw1h)));
+        Snapshot {
+            input: u(&usage.input_tokens),
+            cache_read: u(&usage.cache_read_input_tokens),
+            output: u(&usage.output_tokens),
+            cw5m,
+            cw1h,
+            prompt: usage.window(),
+            fast: usage.speed.get().is_some_and(|s| s == "fast"),
+            ..Default::default()
+        }
+    }
+
+    /// Every token it was billed for.
+    fn billed(&self) -> u64 {
+        self.held().saturating_add(self.output)
+    }
+
     /// Everything this request held in context: the whole window without its
     /// output, which is differenced separately when the growth of the window is
     /// measured.
@@ -288,47 +336,50 @@ struct Extractor {
 }
 
 impl Extractor {
-    /// Fold one message's tokens into every accumulator that tracks them.
-    #[allow(clippy::too_many_arguments)]
-    fn accumulate(
-        &mut self,
-        file: &Path,
-        model: &str,
-        inp: u64,
-        cache_r: u64,
-        out: u64,
-        cw5m: u64,
-        cw1h: u64,
-        ts: &str,
-        is_main: bool,
-        main_ctx: bool,
-    ) {
-        self.last_model = model.to_string();
+    /// Fold one message into every accumulator that tracks them: the model it
+    /// names, what it cost, and what the advisor it asked cost.
+    fn accumulate(&mut self, file: &Path, s: &Snapshot, is_main: bool) {
+        self.last_model = s.model.clone();
         // `SessionData::last_model` promises the main transcript *excluding*
         // sidechains: older transcripts interleave `isSidechain` subagent turns
         // into the parent file, and their model must not name the session.
-        if main_ctx {
-            self.last_main_model = model.to_string();
+        if s.main_ctx {
+            self.last_main_model = s.model.clone();
         }
+        if !is_main && let Some(stats) = self.sub_stats.get_mut(file) {
+            stats.last_model = s.model.clone();
+        }
+        self.bill(file, s, is_main);
+        for advice in &s.advisor {
+            self.bill(file, advice, is_main);
+        }
+    }
+
+    /// Add one model call's tokens and dollars to the totals, and nothing
+    /// about which model the session runs: an advisor's call is paid for
+    /// without being the session's model.
+    fn bill(&mut self, file: &Path, s: &Snapshot, is_main: bool) {
+        let model = s.model.as_str();
         *self.models.entry(model.to_string()).or_insert(0) += 1;
 
-        let p = pricing::resolve_claude(model);
+        let p = pricing::resolve_claude(model, s.prompt);
+        let rate = if s.fast { FAST_RATE } else { 1.0 };
         let c = Costs {
-            input: util::token_cost(inp, p.input),
-            cache_read: util::token_cost(cache_r, p.cache_read),
-            output: util::token_cost(out, p.output),
-            cache_write_5m: util::token_cost(cw5m, p.cache_write_5m),
-            cache_write_1h: util::token_cost(cw1h, p.cache_write_1h),
+            input: util::token_cost(s.input, p.input * rate),
+            cache_read: util::token_cost(s.cache_read, p.cache_read * rate),
+            output: util::token_cost(s.output, p.output * rate),
+            cache_write_5m: util::token_cost(s.cw5m, p.cache_write_5m * rate),
+            cache_write_1h: util::token_cost(s.cw1h, p.cache_write_1h * rate),
             cached_input: 0.0,
             total: 0.0,
         };
         let call_cost = c.input + c.cache_read + c.output + c.cache_write_5m + c.cache_write_1h;
 
-        self.token_totals.input = self.token_totals.input.saturating_add(inp);
-        self.token_totals.cache_read = self.token_totals.cache_read.saturating_add(cache_r);
-        self.token_totals.output = self.token_totals.output.saturating_add(out);
-        self.token_totals.cache_write_5m = self.token_totals.cache_write_5m.saturating_add(cw5m);
-        self.token_totals.cache_write_1h = self.token_totals.cache_write_1h.saturating_add(cw1h);
+        self.token_totals.input = self.token_totals.input.saturating_add(s.input);
+        self.token_totals.cache_read = self.token_totals.cache_read.saturating_add(s.cache_read);
+        self.token_totals.output = self.token_totals.output.saturating_add(s.output);
+        self.token_totals.cache_write_5m = self.token_totals.cache_write_5m.saturating_add(s.cw5m);
+        self.token_totals.cache_write_1h = self.token_totals.cache_write_1h.saturating_add(s.cw1h);
 
         self.cost_totals.input += c.input;
         self.cost_totals.cache_read += c.cache_read;
@@ -337,11 +388,11 @@ impl Extractor {
         self.cost_totals.cache_write_1h += c.cache_write_1h;
 
         let tm = self.tokens_by_model.entry(model.to_string()).or_default();
-        tm.input = tm.input.saturating_add(inp);
-        tm.cache_read = tm.cache_read.saturating_add(cache_r);
-        tm.output = tm.output.saturating_add(out);
-        tm.cache_write_5m = tm.cache_write_5m.saturating_add(cw5m);
-        tm.cache_write_1h = tm.cache_write_1h.saturating_add(cw1h);
+        tm.input = tm.input.saturating_add(s.input);
+        tm.cache_read = tm.cache_read.saturating_add(s.cache_read);
+        tm.output = tm.output.saturating_add(s.output);
+        tm.cache_write_5m = tm.cache_write_5m.saturating_add(s.cw5m);
+        tm.cache_write_1h = tm.cache_write_1h.saturating_add(s.cw1h);
 
         let cm = self.costs_by_model.entry(model.to_string()).or_default();
         cm.input += c.input;
@@ -351,7 +402,7 @@ impl Extractor {
         cm.cache_write_1h += c.cache_write_1h;
         cm.total += call_cost;
 
-        if let Some(dt) = util::parse_ts(ts) {
+        if let Some(dt) = util::parse_ts(&s.ts) {
             super::record_cost(
                 &mut self.costs_by_day,
                 &mut self.costs_by_hour,
@@ -362,11 +413,7 @@ impl Extractor {
             );
             // Everything this request was billed for, whatever the plan priced
             // it at.
-            let billed = inp
-                .saturating_add(cache_r)
-                .saturating_add(out)
-                .saturating_add(cw5m)
-                .saturating_add(cw1h);
+            let billed = s.billed();
             *self
                 .tokens_by_day
                 .entry(util::local_date_key(&dt))
@@ -383,14 +430,7 @@ impl Extractor {
 
         if !is_main && let Some(stats) = self.sub_stats.get_mut(file) {
             stats.cost += call_cost;
-            stats.last_model = model.to_string();
-            stats.tokens = stats
-                .tokens
-                .saturating_add(inp)
-                .saturating_add(cache_r)
-                .saturating_add(out)
-                .saturating_add(cw5m)
-                .saturating_add(cw1h);
+            stats.tokens = stats.tokens.saturating_add(s.billed());
         }
     }
 
@@ -403,12 +443,7 @@ impl Extractor {
         is_main: bool,
         id: Option<&str>,
     ) {
-        if name.starts_with("mcp__") {
-            self.metrics.mcp_tool_count += 1;
-            if !self.metrics.mcp_tools.iter().any(|t| t == name) {
-                self.metrics.mcp_tools.push(name.to_string());
-            }
-        }
+        self.metrics.note_mcp(name);
         *self.metrics.tools.entry(name.to_string()).or_insert(0) += 1;
         self.metrics.tool_count += 1;
         // The two ways in that the tool name alone does not say: a skill the
@@ -755,25 +790,8 @@ impl Extractor {
         let Some(usage) = message.usage.get() else {
             return;
         };
-        let u = |n: &Lenient<u64>| n.value().unwrap_or(0);
-        let input = u(&usage.input_tokens);
-        let cache_read = u(&usage.cache_read_input_tokens);
-        let output = u(&usage.output_tokens);
-        let total_cw = u(&usage.cache_creation_input_tokens);
-        let creation = usage.cache_creation.get();
-        let cw5m_raw = creation.map_or(0, |c| u(&c.ephemeral_5m_input_tokens));
-        let cw1h = creation.map_or(0, |c| u(&c.ephemeral_1h_input_tokens));
-        // Older transcripts report only the aggregate; attribute the remainder
-        // to the 5m tier, which is the default TTL.
-        //
-        // Saturating throughout, because these are numbers read out of a file
-        // any process on the machine can write: a `saturating_sub` wrapped
-        // around a plain `+` reads as guarded, and then one transcript
-        // claiming `ephemeral_5m_input_tokens` of u64::MAX panics every debug
-        // build and wraps to a nonsense cost in a release one.
-        let cw5m = cw5m_raw.saturating_add(total_cw.saturating_sub(cw5m_raw.saturating_add(cw1h)));
-
-        if input == 0 && cache_read == 0 && output == 0 && cw5m == 0 && cw1h == 0 {
+        let mut snapshot = Snapshot::counts(usage);
+        if snapshot.billed() == 0 {
             return;
         }
 
@@ -791,20 +809,32 @@ impl Extractor {
             && let Some(stats) = self.sub_stats.get_mut(file)
             && (stats.latest_used_ts.is_empty() || !ts_before(ts, &stats.latest_used_ts))
         {
-            stats.latest_used = input.saturating_add(cache_read).saturating_add(total_cw);
+            stats.latest_used = usage.window();
             stats.latest_used_ts = ts.to_string();
         }
 
-        let snapshot = Snapshot {
-            input,
-            cache_read,
-            output,
-            cw5m,
-            cw1h,
-            model: model.to_string(),
-            ts: ts.to_string(),
-            main_ctx: ctx,
-        };
+        snapshot.model = model.to_string();
+        snapshot.ts = ts.to_string();
+        snapshot.main_ctx = ctx;
+        let mut calls = 0;
+        for call in usage.iterations.get().into_iter().flatten() {
+            let Some(call) = call.get() else { continue };
+            match call.kind.get().map(String::as_str) {
+                Some("advisor_message") => snapshot.advisor.push(Snapshot {
+                    // The API names the advisor's model; one that is not named
+                    // is not the main model, so it is left unpriced.
+                    model: call.model.get().cloned().unwrap_or("unknown".into()),
+                    ts: ts.to_string(),
+                    ..Snapshot::counts(call)
+                }),
+                // The sum over several calls is no one call's prompt.
+                Some("message") => calls = calls.max(call.window()),
+                _ => {}
+            }
+        }
+        if calls > 0 {
+            snapshot.prompt = calls;
+        }
 
         // Streaming writes the same requestId repeatedly with growing counts;
         // keeping only the last occurrence per key avoids inflating totals.
@@ -812,9 +842,7 @@ impl Extractor {
             Some(k) => {
                 last_by_key.insert(k.to_string(), snapshot);
             }
-            None => self.accumulate(
-                file, model, input, cache_read, output, cw5m, cw1h, ts, is_main, ctx,
-            ),
+            None => self.accumulate(file, &snapshot, is_main),
         }
     }
 
@@ -1013,18 +1041,7 @@ pub fn extract(transcript: &Path) -> SessionData {
 
         for (key, s) in snapshots {
             ext.req_usage.insert(key, (s.held(), s.output));
-            ext.accumulate(
-                file,
-                &s.model,
-                s.input,
-                s.cache_read,
-                s.output,
-                s.cw5m,
-                s.cw1h,
-                &s.ts,
-                is_main,
-                s.main_ctx,
-            );
+            ext.accumulate(file, &s, is_main);
         }
     }
 
@@ -2098,6 +2115,50 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(data.last_model, "claude-opus-5");
+    }
+
+    /// The advisor's tokens are billed besides the main model's, at its own
+    /// rates, once however many partials repeat them — and it neither names
+    /// the session nor counts towards its window.
+    #[test]
+    fn advisor_calls_are_billed_as_their_own_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let line = r#"{"type":"assistant","requestId":"r1","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m1","role":"assistant","model":"claude-opus-5","content":[],"usage":{"input_tokens":4,"output_tokens":571,"cache_read_input_tokens":1000,"iterations":[{"type":"message","input_tokens":2,"output_tokens":260,"cache_read_input_tokens":400},{"type":"advisor_message","model":"claude-haiku-4-5-20251001","input_tokens":100000,"output_tokens":8000},{"type":"message","input_tokens":2,"output_tokens":311,"cache_read_input_tokens":600}]}}}"#;
+        std::fs::write(&path, format!("{line}\n{line}\n")).unwrap();
+        let data = extract(&path);
+        assert_eq!(data.last_model, "claude-opus-5");
+        assert_eq!(data.tokens.output, 8571);
+        let advisor = data
+            .model_breakdown
+            .iter()
+            .find(|m| m.model == "claude-haiku-4-5-20251001")
+            .expect("the advisor has its own line");
+        // $1 in and $5 out per Mtok.
+        assert!((advisor.total - 0.14).abs() < 1e-9, "{}", advisor.total);
+        let breakdown = data.context_breakdown.as_ref().expect("a measured window");
+        assert_eq!(breakdown.total, 1004, "the advisor has its own window");
+    }
+
+    /// Fast mode is billed at twice every rate, and `speed` is the only thing
+    /// that says a request ran in it.
+    #[test]
+    fn a_fast_turn_costs_twice_a_standard_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let cost = |speed: &str| {
+            let path = dir.path().join(format!("{speed}.jsonl"));
+            let line = serde_json::json!({
+                "type": "assistant", "requestId": "r1", "timestamp": "2026-12-01T10:00:00Z",
+                "message": {"role": "assistant", "model": "claude-opus-5", "content": [], "usage": {
+                    "input_tokens": 1000, "output_tokens": 1000, "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 1000, "speed": speed,
+                }},
+            });
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            extract(&path).costs.total
+        };
+        assert!(cost("standard") > 0.0);
+        assert!((cost("fast") - 2.0 * cost("standard")).abs() < 1e-9);
     }
 
     /// `SessionData::last_model` documents "excluding subagent sidechains", but
