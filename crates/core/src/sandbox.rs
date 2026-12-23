@@ -81,7 +81,7 @@ const ENV_MOUNT: &str = "CCTOP_SANDBOX_MOUNT";
 /// `statfs`'s answer for any FUSE filesystem, `fuse` and `fuseblk` alike.
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
-use crate::ssh_master::{SOCKET_PATH_MAX, mux_args};
+use crate::ssh_master::{SOCKET_PATH_MAX, is_up, mux_args, ssh_dest};
 
 /// How an agent's commands are made to run on the host, or that they cannot.
 ///
@@ -303,9 +303,7 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
     };
     // The launcher's connection, when it made one for this host: already
     // authenticated, so this launch asks nothing.
-    match crate::ssh_master::socket_for(&spec.host)
-        .filter(|shared| crate::ssh_master::is_up(shared, &spec.host))
-    {
+    match crate::ssh_master::socket_for(&spec.host).filter(|shared| is_up(shared, &spec.host)) {
         Some(shared) => {
             crate::ssh_master::take_lease(&shared, std::process::id());
             sandbox.socket = shared;
@@ -603,7 +601,7 @@ impl Sandbox {
                 "-o",
                 "ConnectTimeout=15",
             ])
-            .arg(&self.host)
+            .arg(ssh_dest(&self.host))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
@@ -618,17 +616,7 @@ impl Sandbox {
                     tail_of(&log)
                 );
             }
-            let up = Command::new("ssh")
-                .arg("-S")
-                .arg(&self.socket)
-                .args(["-O", "check"])
-                .arg(&self.host)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if up {
+            if is_up(&self.socket, &self.host) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -639,7 +627,7 @@ impl Sandbox {
     fn probe(&self, path: &str) -> anyhow::Result<Probe> {
         let out = Command::new("ssh")
             .args(mux_args(&self.socket))
-            .arg(&self.host)
+            .arg(ssh_dest(&self.host))
             .arg("--")
             .arg(probe_command(path))
             .stdin(Stdio::null())
@@ -773,7 +761,7 @@ impl Drop for Sandbox {
                 .arg("-S")
                 .arg(&self.socket)
                 .args(["-O", "exit"])
-                .arg(&self.host)
+                .arg(ssh_dest(&self.host))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1372,16 +1360,17 @@ pub fn shell(args: &[String]) -> i32 {
                 Some(map) => map.to_remote(&cwd),
                 None => cwd,
             };
-            let line = format!(
-                "cd -- {} 2>/dev/null; exec \"${{SHELL:-sh}}\" -l",
-                sh_quote(&cwd.to_string_lossy())
+            // Through `sh`, as every line for the host is: fish has no `${…}`.
+            let line = crate::remote_fs::script_line(
+                "cd -- \"$1\" 2>/dev/null; exec \"${SHELL:-sh}\" -l",
+                &cwd.to_string_lossy(),
             );
             let mut cmd = Command::new("ssh");
             // `-t` over `mux_args`' `-T`: the last one ssh reads wins, and this
             // one is a terminal.
             cmd.args(mux_args(Path::new(&socket)))
                 .arg("-t")
-                .arg(host)
+                .arg(ssh_dest(host))
                 .arg("--")
                 .arg(line);
             let e = cmd.exec();
@@ -1417,20 +1406,33 @@ fn remote(
     let nonce = nonce();
     let mut cmd = Command::new("ssh");
     cmd.args(mux_args(socket))
-        .arg(host)
+        .arg(ssh_dest(host))
         .arg("--")
-        .arg(remote_line(&head, &nonce, &cwd.to_string_lossy()));
+        .arg(remote_line(
+            &head,
+            cwd_file.map(|_| nonce.as_str()),
+            &cwd.to_string_lossy(),
+        ));
     let mut stderr = std::io::stderr();
     let (code, cwd_now) = run_remote(cmd, &nonce, &mut stderr)?;
     if let (Some(dir), Some(file)) = (cwd_now, cwd_file) {
         let _ = std::fs::write(file, format!("{}\n", inbound(dir, map)));
     }
     if code == 255 {
-        let _ = writeln!(
-            stderr,
-            "cctop sandbox: ssh to {host} exited 255 — the connection failed, or the command \
-             itself exited 255."
-        );
+        // Without the master each call logs in afresh, which works for a key
+        // and cannot for a password: the terminal to ask on is the agent's.
+        let _ = match is_up(socket, host) {
+            true => writeln!(
+                stderr,
+                "cctop sandbox: ssh to {host} exited 255 — the connection failed, or the \
+                 command itself exited 255."
+            ),
+            false => writeln!(
+                stderr,
+                "cctop sandbox: the connection to {host} was lost. If {host} needs a password \
+                 or a key prompt, quit the agent and start the sandbox again."
+            ),
+        };
     }
     Ok(code)
 }
@@ -1502,8 +1504,16 @@ exit "$rc""#;
 /// `nonce`, which [`Strip`] takes back out — no second round trip to fetch a
 /// file, and nothing left behind on the host. Only after `&&`, as Claude
 /// Code's own was: a failed command leaves the directory where it was.
-fn remote_line(head: &str, nonce: &str, cwd: &str) -> String {
-    let command = format!("{head} && printf '\\n{nonce}%s\\n' \"$(pwd -P)\" >&2");
+///
+/// With no `nonce` nobody asked for the directory, and the command goes as it
+/// is. Only Claude Code's is known to be something `&&` may follow: any other
+/// may end in a heredoc, `&` or a newline, where the addition is a syntax error
+/// or, worse, a line of the file being written.
+fn remote_line(head: &str, nonce: Option<&str>, cwd: &str) -> String {
+    let command = match nonce {
+        Some(nonce) => format!("{head} && printf '\\n{nonce}%s\\n' \"$(pwd -P)\" >&2"),
+        None => head.to_string(),
+    };
     format!(
         "exec bash -c {} cctop-sandbox {} {}",
         sh_quote(WATCHDOG),
@@ -1818,26 +1828,36 @@ fn refusal(
         "Read" | "Edit" | "Write" | "MultiEdit" => field("file_path")?.to_string(),
         "NotebookEdit" => field("notebook_path")?.to_string(),
         // No path means the working directory, which is inside the mount.
-        // An absolute pattern names its own directory: everything before its
-        // first wildcard.
+        // An absolute pattern names its own directory, whatever `path` says:
+        // everything before its first wildcard.
         "Glob" | "Grep" => match (field("path"), field("pattern")) {
-            (Some(path), _) => path.to_string(),
-            (None, Some(pattern)) if tool == "Glob" && pattern.starts_with('/') => {
+            (_, Some(pattern)) if tool == "Glob" && pattern.starts_with('/') => {
                 let fixed = pattern.split(['*', '?', '[', '{']).next().unwrap_or("/");
                 match fixed.rfind('/') {
                     Some(0) | None => "/".to_string(),
                     Some(end) => fixed[..end].to_string(),
                 }
             }
+            (Some(path), _) => path.to_string(),
             _ => return None,
         },
         _ => return None,
     };
     let cwd = event.get("cwd").and_then(|v| v.as_str()).unwrap_or("/");
-    let full = normalise(&Path::new(cwd).join(&path));
-    if roots.iter().any(|root| full.starts_with(root))
-        || own.iter().any(|dir| is_claude_state(&full, dir))
-    {
+    let asked = Path::new(cwd).join(&path);
+    let full = normalise(&asked);
+    if roots.iter().any(|root| full.starts_with(root)) {
+        // As asked too: `link/../x` is another file to the kernel than to
+        // `normalise`, and which of them the tool will open is its business.
+        return (escapes(&full, roots) || escapes(&asked, roots)).then(|| {
+            format!(
+                "{} leads out of {host}'s mount through a symlink, which a file tool would \
+                 follow on the local machine. To reach it on {host}, use Bash — it runs there.",
+                full.display(),
+            )
+        });
+    }
+    if own.iter().any(|dir| is_claude_state(&full, dir)) {
         return None;
     }
     let roots: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
@@ -1848,6 +1868,35 @@ fn refusal(
         roots.join(", "),
         full.display(),
     ))
+}
+
+/// Whether opening `path`, which is under one of `roots` by name, would land
+/// outside them once this machine's kernel has followed the links in it.
+///
+/// sshfs hands a link over as the host has it, so `.env -> /etc/app/env` in a
+/// project opens *this* machine's `/etc/app/env`. A file that is not there yet
+/// is judged by the directory it would be made in, except where a link is what
+/// is there: writing to one that dangles creates its target.
+///
+/// ponytail: looked at once, before the tool opens the file. A repository's
+/// links are caught; a host that answers differently a moment later is not,
+/// and the mount cannot be made to hold it to its word.
+fn escapes(path: &Path, roots: &[PathBuf]) -> bool {
+    // A root that cannot be resolved is a mount that is down, and the tool's
+    // own error says so better than a refusal.
+    let real: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+    if real.is_empty() {
+        return false;
+    }
+    for at in path.ancestors() {
+        if let Ok(resolved) = at.canonicalize() {
+            return !real.iter().any(|root| resolved.starts_with(root));
+        }
+        if at.symlink_metadata().is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `path` is Claude Code's own: under `~/.claude`, or a `claude-*`
@@ -2183,7 +2232,50 @@ mod tests {
         assert!(deny("NotebookEdit", json!({"notebook_path": "/home/me/n.ipynb"})).is_some());
         assert!(deny("Grep", json!({"pattern": "x", "path": "/var/log"})).is_some());
         assert!(deny("Glob", json!({"pattern": "/etc/**/*.conf"})).is_some());
+        assert!(
+            deny("Glob", json!({"pattern": "/etc/*", "path": "/srv/app"})).is_some(),
+            "an absolute pattern is searched where it says, not in `path`"
+        );
         assert!(deny("Read", json!({"file_path": "/tmp/other"})).is_some());
+    }
+
+    /// A link on the mount is the host's, and this machine's kernel would
+    /// follow it here.
+    #[test]
+    fn a_symlink_does_not_lead_the_file_tools_off_the_mount() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mount = tmp.path().join("mount");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(mount.join("src")).expect("mkdir");
+        std::fs::create_dir_all(outside.join("deep")).expect("mkdir");
+        std::fs::write(mount.join("src/x"), "").expect("file");
+        std::fs::write(outside.join("secret"), "").expect("file");
+        symlink("src/x", mount.join("inside")).expect("link");
+        symlink(outside.join("secret"), mount.join("env")).expect("link");
+        symlink("../outside", mount.join("dir")).expect("link");
+        symlink(outside.join("deep"), mount.join("deep")).expect("link");
+        symlink(outside.join("unmade"), mount.join("dangling")).expect("link");
+        // The mount itself may be reached through a link.
+        let alias = tmp.path().join("alias");
+        symlink(&mount, &alias).expect("link");
+
+        for root in [&mount, &alias] {
+            let roots = [root.clone()];
+            let refused = |tool: &str, path: &str| {
+                let input =
+                    serde_json::json!({"file_path": root.join(path), "path": root.join(path)});
+                refusal(&event(tool, input), &roots, &[], "box")
+            };
+            for ok in ["src/x", "inside", "src/new", "new/dir/file"] {
+                assert_eq!(refused("Edit", ok), None, "{ok}");
+            }
+            for out in ["env", "dir/secret", "dir/new", "dangling", "deep/../secret"] {
+                let why = refused("Write", out).expect(out);
+                assert!(why.contains("symlink") && why.contains("Bash"), "{why}");
+            }
+            assert!(refused("Grep", "dir").is_some());
+        }
     }
 
     #[test]
@@ -2546,7 +2638,7 @@ mod tests {
         cmd.args(mux_args(Path::new("/nonexistent.sock")))
             .arg("box")
             .arg("--")
-            .arg(remote_line(command, &nonce, &cwd.to_string_lossy()))
+            .arg(remote_line(command, Some(&nonce), &cwd.to_string_lossy()))
             .stdout(Stdio::null());
         let mut err = Vec::new();
         let (code, dir) = run_remote(cmd, &nonce, &mut err).expect("ran");
@@ -2636,7 +2728,7 @@ mod tests {
             .arg("--")
             .arg(remote_line(
                 &format!("eval '{token} 30'"),
-                &nonce(),
+                Some(&nonce()),
                 &tmp.path().to_string_lossy(),
             ))
             .stdin(Stdio::piped())

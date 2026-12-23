@@ -20,7 +20,10 @@
 //! tab may be in rmux and outlast cctop — so a master is taken down by whoever
 //! lets go of it last rather than by whoever started it. Each user writes a
 //! lease file named by its pid next to the socket; letting go removes it, and
-//! the one that finds no live lease left asks the master to exit. A cctop that
+//! the one that finds no live lease left asks the master to stop: to take no new
+//! session and exit once the ones it carries are done. Not to exit outright —
+//! a tab's `ssh -t` rides the master without a lease, and in rmux it is meant to
+//! outlive the cctop that opened it. A cctop that
 //! is killed outright never lets go, which is what `ControlPersist`'s idle
 //! timeout is for: a master nobody is using exits on its own.
 
@@ -94,18 +97,37 @@ pub fn private_dir(dir: &Path) -> bool {
     true
 }
 
-/// Whether a master is answering on `socket`.
-pub fn is_up(socket: &Path, host: &str) -> bool {
-    Command::new("ssh")
-        .arg("-S")
+/// `host` as ssh takes it for a destination: an IPv6 address without the
+/// brackets `[addr]:path` needs. sshfs and `CCTOP_SANDBOX` keep them, since
+/// they still have a path to be told apart from.
+///
+/// What is inside has to pass [`host_ok`](crate::remote_launch::host_ok) on
+/// its own, or `[-oProxyCommand=…]` would become an option by losing them.
+pub fn ssh_dest(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .filter(|addr| crate::remote_launch::host_ok(addr))
+        .unwrap_or(host)
+}
+
+/// How long a master may take over a control command. It answers from this
+/// machine, so longer than this is a master that is stuck, not a slow link.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `ssh -O <op>`, asked of the master on `socket`.
+fn control(op: &str, socket: &Path, host: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-S")
         .arg(socket)
-        .args(["-O", "check"])
-        .arg(host)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .args(["-O", op])
+        .arg(ssh_dest(host));
+    cmd
+}
+
+/// Whether a master is answering on `socket`. One that is there and says
+/// nothing is not.
+pub fn is_up(socket: &Path, host: &str) -> bool {
+    run_bounded(control("check", socket, host), CONTROL_TIMEOUT).is_ok()
 }
 
 /// The ssh options every call over a master uses.
@@ -179,9 +201,7 @@ pub fn connect(host: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("cannot create {}", dir.display()));
     }
-    if !is_up(&socket, host) {
-        start(host, &socket)?;
-    }
+    start_once(&socket, || is_up(&socket, host), || start(host, &socket))?;
     take_lease(&socket, std::process::id());
     if let Ok(mut held) = HELD.lock()
         && !held.iter().any(|(h, _)| h == host)
@@ -189,6 +209,30 @@ pub fn connect(host: &str) -> Result<PathBuf, String> {
         held.push((host.to_string(), socket.clone()));
     }
     Ok(socket)
+}
+
+/// Run `start` unless a master is already `up` on `socket`, one cctop at a
+/// time.
+///
+/// `ssh -M` finding the socket's file there — left by a master that was killed,
+/// or just made by another cctop — does not replace it and does not fail: it
+/// logs in, goes to the background without a socket and stays there, where
+/// nothing can reach it to stop it. So a file nobody answers on is removed
+/// first, and the lock is what keeps that from being another cctop's new one.
+fn start_once(
+    socket: &Path,
+    up: impl FnOnce() -> bool,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Close-on-exec, as std opens everything, so the backgrounded master does
+    // not inherit the lock and keep it.
+    let lock = std::fs::File::create(socket.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    if up() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(socket);
+    start()
 }
 
 /// `ssh -f -N -M`: authenticate, then fork into the background as the master.
@@ -216,7 +260,7 @@ fn start(host: &str, socket: &Path) -> Result<(), String> {
             "-o",
             "ServerAliveCountMax=3",
         ])
-        .arg(host)
+        .arg(ssh_dest(host))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         // A file, not a pipe: the backgrounded master keeps whatever stderr it
@@ -283,30 +327,29 @@ fn live_leases(socket: &Path) -> Vec<u32> {
 
 /// Let go of `pid`'s lease, and take the master down if nobody else holds one.
 ///
-/// Returns whether the master was asked to exit.
+/// Returns whether the master was asked to stop.
 pub fn release(host: &str, socket: &Path, pid: u32) -> bool {
     release_with(socket, pid, || {
-        let _ = Command::new("ssh")
-            .arg("-S")
-            .arg(socket)
-            .args(["-O", "exit"])
-            .arg(host)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_bounded(stop_command(socket, host), CONTROL_TIMEOUT);
     })
 }
 
-/// [`release`] with the exit itself passed in, so the counting can be tested
+/// `stop`, never `exit`: exit ends every session on the master at once, and a
+/// tab's agent holds no lease to say it is there. An idle master goes just as
+/// promptly on either.
+fn stop_command(socket: &Path, host: &str) -> Command {
+    control("stop", socket, host)
+}
+
+/// [`release`] with the stop itself passed in, so the counting can be tested
 /// without an ssh.
-fn release_with(socket: &Path, pid: u32, exit: impl FnOnce()) -> bool {
+fn release_with(socket: &Path, pid: u32, stop: impl FnOnce()) -> bool {
     let dir = lease_dir(socket);
     let _ = std::fs::remove_file(dir.join(pid.to_string()));
     if !live_leases(socket).is_empty() {
         return false;
     }
-    exit();
+    stop();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(socket);
     true
@@ -336,7 +379,10 @@ impl Runner for Ssh {
     fn run(&self, host: &str, command: &str, timeout: Duration) -> Result<String, String> {
         let socket = socket_for(host).ok_or("no ssh socket")?;
         let mut cmd = Command::new("ssh");
-        cmd.args(mux_args(&socket)).arg(host).arg("--").arg(command);
+        cmd.args(mux_args(&socket))
+            .arg(ssh_dest(host))
+            .arg("--")
+            .arg(command);
         run_bounded(cmd, timeout)
     }
 }
@@ -442,6 +488,49 @@ mod tests {
         assert!(release_with(&socket, std::process::id(), || exited = true));
         assert!(exited);
         assert!(!lease_dir(&socket).exists());
+    }
+
+    /// `exit` would end the tabs riding the master, which hold no lease.
+    #[test]
+    fn letting_go_stops_the_master_without_ending_its_sessions() {
+        let cmd = stop_command(Path::new("/run/m.sock"), "[::1]");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-S", "/run/m.sock", "-O", "stop", "::1"]);
+    }
+
+    /// A socket nobody answers on is out of the way before a master is
+    /// started, and two cctops arriving together start one between them.
+    #[test]
+    fn one_master_is_started_and_a_dead_ones_socket_is_cleared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("m-test.sock");
+        std::fs::write(&socket, "stale").expect("stale socket");
+        let started = AtomicUsize::new(0);
+        let is_live = || std::fs::read(&socket).is_ok_and(|s| s == b"live");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start_once(&socket, is_live, || {
+                        assert!(!socket.exists(), "ssh -M would not have replaced it");
+                        started.fetch_add(1, Ordering::SeqCst);
+                        // Long enough for the others to have looked meanwhile.
+                        std::thread::sleep(Duration::from_millis(50));
+                        std::fs::write(&socket, "live").map_err(|e| e.to_string())
+                    })
+                    .expect("started")
+                });
+            }
+        });
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_ipv6_host_loses_its_brackets_and_an_option_does_not() {
+        assert_eq!(ssh_dest("[2001:db8::5]"), "2001:db8::5");
+        assert_eq!(ssh_dest("[fe80::1%eth0]"), "fe80::1%eth0");
+        assert_eq!(ssh_dest("me@box"), "me@box");
+        assert_eq!(ssh_dest("[-oProxyCommand=x]"), "[-oProxyCommand=x]");
     }
 
     #[test]

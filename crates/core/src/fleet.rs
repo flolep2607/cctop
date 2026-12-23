@@ -27,6 +27,7 @@
 
 use crate::pricing::Provider;
 use crate::session::{ActivityState, ContextUsage, Remote, Session, Surface};
+use crate::ssh_master::ssh_dest;
 use crate::util;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -89,18 +90,23 @@ impl Host {
     /// Parse `[user@]host[:command]`.
     ///
     /// The separator is the last colon, so an IPv6 target has to be bracketed
-    /// the way ssh already requires. A spec with no colon takes the default
-    /// command, which is the overwhelmingly common case.
+    /// (ssh itself takes it bare: see [`ssh_dest`]). A spec with no command
+    /// takes the default one, which is the overwhelmingly common case.
     pub fn parse(spec: &str) -> Option<Host> {
         let spec = spec.trim();
         if spec.is_empty() {
             return None;
         }
         match spec.rsplit_once(':') {
-            Some((target, command)) if !target.is_empty() && !command.is_empty() => Some(Host {
-                target: target.to_string(),
-                command: command.to_string(),
-            }),
+            // A closing bracket ends an address, so its last colon is inside it.
+            Some((target, command))
+                if !target.is_empty() && !command.is_empty() && !spec.ends_with(']') =>
+            {
+                Some(Host {
+                    target: target.to_string(),
+                    command: command.to_string(),
+                })
+            }
             _ => Some(Host {
                 target: spec.to_string(),
                 command: "cctop".to_string(),
@@ -160,7 +166,7 @@ impl Host {
             &format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
             "-o",
             &format!("ServerAliveCountMax={ALIVE_RETRIES}"),
-            &self.target,
+            ssh_dest(&self.target),
             "--",
             &self.command,
         ]
@@ -178,7 +184,7 @@ impl Host {
     /// the far side. What is shown is what the user would type to do it by
     /// hand.
     pub fn shown_command(&self, args: &[&str]) -> String {
-        let mut words = vec!["ssh", self.target.as_str(), "--", self.command.as_str()];
+        let mut words = vec!["ssh", ssh_dest(&self.target), "--", self.command.as_str()];
         words.extend(args);
         words.join(" ")
     }
@@ -211,7 +217,11 @@ impl Host {
     /// `-t` because sudo will want a password and needs a terminal to ask on;
     /// this is for a person at a shell, which is exactly what cctop is not.
     pub fn sudo_update_command(&self) -> String {
-        format!("ssh -t {} sudo {} --update", self.target, self.command)
+        format!(
+            "ssh -t {} sudo {} --update",
+            ssh_dest(&self.target),
+            self.command
+        )
     }
 
     /// Run this host's cctop with `args`, returning its stdout.
@@ -708,6 +718,27 @@ mod tests {
             })
         );
         assert_eq!(Host::parse("   "), None);
+    }
+
+    /// The brackets tell the address from the command; ssh would look them up
+    /// as part of a host name.
+    #[test]
+    fn a_bracketed_ipv6_host_reaches_ssh_without_its_brackets() {
+        for spec in ["[2001:db8::5]", "[2001:db8::5]:cctop"] {
+            let host = Host::parse(spec).expect("a host");
+            assert_eq!(host.target, "[2001:db8::5]", "{spec}");
+            assert_eq!(host.command, "cctop", "{spec}");
+            let argv = host.ssh_argv(&["--json"]);
+            assert!(argv.ends_with(&["2001:db8::5", "--", "cctop", "--json"].map(String::from)));
+            assert_eq!(
+                host.shown_command(&["--update"]),
+                "ssh 2001:db8::5 -- cctop --update"
+            );
+            assert_eq!(
+                host.sudo_update_command(),
+                "ssh -t 2001:db8::5 sudo cctop --update"
+            );
+        }
     }
 
     /// A far side in Auckland and one in UTC, ten minutes apart: compared as

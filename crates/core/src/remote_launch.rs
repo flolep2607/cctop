@@ -179,7 +179,7 @@ fn ssh_argv(host: &str) -> Vec<String> {
             "ControlMaster=auto".to_string(),
         ]);
     }
-    argv.push(host.to_string());
+    argv.push(crate::ssh_master::ssh_dest(host).to_string());
     argv.push("--".to_string());
     argv
 }
@@ -190,6 +190,21 @@ const INTO_DIR: &str = r#"p=$1
 shift
 case $p in "~"|"") p=$HOME ;; "~/"*) p=$HOME/${p#"~/"} ;; esac
 cd -- "$p" || exit 1"#;
+
+/// `sh` line that takes `PATH` from the host's login shell.
+///
+/// sshd's own `PATH` has none of what a profile adds — `~/.local/bin`, a
+/// version manager — which is where agents usually are. Both the scan for what
+/// a host has and the launch that acts on its answer start with this, so they
+/// cannot disagree. The last line only, past whatever a profile prints, and
+/// only if there is one: an empty `PATH` would find nothing at all. The login
+/// shell is handed one plain command, which any shell can read, and no
+/// terminal, which a profile could otherwise stop to ask on.
+///
+/// ponytail: `PATH` alone. What else a profile sets, an API key say, does not
+/// reach the agent.
+pub(crate) const LOGIN_PATH: &str = r#"P=$("${SHELL:-sh}" -lc 'printenv PATH' 2>/dev/null </dev/null | tail -n1)
+[ -n "$P" ] && PATH=$P"#;
 
 /// The command a remote shell runs: ssh with a terminal, into the directory.
 ///
@@ -218,7 +233,7 @@ pub fn shell_argv(host: &str, path: &str) -> Vec<String> {
 /// options' flags travel with it. Every word is quoted for the host's `sh`,
 /// and passed as its own argument, so nothing is re-split there.
 pub fn agent_argv(host: &str, path: &str, argv: &[String]) -> Vec<String> {
-    let script = format!("{INTO_DIR}\nexec \"$@\"");
+    let script = format!("{INTO_DIR}\n{LOGIN_PATH}\nexec \"$@\"");
     let mut line = format!("exec sh -c {} cctop {}", sh_quote(&script), sh_quote(path));
     for word in argv {
         line.push(' ');
@@ -400,6 +415,36 @@ mod tests {
             "pwd; printf \"%s\\n\" \"$@\"",
         );
         assert_eq!(printed, format!("{odd}\nclaude\n--model\nopus-5"));
+    }
+
+    /// An agent only the profile puts on `PATH` starts, on a host whose
+    /// profile also prints a greeting.
+    #[test]
+    fn an_agent_on_the_login_shells_path_is_found_by_the_launch() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).expect("mkdir");
+        crate::sandbox::write_executable(&bin.join("pi"), "#!/bin/sh\necho started \"$1\"\n");
+        std::fs::write(
+            home.path().join(".profile"),
+            "echo Welcome\nPATH=\"$HOME/bin:$PATH\"\n",
+        )
+        .expect("profile");
+        let argv = agent_argv("devbox", "~", &["pi".into(), "--now".into()]);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(argv.last().expect("line"))
+            .env("HOME", home.path())
+            .env("SHELL", "/bin/sh")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("sh");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "started --now\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// The remote command line of `argv`, run here by `sh` with its program

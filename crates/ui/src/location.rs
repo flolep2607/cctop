@@ -51,7 +51,8 @@ pub struct HostState {
     /// The repository scan's answer, once; `None` until it lands. Asked once
     /// per host per run — it walks the home directory there.
     pub repos: Option<Vec<String>>,
-    /// The agents installed on the host, once; `None` until it lands. What the
+    /// The agents installed on the host; `None` until it has said, which a
+    /// scan that failed has not. What the
     /// launcher offers as startable *there*, and what decides whether a
     /// remote launch is the host's own agent or this machine's, sandboxed.
     pub agents: Option<Vec<String>>,
@@ -457,8 +458,9 @@ impl App {
                                 .tx
                                 .send(worker::Request::Location(Ask::Repos(host.clone())));
                         }
+                        // `None` while it is out, so two connects in a row may
+                        // ask twice: better than "it has none" before it said.
                         if state.agents.is_none() {
-                            state.agents = Some(Vec::new());
                             let _ = self
                                 .tx
                                 .send(worker::Request::Location(Ask::Agents(host.clone())));
@@ -487,7 +489,9 @@ impl App {
                     // A failure is "nothing known", not "nothing there": the
                     // launcher then offers what this machine has and sandboxes
                     // it, which is what it did before it could ask.
-                    state.agents = Some(result.unwrap_or_default());
+                    if let Ok(agents) = result {
+                        state.agents = Some(agents);
+                    }
                 }
                 // The list the launcher was opened with is now out of date:
                 // the host has agents this machine does not, or lacks ones it
@@ -735,6 +739,18 @@ impl App {
         argv: &[String],
         target: &RemoteTarget,
     ) -> Result<(String, Vec<String>), String> {
+        let profile =
+            Self::profile_provider(&[agent_of(argv)]).and_then(|p| self.chosen_profile(p));
+        self.remote_argv_as(argv, target, profile)
+    }
+
+    /// [`App::remote_argv`], under `profile`.
+    fn remote_argv_as(
+        &self,
+        argv: &[String],
+        target: &RemoteTarget,
+        profile: Option<&cctop_core::config::Profile>,
+    ) -> Result<(String, Vec<String>), String> {
         let agent = agent_of(argv);
         let reach = reach_of(argv);
         // A shell is a command, not one of the agents the scan asks about: it
@@ -773,13 +789,11 @@ impl App {
         argv.extend(self.options_for(&agent).options.flags(&agent)?);
         // The account `p` picked, carried the way a local launch carries it:
         // as the environment the sandbox, and so the agent it starts,
-        // inherits. Over ssh it is `env` on the host's line, which is the same
-        // thing said there.
-        let argv = match Self::profile_provider(std::slice::from_ref(&agent))
-            .and_then(|p| self.chosen_profile(p))
-        {
-            Some(profile) => cctop_core::config::argv_under_profile(argv, profile),
-            None => argv,
+        // inherits. Not to the host's own agent: an account is a directory or
+        // a token of this machine's, and the host has neither.
+        let argv = match profile {
+            Some(profile) if !native => cctop_core::config::argv_under_profile(argv, profile),
+            _ => argv,
         };
         Ok(match native {
             true => (
@@ -838,8 +852,20 @@ impl App {
         pane.label = label.clone();
         // A shell is ssh, and a sandbox's files are on the host over ssh.
         pane.transport = Some(cctop_core::reach::Transport::Ssh);
-        if let Some(provider) = Self::profile_provider(std::slice::from_ref(&agent)) {
-            pane.profile = self.chosen_profile(provider).map(|p| p.name.clone());
+        let picked = Self::profile_provider(std::slice::from_ref(&agent))
+            .and_then(|provider| self.chosen_profile(provider));
+        // The host's own agent has the host's own login, whatever was picked;
+        // said only when the pick would have changed something.
+        let mut login = String::new();
+        match self.remote_has(&host, &agent) {
+            false => pane.profile = picked.map(|p| p.name.clone()),
+            true if picked.is_some_and(|p| {
+                !cctop_core::config::argv_under_profile(Vec::new(), p).is_empty()
+            }) =>
+            {
+                login = format!(" with {host}'s own login");
+            }
+            true => {}
         }
         let kept = match pane.outlives_cctop() {
             true => " — it will outlive cctop",
@@ -855,7 +881,10 @@ impl App {
                 self.go_to_tab(self.tabs.len());
             }
         }
-        self.set_status(format!("Started {label} in {}{kept}", target.spelled()));
+        self.set_status(format!(
+            "Started {label} in {}{login}{kept}",
+            target.spelled()
+        ));
     }
 
     /// Start the launcher's pick on a sibling: a tab here running this
@@ -1024,6 +1053,27 @@ mod tests {
         assert!(line.contains("claude"), "{line}");
         assert!(!line.contains("sandbox"), "sandboxed anyway: {line}");
 
+        // An account is this machine's: it goes with the agent that runs here
+        // and not with the one that runs there.
+        let work = cctop_core::config::Profile {
+            provider: Provider::Claude,
+            name: "work".into(),
+            dir: "/home/me/.claude-work".into(),
+            source: cctop_core::config::AccountSource::Directory,
+        };
+        let (_, argv) = app
+            .remote_argv_as(&claude, &devbox, Some(&work))
+            .expect("native");
+        assert!(!argv.last().expect("line").contains("claude-work"));
+        told_agents(&mut app, &[]);
+        let (_, argv) = app
+            .remote_argv_as(&claude, &devbox, Some(&work))
+            .expect("sandbox");
+        assert!(
+            argv.iter().any(|w| w.ends_with("/.claude-work")),
+            "{argv:?}"
+        );
+
         // An agent with no way to redirect its own shell is only usable there,
         // and says so when it is not.
         let devin = vec!["devin".to_string()];
@@ -1082,6 +1132,18 @@ mod tests {
                 "the host's {agent} is not on the list: {labels:?}"
             );
         }
+    }
+
+    /// A scan that failed leaves the host unknown rather than empty.
+    #[test]
+    fn a_failed_agent_scan_is_not_a_host_without_agents() {
+        let mut app = app_with_requests().0;
+        app.preconnect("box", false);
+        app.got_location(Answer::Agents {
+            host: "box".into(),
+            result: Err("timed out".into()),
+        });
+        assert!(!app.remote_agents_known("box"));
     }
 
     fn told_agents(app: &mut App, agents: &[&str]) {
@@ -1370,6 +1432,12 @@ mod tests {
             result: Ok("/home/x".into()),
         };
         app.got_location(connected());
+        // Not answered is not "none": the launcher must not say so.
+        assert!(!app.remote_agents_known("box"));
+        app.got_location(Answer::Agents {
+            host: "box".into(),
+            result: Ok(vec!["codex".into()]),
+        });
         app.got_location(connected());
         let asks: Vec<Ask> = rx
             .try_iter()

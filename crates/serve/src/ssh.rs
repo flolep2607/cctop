@@ -329,7 +329,7 @@ pub fn launch_problem(reach: &Reach, host: &str, path: &str) -> Option<String> {
 /// `cctop serve` is stopped, then exit as the signal would have.
 ///
 /// A self-pipe, because the handler itself may do nothing but write: letting
-/// go runs `ssh -O exit`, which is a process and a lock. The dashboard does
+/// go runs `ssh -O stop`, which is a process and a lock. The dashboard does
 /// not need this — its own exit calls `release_all`.
 pub fn release_on_signal() {
     static PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
