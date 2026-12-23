@@ -3139,10 +3139,9 @@ mod tests {
         let (row, data, main) = (home.listed(), home.data(), home.main_bytes());
         assert!(main.len() < 4096, "small ones go too");
         assert_eq!(home.move_all(13).files, 2, "the subagents worth it");
-        assert_eq!(
-            home.go(&with(Conversations::Move, 15), &mut running).files,
-            0
-        );
+        let tally = home.go(&with(Conversations::Move, 15), &mut running);
+        assert_eq!(tally.files, 0);
+        assert_eq!(tally.left.get("a conversation in use"), Some(&1));
         let jobs = home.dir.path().join(".claude/jobs");
         std::fs::create_dir_all(&jobs).unwrap();
         std::fs::write(jobs.join("state.json"), format!("{{\"session\":\"{ID}\"}}")).unwrap();
