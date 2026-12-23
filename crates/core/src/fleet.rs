@@ -154,6 +154,8 @@ impl Host {
         let mut argv: Vec<String> = [
             "ssh",
             "-T",
+            // The table is megabytes of JSON a poll, and compresses sevenfold.
+            "-C",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -950,6 +952,7 @@ mod tests {
         let argv = host.ssh_argv(&["--update"]);
         assert_eq!(argv[0], "ssh");
         assert!(argv.contains(&"-T".to_string()), "no pty: {argv:?}");
+        assert!(argv.contains(&"-C".to_string()), "compressed: {argv:?}");
         assert!(argv.contains(&"BatchMode=yes".to_string()));
         assert_eq!(
             &argv[argv.len() - 4..],
