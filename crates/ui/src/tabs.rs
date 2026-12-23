@@ -1216,6 +1216,25 @@ impl Tab {
             .chain(self.extra.iter().map(|s| s.name.as_str()))
     }
 
+    /// What was started as `pid`, in the rmux session `rmux` if in one, while
+    /// it still runs in this tab, looked at or not: its own pid, or 0 while
+    /// that is not known.
+    pub fn running(&self, pid: u32, rmux: Option<&str>) -> Option<u32> {
+        let pane = self.panes.iter().find(|pane| {
+            (pane.pid == pid || (rmux.is_some() && pane.rmux.as_deref() == rmux))
+                && pane.dead.is_none()
+                && pane.exited.is_none()
+        });
+        let away = || {
+            self.shared
+                .iter()
+                .chain(&self.extra)
+                .find(|s| Some(s.name.as_str()) == rmux)
+        };
+        pane.map(Pane::agent)
+            .or_else(|| away().map(|s| s.pid.unwrap_or(0)))
+    }
+
     /// Put a client of this cctop back on the session this tab stands for.
     ///
     /// Only ever called on the way to looking at the tab, which is what makes
@@ -1711,23 +1730,29 @@ impl Tab {
 }
 
 /// The agents a new pane can be started with: the ones cctop already knows how
-/// to alias, filtered to what is installed here — or there, when `also` names
-/// what a remote host has — plus the login shell.
+/// to alias, filtered to what is installed `here` — or there, in `also`, which
+/// names what a remote machine has — plus the login shell.
+///
+/// Both count for an ssh host, where this machine's agent can work through the
+/// sandbox; only `also` does for a sibling, which starts its own.
 ///
 /// The shell earns its place — half of what a tab is wanted for next to an agent
 /// is `git diff`, and a tab that can only hold an agent would send you back out
 /// to another window for it. It is this machine's shell: a remote target that
 /// wants a plain terminal is the host's own row in the directory field.
-pub fn harnesses(also: &[String]) -> Vec<Vec<String>> {
+pub fn harnesses(also: &[String], here: bool) -> Vec<Vec<String>> {
     let mut found: Vec<Vec<String>> = cctop_core::alias::AGENTS
         .split_whitespace()
         .filter(|agent| {
-            cctop_core::shim::is_command(agent) || also.iter().any(|there| there == agent)
+            here && cctop_core::shim::is_command(agent) || also.iter().any(|there| there == agent)
         })
         .map(|agent| vec![agent.to_string()])
         .collect();
     if let Some(shell) = std::env::var("SHELL").ok().filter(|s| !s.is_empty()) {
         found.push(vec![shell]);
+    } else if !here {
+        // The other machine's shell, which needs nothing set on this one.
+        found.push(vec![cctop_core::remote_open::SHELL.to_string()]);
     }
     found
 }
@@ -1753,6 +1778,8 @@ pub enum Choice {
     /// to name the tab's account, and to put a copied transcript where that
     /// account looks — and an `env` prefix is not something to parse back.
     Handoff(cctop_core::handoff::Target),
+    /// A launch that worked before, to be made again as it was.
+    Recent(Box<super::recent::Recent>),
 }
 
 impl Choice {
@@ -1767,6 +1794,16 @@ impl Choice {
                 .to_string(),
             Choice::Start(argv) => label_of(argv),
             Choice::Handoff(target) => target.label(),
+            // All of it: the cursor is kept on a row by its label when the
+            // list is rebuilt, and `claude` alone is also the plain row's.
+            Choice::Recent(row) => {
+                let (permissions, rest) = row.settings();
+                format!(
+                    "again {} {permissions} {rest} {}",
+                    row.launch.agent,
+                    row.at()
+                )
+            }
         }
     }
 
@@ -1778,7 +1815,7 @@ impl Choice {
     pub fn cwd(&self) -> Option<&Path> {
         match self {
             Choice::Waiting(agent) => agent.cwd.as_deref(),
-            Choice::Start(_) | Choice::Handoff(_) => None,
+            Choice::Start(_) | Choice::Handoff(_) | Choice::Recent(_) => None,
         }
     }
 }
@@ -1798,12 +1835,12 @@ impl Choice {
 /// A session attached from *elsewhere* — a `rmux attach` in another terminal —
 /// is still offered. It has the same problem, but hiding a running agent is the
 /// worse of the two failures, so it is shown and labelled instead.
-pub fn choices(open: &[String], also: &[String]) -> Vec<Choice> {
+pub fn choices(open: &[String], also: &[String], here: bool) -> Vec<Choice> {
     cctop_core::rmux::running()
         .into_iter()
         .filter(|agent| !open.contains(&agent.name))
         .map(|agent| Choice::Waiting(Box::new(agent)))
-        .chain(harnesses(also).into_iter().map(Choice::Start))
+        .chain(harnesses(also, here).into_iter().map(Choice::Start))
         .collect()
 }
 
@@ -2219,7 +2256,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     /// would open a tab onto an immediate "command not found".
     #[test]
     fn the_launcher_only_offers_commands_that_exist() {
-        for argv in harnesses(&[]) {
+        for argv in harnesses(&[], true) {
             assert!(
                 cctop_core::shim::is_command(&argv[0]),
                 "offered a command that is not installed: {argv:?}"
@@ -2231,8 +2268,8 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     /// new one, and never offers a second pane onto an agent already on screen.
     #[test]
     fn the_launcher_offers_what_is_running_before_what_is_new() {
-        let starts = harnesses(&[]).len();
-        let plain = choices(&[], &[]);
+        let starts = harnesses(&[], true).len();
+        let plain = choices(&[], &[], true);
         // Whatever rmux happens to be holding, the "start new" block is intact
         // and comes last.
         assert_eq!(
@@ -2256,7 +2293,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         // An agent already on screen is not offered again.
         if let Some(Choice::Waiting(agent)) = plain.iter().find(|c| matches!(c, Choice::Waiting(_)))
         {
-            let hidden = choices(std::slice::from_ref(&agent.name), &[]);
+            let hidden = choices(std::slice::from_ref(&agent.name), &[], true);
             assert!(!hidden.contains(&Choice::Waiting(agent.clone())));
         }
     }

@@ -146,6 +146,69 @@ fn draw_launch_options(
     layout.launch_cwd_rows = Vec::new();
 }
 
+/// One launch to be made again, in full: nothing about it is cut short, since
+/// the row is all that is read before one key starts it. Too long for a line,
+/// it takes another.
+fn recent_lines(row: &crate::recent::Recent, selected: bool, width: usize) -> Vec<Line<'static>> {
+    const INDENT: &str = "   ";
+    let room = width - INDENT.len();
+    let dim = Style::default().fg(theme::colors().dimmer);
+    let (name_style, style) = match (selected, row.gone.is_some()) {
+        (true, false) => (theme::selected(), theme::selected()),
+        (true, true) => (theme::selected().fg(theme::colors().dim), dim),
+        (false, true) => (dim, dim),
+        (false, false) => (Style::default(), theme::dim()),
+    };
+    let (permissions, rest) = row.settings();
+    let loud = row
+        .launch
+        .options()
+        .is_some_and(|o| super::harness_opts::permission_is_loud(o.permissions));
+    let mut first = vec![
+        Span::styled(format!(" {} ", row.n + 1), theme::label()),
+        Span::styled(row.launch.agent.clone(), name_style),
+    ];
+    let mut used = cctop_core::util::cells(&row.launch.agent);
+    let mut more = Vec::new();
+    if !permissions.is_empty() {
+        used += 3 + cctop_core::util::cells(&permissions);
+        first.push(Span::styled(" · ", dim));
+        first.push(Span::styled(
+            permissions,
+            match loud {
+                true => Style::default().fg(theme::colors().cost_high),
+                false => style,
+            },
+        ));
+    }
+    if !rest.is_empty() {
+        match used + 3 + cctop_core::util::cells(&rest) <= room {
+            true => {
+                first.push(Span::styled(" · ", dim));
+                first.push(Span::styled(rest, style));
+            }
+            false => more.push((rest, style)),
+        }
+    }
+    more.push((row.at(), style));
+    if let Some(why) = &row.gone {
+        more.push((
+            format!("can't start: {why}"),
+            Style::default().fg(theme::colors().cost_mid),
+        ));
+    }
+    let mut lines = vec![Line::from(first)];
+    for (text, style) in more {
+        for part in cctop_core::util::wrap(&text, room) {
+            lines.push(Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(part, style),
+            ]));
+        }
+    }
+    lines
+}
+
 /// The launcher: what to put in the tab, and where it will run.
 pub(crate) fn draw_launch(
     frame: &mut Frame,
@@ -188,8 +251,9 @@ pub(crate) fn draw_launch(
     // part that scrolls, and they are the part that must stay on screen.
     let mut rows: Vec<Line> = Vec::new();
     // Which line each choice ends up on, so a click can be turned back into the
-    // choice it landed on rather than into whatever the modal is covering.
-    let mut choice_lines: Vec<usize> = Vec::new();
+    // choice it landed on rather than into whatever the modal is covering —
+    // and how many lines it takes there.
+    let mut choice_lines: Vec<(usize, usize)> = Vec::new();
     for (i, choice) in choices.iter().enumerate() {
         // A heading above each group, so a still-running agent is never picked
         // in the belief that it starts a fresh one.
@@ -200,6 +264,26 @@ pub(crate) fn draw_launch(
             rows.push(Line::from(Span::styled(" Start new", theme::label())));
         }
         let selected = i == app.launch_cursor;
+        if let tabs::Choice::Recent(row) = choice {
+            if row.n == 0 {
+                let last = choices.len() - i;
+                rows.push(Line::from(vec![
+                    Span::styled(" Start again", theme::label()),
+                    Span::styled(
+                        match last {
+                            1 => "  (1)".to_string(),
+                            _ => format!("  (1-{last})"),
+                        },
+                        theme::dim(),
+                    ),
+                ]));
+            }
+            // Two for the borders.
+            let lines = recent_lines(row, selected, WIDTH as usize - 2);
+            choice_lines.push((rows.len(), lines.len()));
+            rows.extend(lines);
+            continue;
+        }
         let style = if selected {
             theme::selected()
         } else {
@@ -211,7 +295,7 @@ pub(crate) fn draw_launch(
         // looks exactly like an idle one from a list of names.
         let reported = match choice {
             tabs::Choice::Waiting(agent) => app.waiting_state(agent),
-            tabs::Choice::Start(_) | tabs::Choice::Handoff(_) => None,
+            _ => None,
         };
         // The dot carries whether anyone is already looking, the word carries
         // what the agent said about itself. Two facts that can both be true at
@@ -221,7 +305,7 @@ pub(crate) fn draw_launch(
             // works, but the two then fight over one window's size.
             tabs::Choice::Waiting(agent) if agent.attached => "◉",
             tabs::Choice::Waiting(_) => "●",
-            tabs::Choice::Start(_) | tabs::Choice::Handoff(_) => " ",
+            _ => " ",
         };
         let dot_color = match (choice, reported) {
             (tabs::Choice::Waiting(_), Some(signal)) => theme::signal_color(signal),
@@ -229,7 +313,7 @@ pub(crate) fn draw_launch(
             // has happened since cctop started listening. Still a live agent, so
             // it keeps a dot — just one that claims nothing.
             (tabs::Choice::Waiting(_), None) => theme::colors().dim,
-            (tabs::Choice::Start(_) | tabs::Choice::Handoff(_), _) => theme::colors().dimmer,
+            _ => theme::colors().dimmer,
         };
 
         let state = match reported {
@@ -287,7 +371,7 @@ pub(crate) fn draw_launch(
             tabs::Choice::Start(argv) if app.launch_remote.as_ref().is_some_and(|t| t.peer) => {
                 Some(super::location::peer_agent(argv))
             }
-            tabs::Choice::Start(_) => None,
+            tabs::Choice::Start(_) | tabs::Choice::Recent(_) => None,
         }
         .unwrap_or_else(|| choice.label());
         let style = match blocked {
@@ -296,7 +380,7 @@ pub(crate) fn draw_launch(
             None => style,
         };
 
-        choice_lines.push(rows.len());
+        choice_lines.push((rows.len(), 1));
         rows.push(Line::from(vec![
             Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
             Span::styled(
@@ -340,18 +424,29 @@ pub(crate) fn draw_launch(
         false => app
             .launch_offer
             .get(app.launch_cursor)
+            // One to be made again says why on its own row.
+            .filter(|c| !matches!(c, tabs::Choice::Recent(_)))
             .and_then(|c| app.launch_blocked(c))
-            .map(|why| (why, true)),
+            .map(|why| (why, true))
+            .or_else(|| app.recent_note())
+            .or_else(|| app.peer_note()),
     };
     let room = (area.height as usize)
         .saturating_sub(4 + FOOTER + hits.len() + usize::from(note.is_some()))
         .max(1);
     let total = rows.len();
     let scrolled = total > room;
-    let cursor_line = choice_lines.get(app.launch_cursor).copied().unwrap_or(0);
+    let (cursor_line, tall) = choice_lines
+        .get(app.launch_cursor)
+        .copied()
+        .unwrap_or((0, 1));
     let offset = match scrolled {
-        // Keep the cursor in view, and never scroll past the final row.
-        true => cursor_line.saturating_sub(room - 1).min(total - room),
+        // Keep the cursor in view, all of its lines where they fit, and never
+        // scroll past the final row.
+        true => (cursor_line + tall)
+            .saturating_sub(room)
+            .min(cursor_line)
+            .min(total - room),
         false => 0,
     };
     let shown = room.min(total - offset);
@@ -404,6 +499,10 @@ pub(crate) fn draw_launch(
                     " ◉ already open elsewhere — both windows share one size".to_string()
                 }
                 (Some(tabs::Choice::Waiting(_)), _) => " where it already is".to_string(),
+                (Some(tabs::Choice::Recent(row)), _) => match row.gone {
+                    Some(_) => " Enter looks whether it can start now".to_string(),
+                    None => " just as its row says".to_string(),
+                },
                 // The host and the path on it, scp-style, as the field takes
                 // them. "unchecked" when the host could not be asked: the tab
                 // will ask, and may still refuse.
@@ -542,6 +641,9 @@ pub(crate) fn draw_launch(
         (true, _) if !hits.is_empty() => " Enter accept  Tab fill in  ↑/↓ pick  Esc cancel",
         (true, _) => " Enter accept  Esc keep the old one",
         (false, true) => " ↑/↓  Enter reattach  Esc cancel",
+        (false, false) if matches!(picked, Some(tabs::Choice::Recent(_))) => {
+            " ↑/↓  Enter start again  Esc cancel"
+        }
         (false, false) if picked_blocked.is_some() => " ↑/↓  c change folder  Esc cancel",
         (false, false) if matches!(picked, Some(tabs::Choice::Start(_))) => {
             " ↑/↓  → options  Enter start  Esc cancel"
@@ -584,9 +686,22 @@ pub(crate) fn draw_launch(
         .enumerate()
         .map(|(i, line)| (inner.y + line as u16, i))
         .collect();
+    // Only a launch that can be read whole may be started from its number.
+    *app.recent_drawn.borrow_mut() = choices
+        .iter()
+        .zip(&choice_lines)
+        .filter(|(_, (line, tall))| {
+            *line >= offset && line + tall - offset <= shown.min(inner.height as usize)
+        })
+        .filter_map(|(c, _)| match c {
+            tabs::Choice::Recent(row) => Some(row.n),
+            _ => None,
+        })
+        .collect();
     layout.launch_rows = choice_lines
         .into_iter()
         .enumerate()
+        .flat_map(|(i, (line, tall))| (line..line + tall).map(move |line| (i, line)))
         .filter_map(|(i, line)| {
             // Scrolled out above, or below the window: no row to click. The
             // indices stay attached to their choices either way, so a click

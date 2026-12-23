@@ -1112,6 +1112,7 @@ fn event_loop(
         // A brief for a just-launched agent comes due on a timer rather than an
         // event, so the loop is the only thing that can notice.
         app.tick_handoff();
+        app.tick_recent();
         app.tick_torn();
 
         // The same is true of a tunnel being registered: the answer arrives on

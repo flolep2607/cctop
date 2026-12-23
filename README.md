@@ -161,6 +161,10 @@ ssh host. `→` opens the agent's options before it starts: its model, which
 account it spends, its permission mode (YOLO is drawn in red) and a fresh git
 worktree. The line under them is the exact command `Enter` runs.
 
+On a linked machine the list is the agents that machine has. Under it, the last
+launches that worked are numbered: `1` to `5` starts one again, and each says
+its permissions, account, machine and folder before you do.
+
 ### The web dashboard
 
 <picture>
