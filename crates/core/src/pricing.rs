@@ -698,7 +698,9 @@ pub fn is_free(provider: Provider, model: &str) -> bool {
 /// a vendor naming a paid model that way would be misleading its own buyers.
 pub fn named_free(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    lower.ends_with(":free") || lower.ends_with("-free")
+    // ponytail: OpenCode's Big Pickle is free "for a limited time"; drop it when
+    // the offer ends.
+    lower.ends_with(":free") || lower.ends_with("-free") || lower == "big-pickle"
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +899,7 @@ mod tests {
         // A gateway's free tier has no rate to list, so its own name says so.
         assert!(is_free(Provider::OpenCode, "some/model:free"));
         assert!(is_free(Provider::OpenCode, "some/model-free"));
+        assert!(is_free(Provider::OpenCode, "big-pickle"));
         // A model nobody has heard of is missing a price, not free.
         assert_eq!(
             listing(Provider::OpenCode, "no-such-model-anywhere"),

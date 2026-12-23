@@ -84,6 +84,7 @@ pub fn permissions_for(agent: &str) -> &'static [Permissions] {
     match agent {
         "claude" => &[Ask, AcceptEdits, Plan, Bypass],
         "codex" => &[Ask, ReadOnly, Auto, Bypass],
+        "opencode" => &[Ask, Bypass],
         _ => &[],
     }
 }
@@ -99,13 +100,29 @@ fn permission_flags(agent: &str, permissions: Permissions) -> &'static [&'static
         ("codex", ReadOnly) => &["--sandbox", "read-only"],
         ("codex", Auto) => &["--full-auto"],
         ("codex", Bypass) => &["--dangerously-bypass-approvals-and-sandbox"],
+        // The widest it has: a rule the person's config denies stays denied.
+        ("opencode", Bypass) => &["--auto"],
         _ => &[],
     }
 }
 
 /// Whether `agent` takes `--model`.
 pub fn takes_model(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex" | "opencode")
+    takes_model_as(agent, crate::opencode::api)
+}
+
+/// [`takes_model`] with the OpenCode version handed in, and asked for only when
+/// the agent is OpenCode: finding it out runs the binary.
+///
+/// OpenCode 2 kept `--model` on `run` and `mini` alone, and its full client ends
+/// on a usage error when given one.
+/// ponytail: a model for 2 would go in its inline config, on a server of its own.
+fn takes_model_as(agent: &str, api: impl FnOnce() -> crate::opencode::Api) -> bool {
+    match agent {
+        "claude" | "codex" => true,
+        "opencode" => api() == crate::opencode::Api::V1,
+        _ => false,
+    }
 }
 
 /// The names `agent` resolves to its current models itself, offered before
@@ -139,20 +156,28 @@ pub fn model_ok(agent: &str, model: &str) -> bool {
 /// resolves itself, then every model this machine's sessions of it have run,
 /// most recently used first — the ones actually in use here.
 ///
+/// OpenCode's come from its database, not from the rows: a row holds the bare
+/// model id, and what `--model` wants in front of it is the provider.
+///
 /// One list for the terminal's launcher and the web's, so the two offer the
 /// same eight.
 pub fn models_offered(agent: &str, sessions: &[crate::session::Session]) -> Vec<String> {
     let provider = crate::pricing::Provider::parse(agent);
-    let mut recent: Vec<&crate::session::Session> = sessions
-        .iter()
-        .filter(|s| s.remote.is_none() && Some(s.provider) == provider)
-        .collect();
-    recent.sort_by(|a, b| b.last_active.cmp(&a.last_active));
+    let recent: Vec<String> = if agent == "opencode" {
+        crate::session::opencode::models_used()
+    } else {
+        let mut recent: Vec<&crate::session::Session> = sessions
+            .iter()
+            .filter(|s| s.remote.is_none() && Some(s.provider) == provider)
+            .collect();
+        recent.sort_by(|a, b| b.last_active.cmp(&a.last_active));
+        recent.into_iter().map(|s| s.model.clone()).collect()
+    };
     let mut seen = std::collections::HashSet::new();
     model_aliases(agent)
         .iter()
         .map(|m| m.to_string())
-        .chain(recent.into_iter().map(|s| s.model.clone()))
+        .chain(recent)
         .filter(|m| model_ok(agent, m))
         .filter(|m| seen.insert(m.clone()))
         .take(8)
@@ -301,8 +326,21 @@ mod tests {
         assert_eq!(opts(None, Permissions::Ask).flags("devin"), Ok(vec![]));
         // A setting a harness does not have is refused, never dropped.
         assert!(opts(None, Permissions::Plan).flags("codex").is_err());
-        assert!(opts(None, Permissions::Bypass).flags("opencode").is_err());
+        assert_eq!(
+            opts(None, Permissions::Bypass).flags("opencode"),
+            Ok(vec!["--auto".into()])
+        );
+        assert!(opts(None, Permissions::Plan).flags("opencode").is_err());
         assert!(opts(Some("opus"), Permissions::Ask).flags("devin").is_err());
+    }
+
+    #[test]
+    fn only_the_opencode_that_has_the_flag_is_given_a_model() {
+        use crate::opencode::Api;
+        assert!(takes_model_as("opencode", || Api::V1));
+        assert!(!takes_model_as("opencode", || Api::V2));
+        assert!(takes_model_as("claude", || unreachable!("not asked")));
+        assert!(!takes_model_as("devin", || unreachable!("not asked")));
     }
 
     #[test]
@@ -350,7 +388,7 @@ mod tests {
 
     #[test]
     fn every_permission_word_reads_back() {
-        for agent in ["claude", "codex"] {
+        for agent in ["claude", "codex", "opencode"] {
             for p in permissions_for(agent) {
                 assert_eq!(Permissions::parse(p.word()), Some(*p));
             }
