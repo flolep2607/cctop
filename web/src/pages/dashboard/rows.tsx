@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { act, ANSWERABLE, ask, isNotAsking } from "@/lib/api";
 import { dropPrompt } from "@/hooks/use-live";
-import { CAN_ACT } from "@/lib/config";
+import { canAct } from "@/lib/config";
 import { ago, costLabel, shortModel, shortPath, tokens } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -57,7 +57,7 @@ export const SessionRow = memo(function SessionRow({
         picked && "shadow-[inset_3px_0_0_var(--primary)]",
       )}
     >
-      {CAN_ACT && onPick && (
+      {canAct(s) && onPick && (
         <input
           type="checkbox"
           checked={picked}
@@ -189,7 +189,7 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
           )}
         </div>
       )}
-      {CAN_ACT && s.running && (
+      {canAct(s) && s.running && (
         <form
           className="flex flex-wrap gap-1.5 px-3 pb-3 sm:pl-12"
           onSubmit={async (e) => {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { Bell, BellOff, FileSearch, Play, Search } from "lucide-react";
-import { CAN_ACT, withToken } from "@/lib/config";
+import { CAN_ACT, canAct, withToken } from "@/lib/config";
 import { money } from "@/lib/format";
 import { readSeen } from "@/lib/seen";
 import { Button } from "@/components/ui/button";
@@ -142,7 +142,7 @@ export function DashboardPage() {
         navigate("/session/" + encodeURIComponent(selId));
       } else if (e.key === "p" && selId) {
         update({ pins: pins.has(selId) ? p.pins.filter((x) => x !== selId) : [...p.pins, selId] });
-      } else if (e.key === "x" && selId && CAN_ACT) togglePick(selId);
+      } else if (e.key === "x" && selId && canAct(byId.get(selId))) togglePick(selId);
       else if (e.key === "Escape") {
         if (find) setFind(null);
         else setSelId(null);

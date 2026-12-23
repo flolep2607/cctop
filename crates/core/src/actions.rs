@@ -918,7 +918,7 @@ fn launch(argv: &[String], name: &str, cwd: Option<&std::path::Path>) -> Result<
 ///
 /// Every action below signals a pid, opens a directory or writes a file, and all
 /// three are about *this* filesystem. See [`crate::session::Remote`].
-fn local(session: &Session) -> Result<(), Failed> {
+pub fn local(session: &Session) -> Result<(), Failed> {
     match &session.remote {
         Some(remote) => Err((
             409,

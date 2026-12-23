@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { getJson } from "@/lib/api";
 import { withToken } from "@/lib/config";
 import { altEnter, isShiftEnter } from "@/lib/keys";
+import { windowRoute } from "@/lib/remote";
 
 // A session's terminal, drawn inside the page. rmux's terminal app is served
 // from this origin at /term/ precisely so it can be framed; a share link
@@ -118,7 +119,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     let busy = false;
     let gaveUp = false;
     let gone = false;
-    const ask = () => getJson<WindowInfo>("/api/window/" + encodeURIComponent(name));
+    const ask = () => getJson<WindowInfo>(windowRoute(url, name));
     const touched = async () => {
       const now = Date.now();
       const back = now - last >= QUIET_MS;
