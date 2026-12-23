@@ -12,8 +12,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig};
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::config::{GOOGLE, NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::RData;
 use tracing::warn;
 
 use crate::Error;
@@ -49,14 +50,15 @@ const DOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// failure / empty answer, falls back to DoT via `1.1.1.1`.
 pub async fn discover() -> Result<Vec<EdgeAddr>, Error> {
     let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let primary = TokioResolver::builder_with_config(
-        system_config(&conf),
-        TokioConnectionProvider::default(),
-    )
-    .build();
-    let answer = tokio::time::timeout(SYSTEM_TIMEOUT, resolve_srv(&primary))
-        .await
-        .unwrap_or_else(|_| Err(Error::Discovery(format!("SRV {SRV_NAME}: timed out"))));
+    let primary =
+        TokioResolver::builder_with_config(system_config(&conf), TokioRuntimeProvider::default())
+            .build();
+    let answer = match &primary {
+        Ok(primary) => tokio::time::timeout(SYSTEM_TIMEOUT, resolve_srv(primary))
+            .await
+            .unwrap_or_else(|_| Err(Error::Discovery(format!("SRV {SRV_NAME}: timed out")))),
+        Err(e) => Err(Error::Discovery(format!("system resolver: {e}"))),
+    };
     match answer {
         Ok(edges) if !edges.is_empty() => return Ok(shuffled(&edges)),
         Ok(_) => warn!("system resolver returned zero edges; falling back to DoT"),
@@ -91,27 +93,23 @@ fn system_config(resolv_conf: &str) -> ResolverConfig {
         })
         .collect();
     if servers.is_empty() {
-        return ResolverConfig::default();
+        // Not `ResolverConfig::default()`, which names no server at all.
+        return ResolverConfig::udp_and_tcp(&GOOGLE);
     }
-    ResolverConfig::from_parts(
-        None,
-        vec![],
-        NameServerConfigGroup::from_ips_clear(&servers, 53, true),
-    )
+    let servers = servers.into_iter().map(NameServerConfig::udp_and_tcp);
+    ResolverConfig::from_name_servers(servers.collect())
 }
 
 fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let addr: SocketAddr = DOT_SERVER_ADDR
         .parse()
         .map_err(|e| Error::Discovery(format!("DoT addr parse: {e}")))?;
-    let ns = NameServerConfigGroup::from_ips_tls(
-        &[addr.ip()],
-        addr.port(),
-        DOT_SERVER_NAME.into(),
-        true,
-    );
-    let cfg = ResolverConfig::from_parts(None, vec![], ns);
-    let mut builder = TokioResolver::builder_with_config(cfg, TokioConnectionProvider::default());
+    let mut server = NameServerConfig::tls(addr.ip(), DOT_SERVER_NAME.into());
+    for connection in &mut server.connections {
+        connection.port = addr.port();
+    }
+    let cfg = ResolverConfig::from_name_servers(vec![server]);
+    let mut builder = TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default());
     let opts = builder.options_mut();
     opts.timeout = DOT_TIMEOUT;
     opts.attempts = 1;
@@ -122,12 +120,15 @@ fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    opts.tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
+    let tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Discovery(format!("DoT TLS config: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(builder.build())
+    builder
+        .with_tls_config(tls)
+        .build()
+        .map_err(|e| Error::Discovery(format!("DoT resolver: {e}")))
 }
 
 async fn resolve_srv(resolver: &TokioResolver) -> Result<Vec<EdgeAddr>, Error> {
@@ -137,10 +138,13 @@ async fn resolve_srv(resolver: &TokioResolver) -> Result<Vec<EdgeAddr>, Error> {
         .map_err(|e| Error::Discovery(format!("SRV {SRV_NAME}: {e}")))?;
 
     let mut edges = Vec::new();
-    for rec in srv.iter() {
-        let target = rec.target().to_utf8();
+    for rec in srv.answers() {
+        let RData::SRV(rec) = &rec.data else {
+            continue;
+        };
+        let target = rec.target.to_utf8();
         let target = target.trim_end_matches('.');
-        let port = rec.port();
+        let port = rec.port;
         match resolver.lookup_ip(target).await {
             Ok(ips) => {
                 edges.extend(ips.iter().map(|ip| EdgeAddr { ip, port }));
@@ -183,7 +187,11 @@ mod tests {
             let mut ips: Vec<String> = system_config(conf)
                 .name_servers()
                 .iter()
-                .map(|ns| ns.socket_addr.to_string())
+                .flat_map(|ns| {
+                    ns.connections
+                        .iter()
+                        .map(|c| format!("{}:{}", ns.ip, c.port))
+                })
                 .collect();
             ips.dedup();
             ips
