@@ -314,6 +314,9 @@ const FILLER: &[&str] = &[
 pub fn topic_of(query: &str) -> String {
     let kept: Vec<&str> = query
         .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-' || c == '_'))
+        // Inside a word these are part of a name; at its ends they are the
+        // full stop of the question, or a flag's dashes.
+        .map(|w| w.trim_matches(['.', '-', '_']))
         .filter(|w| !w.is_empty())
         .filter(|w| !FILLER.contains(&w.to_ascii_lowercase().as_str()))
         .collect();

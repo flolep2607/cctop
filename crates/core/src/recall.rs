@@ -137,21 +137,26 @@ pub fn words_of(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// How many of `words` start a word somewhere in `text`.
+/// Where `word` first starts a word of `lower`, as a byte offset.
 ///
 /// At the start of a word, not anywhere in one: a plain substring test let
 /// "rent" match "current" and "different", which put a table of widget crates
 /// second for a question about renting GPUs. A prefix still lets "gpu" match
-/// "gpus" and "decide" match "decided".
+/// "gpus" and "decide" match "decided". Punctuation starts a new word, so
+/// "backoff" is found in `retry_backoff` and "limit" in `--limit`.
+fn word_at(lower: &str, word: &str) -> Option<usize> {
+    lower
+        .match_indices(word)
+        .map(|(at, _)| at)
+        .find(|&at| !lower[..at].ends_with(char::is_alphanumeric))
+}
+
+/// How many of `words` start a word somewhere in `text`.
 fn word_hits(text: &str, words: &[String]) -> usize {
     let lower = text.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-' || c == '_'))
-        .filter(|t| !t.is_empty())
-        .collect();
     words
         .iter()
-        .filter(|w| tokens.iter().any(|t| t.starts_with(w.as_str())))
+        .filter(|w| word_at(&lower, w).is_some())
         .count()
 }
 
@@ -177,7 +182,7 @@ fn excerpt(text: &str, words: &[String]) -> String {
     // window is placed by character count, which both spellings share.
     let first = words
         .iter()
-        .filter_map(|w| lower.find(w.as_str()))
+        .filter_map(|w| word_at(&lower, w))
         .min()
         .map(|byte| lower[..byte].chars().count())
         .unwrap_or(0);
@@ -493,9 +498,9 @@ pub fn render(r: &Recall) -> String {
             // been in a command's output, which cctop's search does find.
             n => writeln!(
                 out,
-                "No passage of past sessions matches \"{}\". Its words are in {n} of them, but \
-                 not together in the conversation: usually in tool output. A session search \
-                 finds those.",
+                "No passage of past sessions matches \"{}\". Its words, or close spellings, are \
+                 in {n} of them, but not together in the conversation as typed: usually in tool \
+                 output. A session search finds those.",
                 r.query
             ),
         };
@@ -697,6 +702,26 @@ mod tests {
             (0, SCAN_BATCH + 1)
         );
         assert!(render(&missed).contains("not together in the conversation"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A session that said the word inside a longer name, or was asked about
+    /// with a full stop, is an answer and not one of the `elsewhere`.
+    #[test]
+    fn a_word_is_found_inside_a_name_and_past_a_full_stop() {
+        let dir = std::env::temp_dir().join(format!("cctop-recall-part-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sessions = [session_with(
+            &dir,
+            "said",
+            &["Set retry_backoff, pass --limit, then the cache layout. Unrelated: current."],
+        )];
+        for query in ["backoff", "limit", "the cache."] {
+            let answer = recall(&sessions, query, 8, None);
+            assert_eq!((answer.passages.len(), answer.elsewhere), (1, 0), "{query}");
+            assert!(answer.passages[0].passage.is_some(), "{query}");
+        }
+        assert!(recall(&sessions, "rent", 8, None).passages.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
