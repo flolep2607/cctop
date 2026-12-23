@@ -40,10 +40,10 @@ export function ContextBar({ used, max, className }: { used: number; max: number
 }
 
 export const SessionRow = memo(function SessionRow({
-  s, now, selected, picked, pinned, fresh, snippet, href, onPick,
+  s, now, selected, picked, pinned, fresh, snippet, href, onPick, onPin, className,
 }: {
   s: Session; now: number; selected: boolean; picked: boolean; pinned: boolean; fresh: boolean; snippet?: string; href?: string;
-  onPick?: (id: string) => void;
+  onPick?: (id: string) => void; onPin?: (id: string) => void; className?: string;
 }) {
   const state = dotOf(s);
   const errRate = s.activity && s.activity.tool_count > 0 ? (s.activity.tool_errors ?? 0) / s.activity.tool_count : 0;
@@ -55,23 +55,30 @@ export const SessionRow = memo(function SessionRow({
         "hover:bg-primary/[0.05]",
         selected && "bg-primary/10 hover:bg-primary/[0.14]",
         picked && "shadow-[inset_3px_0_0_var(--primary)]",
+        className,
       )}
     >
       {canAct(s) && onPick && (
-        <input
-          type="checkbox"
-          checked={picked}
-          onChange={() => onPick(s.session_id)}
-          className={cn("accent-primary relative z-10 mt-1.5 size-3.5 shrink-0 cursor-pointer transition-opacity", !picked && "opacity-30 group-hover:opacity-100 focus-visible:opacity-100")}
-          aria-label={"Select for a bulk action — " + (shortPath(s.project) || s.session_id.slice(0, 8))}
-        />
+        // Over the row's link, and on a touch screen 44px of it: a finger that
+        // misses the box by a little marks the row rather than opening it.
+        <label className="relative z-10 mt-1.5 flex shrink-0 cursor-pointer pointer-coarse:-mt-[9px] pointer-coarse:-mr-[18px] pointer-coarse:-mb-[15px] pointer-coarse:-ml-3 pointer-coarse:py-[15px] pointer-coarse:pr-[18px] pointer-coarse:pl-3">
+          <input
+            type="checkbox"
+            checked={picked}
+            onChange={() => onPick(s.session_id)}
+            className={cn("accent-primary size-3.5 cursor-pointer transition-opacity", !picked && "opacity-30 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100")}
+            aria-label={"Select for a bulk action — " + (shortPath(s.project) || s.session_id.slice(0, 8))}
+          />
+        </label>
       )}
       <StateDot state={state} className="mt-2" />
       <Link href={href ?? "/session/" + encodeURIComponent(s.session_id)} className="min-w-0 flex-1 outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset">
         <div className="flex min-w-0 items-baseline gap-1.5" title={s.project ?? undefined}>
-          {pinned && <Star className="text-warning size-3 shrink-0 fill-current self-center" />}
+          {pinned && <Star className="text-warning size-3 shrink-0 fill-current self-center pointer-coarse:hidden" />}
           {picked && <Check className="text-primary size-3.5 shrink-0 self-center" />}
-          <span className="truncate font-medium">{s.project ? shortPath(s.project) : s.session_id.slice(0, 8)}</span>
+          {/* The title gives way first: the project is what names the row, and
+              the two shrinking together left "…/code/…" on every one. */}
+          <span className={cn("truncate font-medium", s.title && "max-w-[70%] shrink-0")}>{s.project ? shortPath(s.project) : s.session_id.slice(0, 8)}</span>
           {s.title && <span className="text-muted-foreground truncate">· {s.title}</span>}
           {fresh && <span className="bg-primary size-1.5 shrink-0 self-center rounded-full" title="Activity since you last opened this session" />}
         </div>
@@ -114,6 +121,18 @@ export const SessionRow = memo(function SessionRow({
         <div>{costLabel(s.cost)}</div>
         <div className="text-muted-foreground text-[11px]">{tokens(s.tokens?.total)} tok</div>
       </div>
+      {/* Touch only: with a keyboard `p` pins, and the star says which are. */}
+      {onPin && (
+        <button
+          type="button"
+          className={cn("relative z-10 -my-2 -mr-3 hidden size-11 shrink-0 items-center justify-center pointer-coarse:inline-flex", pinned ? "text-warning" : "text-muted-foreground")}
+          aria-pressed={pinned}
+          aria-label={"Pin " + (shortPath(s.project) || s.session_id.slice(0, 8))}
+          onClick={() => onPin(s.session_id)}
+        >
+          <Star className={cn("size-4", pinned && "fill-current")} />
+        </button>
+      )}
     </div>
   );
 });
@@ -144,14 +163,10 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
       setBusy(false);
     }
   };
-  // A picture pasted into the box reaches an agent on a machine you are only
+  // A picture pasted or picked into the box reaches an agent on a machine you are only
   // sshed into: the bytes land in a file over there and the box gets its path,
   // which is how every one of these agents reads an image.
-  const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    const picture = Array.from(e.clipboardData?.items ?? []).find((i) => i.type?.startsWith("image/"));
-    const file = picture?.getAsFile();
-    if (!file) return;
-    e.preventDefault();
+  const attach = (file: File) => {
     const reader = new FileReader();
     reader.onerror = () => toast.error("Could not read that image");
     reader.onload = async () => {
@@ -170,11 +185,18 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
     };
     reader.readAsDataURL(file);
   };
+  const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const picture = Array.from(e.clipboardData?.items ?? []).find((i) => i.type?.startsWith("image/"));
+    const file = picture?.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    attach(file);
+  };
   const asking = s.running && s.state === "asking";
   return (
     <div className="relative border-t first:border-t-0">
-      <SessionRow s={s} now={now} selected={false} picked={picked} pinned={false} fresh={false} onPick={onPick} />
-      <Button variant="ghost" size="icon-xs" className="text-muted-foreground absolute top-2 right-2 z-10" onClick={onDismiss} title="Dismiss until its state changes" aria-label="Dismiss until its state changes">
+      <SessionRow s={s} now={now} selected={false} picked={picked} pinned={false} fresh={false} onPick={onPick} className="pr-10 sm:pr-10 pointer-coarse:pr-12" />
+      <Button variant="ghost" size="icon-xs" className="text-muted-foreground absolute top-2 right-2 z-10 pointer-coarse:top-0 pointer-coarse:right-0 pointer-coarse:size-11" onClick={onDismiss} title="Dismiss until its state changes" aria-label="Dismiss until its state changes">
         <X />
       </Button>
       {asking && s.asking_for && (
@@ -191,7 +213,7 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
       )}
       {canAct(s) && s.running && (
         <form
-          className="flex flex-wrap gap-1.5 px-3 pb-3 sm:pl-12"
+          className="touch-targets flex flex-wrap gap-1.5 px-3 pb-3 sm:pl-12 pointer-coarse:gap-3"
           onSubmit={async (e) => {
             e.preventDefault();
             if (text.trim() && (await post("send", { text: text.trim() }))) setText("");
@@ -199,26 +221,46 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
         >
           {asking && ANSWERABLE.has(s.provider) && !s.asking_question && (
             <>
-              <Button type="button" size="sm" disabled={busy} onClick={() => post("answer", { choice: "allow" }, "Allowed")}>
+              <Button type="button" size="sm" className="max-sm:flex-1" disabled={busy} onClick={() => post("answer", { choice: "allow" }, "Allowed")}>
                 <Check /> Allow
               </Button>
-              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => post("answer", { choice: "deny" }, "Denied")}>
+              <Button type="button" size="sm" variant="outline" className="max-sm:flex-1" disabled={busy} onClick={() => post("answer", { choice: "deny" }, "Denied")}>
                 <X /> Deny
               </Button>
             </>
           )}
           {s.state === "waiting" && (
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => post("send", { text: "continue" })}>
+            <Button type="button" size="sm" variant="outline" className="max-sm:flex-1" disabled={busy} onClick={() => post("send", { text: "continue" })}>
               Continue
             </Button>
           )}
-          <div className="relative min-w-40 flex-1">
-            <Input value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste} maxLength={4000} placeholder="Answer this session…" className="h-7 pr-7 text-[13px]" />
-            <ImageUp className="text-muted-foreground/60 pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2" aria-label="Paste an image to send it" />
+          {/* Together, so a phone never wraps Send away from the box it sends. */}
+          <div className="flex min-w-40 flex-1 gap-1.5 max-sm:basis-full">
+            <div className="relative min-w-0 flex-1">
+              <Input value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste} maxLength={4000} placeholder="Answer this session…" className="h-7 pr-7 text-[13px] pointer-coarse:pr-11" />
+              <label
+                className="text-muted-foreground hover:text-foreground focus-within:ring-ring absolute inset-y-0 right-0 grid w-7 cursor-pointer place-items-center rounded-lg focus-within:ring-2 pointer-coarse:w-11"
+                title="Attach a picture, or paste one into the box"
+              >
+                <ImageUp className="size-3.5 pointer-coarse:size-4" aria-hidden />
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="sr-only"
+                  aria-label="Attach a picture"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    // Cleared, so picking the same picture again is a change.
+                    e.target.value = "";
+                    if (file) attach(file);
+                  }}
+                />
+              </label>
+            </div>
+            <Button type="submit" size="sm" disabled={busy}>
+              <SendHorizontal /> <span className="max-sm:sr-only">Send</span>
+            </Button>
           </div>
-          <Button type="submit" size="sm" disabled={busy}>
-            <SendHorizontal /> Send
-          </Button>
         </form>
       )}
     </div>

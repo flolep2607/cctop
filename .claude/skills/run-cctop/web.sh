@@ -30,12 +30,13 @@ die() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 # usual failure is "Executable doesn't exist at …chromium_headless_shell-1169"
 # on a machine that has 1194 sitting next to it.
 chromium() {
-  # `|| true` because one of the two globs is normally unmatched, which makes
+  # `|| true` because some of the globs are normally unmatched, which makes
   # `ls` exit 2 — and under `set -o pipefail` that becomes the pipeline's
   # status, which `set -e` then treats as a reason to kill the script. The
   # symptom is the whole command exiting 2 with nothing on either stream.
   { ls -d "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-linux/headless_shell \
-          "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux/headless_shell 2>/dev/null \
+          "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux/headless_shell \
+          "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>/dev/null \
       || true; } | sort -V | tail -1
 }
 

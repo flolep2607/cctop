@@ -85,7 +85,7 @@ function AccessDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !busy && onOpenChange(o)}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="touch-targets max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Who may log in</DialogTitle>
           <DialogDescription>
@@ -130,12 +130,12 @@ function AccessDialog({
           </form>
         ) : (
           <>
-            <div className="grid gap-2">
+            <div className="grid grid-cols-1 gap-2">
               <div className="text-sm font-medium">Invited</div>
               {state.invites.length === 0 ? (
                 <p className="text-muted-foreground text-xs">No one else yet.</p>
               ) : (
-                <ul className="divide-border grid divide-y rounded-lg border">
+                <ul className="divide-border divide-y rounded-lg border">
                   {state.invites.map((invite) => (
                     <li key={invite.who} className="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
                       <span className="min-w-0 flex-1 truncate font-mono text-sm" title={invite.who}>

@@ -350,7 +350,7 @@ export function Launcher({ sessions }: { sessions: Session[] }) {
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-md">
-          <form onSubmit={start} className="grid gap-4">
+          <form onSubmit={start} className="touch-targets grid gap-4">
             <DialogHeader>
               <DialogTitle>Start an agent</DialogTitle>
               <DialogDescription>A cctop tab · in the workspace</DialogDescription>

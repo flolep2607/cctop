@@ -128,7 +128,7 @@ export function AnalyticsPage() {
           ) : (
             <>
               <Kpis list={list} />
-              <div className="mb-6 flex flex-wrap gap-2">
+              <div className="touch-targets mb-6 flex flex-wrap gap-2">
                 {filterSelect("provider", "All providers")}
                 {filterSelect("project", "All projects")}
                 {filterSelect("model", "All models")}

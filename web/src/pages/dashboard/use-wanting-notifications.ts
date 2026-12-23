@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ask, getJson } from "@/lib/api";
 import { withToken } from "@/lib/config";
+import { showNotification } from "@/lib/notify";
 import type { Session } from "@/lib/types";
 
 /**
@@ -44,8 +45,11 @@ export function useWantingNotifications(sessions: Session[] | null): { notify: b
       for (const s of sessions) {
         const was = prev.current.get(s.session_id);
         const body = (s.project || s.session_id.slice(0, 8)) + (s.title ? " · " + s.title : "");
-        if (was && was !== "asking" && s.state === "asking") new Notification("Needs permission", { body, tag: s.session_id });
-        if (was && was !== "waiting" && s.state === "waiting") new Notification("Waiting on you", { body, tag: s.session_id });
+        const title = s.state === "asking" ? "Needs permission" : s.state === "waiting" ? "Waiting on you" : null;
+        if (title && was && was !== s.state)
+          void showNotification(title, body, s).then((shown) => {
+            if (!shown) toast.message(title, { description: body });
+          });
       }
     }
     prev.current = new Map(sessions.map((s) => [s.session_id, s.state]));
@@ -60,7 +64,9 @@ export function useWantingNotifications(sessions: Session[] | null): { notify: b
       }
       return;
     }
-    if (!("Notification" in window)) return void toast.error("This browser has no notifications");
+    if (!("Notification" in window)) return void toast.error("This browser has no notifications", {
+        description: "On an iPhone or iPad, add the page to the home screen and open it from there.",
+      });
     // Inside the click: a permission prompt no gesture asked for is refused.
     const granted = await Notification.requestPermission();
     if (granted !== "granted") return void toast.error("The browser refused notification permission for this page");

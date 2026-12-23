@@ -2,10 +2,14 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#16151a" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- With credentials: the manifest is behind the token's cookie, which a
+         plain manifest link is fetched without. -->
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
     <title>cctop</title>
     <!-- What the server knows and the page cannot: the token, whether this run
          may act, the operator's home, the version. Not in the page, which is
