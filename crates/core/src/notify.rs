@@ -525,6 +525,8 @@ pub fn state_of(session: &Session) -> State {
     match session.activity_state {
         ActivityState::Asking => State::Asking,
         ActivityState::WaitingForInput => State::Waiting,
+        // Its turn ended there, so nothing will retry it but you.
+        ActivityState::ApiError if session.gave_up => State::Waiting,
         // An API error is the agent's problem, not yet the user's: it retries,
         // and the red dot in the table is already saying so.
         ActivityState::Working | ActivityState::ApiError => State::Busy,

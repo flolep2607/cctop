@@ -75,7 +75,7 @@ use crate::pricing::Provider;
 use crate::session::claude_line::{self, Block, Line, Origin};
 use crate::session::codex_line;
 use crate::session::lenient::{Raw, Shape, Str};
-use crate::session::{Delta, Session, devin, extract, gemini, opencode, pi};
+use crate::session::{Delta, Session, antigravity, devin, extract, gemini, opencode, pi};
 use crate::util;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -542,11 +542,8 @@ fn read_main(session: &Session, before: Option<usize>, limits: Limits) -> Conver
         Provider::Cursor => extract::for_each_jsonl(path, |item| sink.cursor(item)),
         Provider::Gemini => gemini::for_each_record(path, |item| sink.gemini(item)),
         Provider::Pi => extract::for_each_jsonl(path, |item| sink.pi(item)),
-        // The same steps with `content` untruncated, where `agy` wrote them.
         Provider::Antigravity => {
-            let full = path.with_file_name("transcript_full.jsonl");
-            let path = if full.is_file() { &full } else { path };
-            extract::for_each_jsonl(path, |item| sink.antigravity(item))
+            antigravity::for_each_step(path, |step, full| sink.antigravity(step, full))
         }
         Provider::Vibe => {
             for message in crate::session::vibe::messages(path) {

@@ -538,7 +538,7 @@ at night — and it starts whether or not any cctop is open. Write it in cctop's
 name = "deps"                  # letters, digits, - and _
 when = "Mon..Fri 08:00"        # a systemd calendar time
 dir = "~/src/app"
-harness = "claude"             # claude, codex, devin or opencode
+harness = "claude"             # claude, codex, devin, opencode or agy
 prompt = "Bump outdated dependencies, run the tests, and stop before committing"
 # account = "work"             # one of this machine's accounts for that harness
 # model = "sonnet"             # claude, codex and opencode take one

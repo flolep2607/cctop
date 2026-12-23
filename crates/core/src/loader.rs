@@ -326,6 +326,10 @@ impl Loader {
                 s.process = Some(pm.clone());
                 s.harness = harness_from_process(s, &pm.command).into();
                 matched.insert(key.to_string());
+            } else if s.provider == Provider::Antigravity {
+                // Open in a process with no terminal to type into. Running all
+                // the same, so a resume is refused rather than put beside it.
+                s.inferred_running = self.collector.held().contains(key);
             } else if s.surface == session::Surface::DesktopCowork {
                 // Cowork runs in a cloud VM, so there is no local process. Recent
                 // activity is the only available liveness signal; CPU and memory

@@ -1037,9 +1037,12 @@ impl Shared {
     /// no pane has no argv left to ask [`starts_an_agent`] about.
     pub fn is_agent(&self) -> bool {
         let harness = cctop_core::screen::harness_of(&self.name);
+        // A resumed agent's session is named after its provider, which for
+        // `agy` is not the command in the list.
+        let command = cctop_core::pricing::Provider::parse(harness).map(|p| p.command());
         cctop_core::alias::AGENTS
             .split_whitespace()
-            .any(|agent| agent == harness)
+            .any(|agent| agent == harness || Some(agent) == command)
     }
 
     /// What the rmux session records about its agent, if it is still true.

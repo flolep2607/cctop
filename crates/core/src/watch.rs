@@ -125,7 +125,7 @@ fn note(pending: &Mutex<HashMap<PathBuf, Instant>>, event: &notify::Event) {
         match event.kind {
             // Directories are containers; what gets summarized is the file that
             // lands inside one, which arrives as its own create.
-            EventKind::Create(_) if path.is_file() => {
+            EventKind::Create(_) if path.is_file() && !listed_at_once(path) => {
                 if pending.len() < MAX_PENDING {
                     pending.insert(path.clone(), Instant::now());
                 }
@@ -145,7 +145,38 @@ fn note(pending: &Mutex<HashMap<PathBuf, Instant>>, event: &notify::Event) {
 /// has. Its own discovery and the fingerprint both skip that directory for the
 /// same reason, so the watch does too rather than paying for it.
 fn is_noise(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "tool-outputs") || is_vibe_noise(path)
+    path.components().any(|c| c.as_os_str() == "tool-outputs")
+        || is_vibe_noise(path)
+        || is_antigravity_noise(path)
+}
+
+/// `path` below the Antigravity `brain/` directory it is in, if it is in one.
+fn in_antigravity_brain(path: &Path) -> Option<&Path> {
+    static ROOTS: std::sync::LazyLock<Vec<PathBuf>> =
+        std::sync::LazyLock::new(crate::config::antigravity_brains);
+    ROOTS.iter().find_map(|root| path.strip_prefix(root).ok())
+}
+
+/// Anything inside an Antigravity conversation but its logs.
+///
+/// `agy` creates a file for each step's output, message, task and log chunk.
+/// The full log is let through beside the transcript because `agy` makes both
+/// right after their directory, when the watch on it may be too late for the
+/// first.
+fn is_antigravity_noise(path: &Path) -> bool {
+    in_antigravity_brain(path).is_some_and(|rest| {
+        rest.components().count() > 1
+            && !["transcript.jsonl", "transcript_full.jsonl"]
+                .iter()
+                .any(|log| rest.ends_with(Path::new(".system_generated/logs").join(log)))
+    })
+}
+
+/// Whether a new file is a row as soon as it exists, so that the one walk its
+/// create earns is enough. Antigravity's transcripts are; and a subagent's is
+/// never a row, so waiting for it would walk for all of [`PENDING_FOR`].
+fn listed_at_once(path: &Path) -> bool {
+    in_antigravity_brain(path).is_some()
 }
 
 /// Anything inside a Vibe session but its `meta.json`.
@@ -258,6 +289,30 @@ mod tests {
             assert!(is_noise(&root.join(noise)), "{noise} should be noise");
         }
         assert!(!is_noise(Path::new("/elsewhere/chunks/f00.json")));
+    }
+
+    /// An `agy` conversation is news as its directory and its logs, never as
+    /// what each step writes, and no file of it is waited for.
+    #[test]
+    fn only_an_antigravity_conversations_logs_are_news() {
+        let root = &crate::config::antigravity_brains()[0];
+        for news in [
+            "abc",
+            "abc/.system_generated/logs/transcript.jsonl",
+            "abc/.system_generated/logs/transcript_full.jsonl",
+        ] {
+            assert!(!is_noise(&root.join(news)), "{news} should be news");
+            assert!(listed_at_once(&root.join(news)));
+        }
+        for noise in [
+            "abc/.system_generated",
+            "abc/.system_generated/steps/9/output.txt",
+            "abc/.system_generated/messages/1.json",
+            "abc/.system_generated/logs/chunks/transcript/0.jsonl",
+        ] {
+            assert!(is_noise(&root.join(noise)), "{noise} should be noise");
+        }
+        assert!(!listed_at_once(Path::new("/elsewhere/transcript.jsonl")));
     }
 
     /// Devin is watched where a new session is a create — its `transcripts/`

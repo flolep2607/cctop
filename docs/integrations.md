@@ -24,7 +24,7 @@ cctop --hooks-status            # what is installed, and whether it works
 Press `h` (or `F8`) in the UI for the same thing with the install and remove
 keys on it, so none of this needs you to leave cctop or restart it.
 
-One install covers five agents, each asked in its own dialect:
+One install covers six agents, each asked in its own dialect:
 
 | Agent | Where it is written | What is written |
 |---|---|---|
@@ -33,6 +33,7 @@ One install covers five agents, each asked in its own dialect:
 | **Cursor** | `~/.cursor/hooks.json`, or `<project>/.cursor/` | seven — `stop`, `beforeSubmitPrompt`, `beforeShellExecution`, `sessionStart`, `sessionEnd`, `preCompact`, `subagentStop` |
 | **Codex** | `~/.codex/hooks.json`, or `<project>/.codex/`, and `~/.codex/config.toml` | ten hooks — `Stop`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStop` — and `notify = ["cctop", "hook", "codex"]` |
 | **OpenCode** | `~/.config/opencode/plugins/cctop.ts`, or `<project>/.opencode/` | a plugin, since OpenCode extends by code rather than by command — written for whichever OpenCode is installed, see below |
+| **Antigravity CLI** | `~/.gemini/config/hooks.json`, or `<project>/.agents/` | one named hook, `cctop`, with five events — `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`; your own named hooks beside it are left alone |
 
 OpenCode's plugin is the one file cctop cannot register with a command, and the
 only integration whose shape is decided by somebody else's release. OpenCode 2
@@ -187,6 +188,19 @@ it — so `cctop yolo on` is refused everywhere, while `cctop yolo off` and
 bar every other way in sits at: a model whose Bash calls are broadly allowed —
 `Bash(*)` or bypass mode — could run `cctop yolo-hook` with a payload of its own
 making, as it could write the switch file directly.
+
+### YOLO in the Antigravity CLI
+
+`agy` has no event for a permission prompt, so YOLO there is a second command on
+`PreToolUse`, `cctop agy-yolo-hook`. It prints `{"decision":"auto_approve"}` for
+a tool call of the session you switched on, in the process it was switched on
+in, and `{}` for every other. `agy` still asks where your own `ask` rules say
+to, and cctop presses nothing at that prompt. Because the command sees every
+tool call and not which would have asked, no list of allowed prompts is kept.
+
+It needs the hooks, so the switch is refused until they are installed, and an
+`agy` that was already running may need a restart to load them. Allow and Deny
+are not offered for `agy`: answer its prompts in its terminal.
 
 Cursor also reads Claude Code's `settings.json` of its own accord, so with both
 installed each moment arrives twice; that costs a process spawn and nothing

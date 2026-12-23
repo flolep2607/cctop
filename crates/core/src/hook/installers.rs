@@ -142,6 +142,20 @@ const CODEX_EVENTS: &[&str] = &[
     "SubagentStop",
 ];
 
+/// The same list for the Antigravity CLI, which borrowed the names and not the
+/// file: see [`Shape::Named`].
+///
+/// `PreInvocation` fires before every model call, the first included, and so
+/// stands in for a prompt being submitted. There is no event for a permission
+/// prompt or for a session ending; the screen and the process say those.
+pub(super) const ANTIGRAVITY_EVENTS: &[&str] = &[
+    "SessionStart",
+    "PreInvocation",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+];
+
 /// The word that separates the binary from the event in a command cctop wrote.
 ///
 /// Entries are recognised by their command text rather than by a marker key:
@@ -153,6 +167,11 @@ const MARKER: &str = " hook ";
 /// See [`yolo_hook`].
 const YOLO_MARKER: &str = " yolo-hook ";
 
+/// The Antigravity CLI's deciding command, `<cctop> agy-yolo-hook PreToolUse`:
+/// see [`agy_yolo_hook`]. A command of its own, so that neither hook can be
+/// talked into the other's answer.
+const AGY_YOLO_MARKER: &str = " agy-yolo-hook ";
+
 /// The events `cctop yolo-hook` is installed for, beside the observer, in
 /// Claude Code's settings: a permission dialog about to go up, the only
 /// moment YOLO answers — see [`yolo_hook`] for why not `PreToolUse` — and the
@@ -163,6 +182,7 @@ pub(super) const CLAUDE_DECIDING: &[&str] = &["PermissionRequest", "UserPromptEx
 pub(super) fn yolo_hook_label(event: &str) -> &'static str {
     match event {
         "UserPromptExpansion" => "UserPromptExpansion (yolo-hook)",
+        "PreToolUse" => "PreToolUse (agy-yolo-hook)",
         _ => "PermissionRequest (yolo-hook)",
     }
 }
@@ -200,15 +220,17 @@ pub enum Harness {
     Cursor,
     Codex,
     OpenCode,
+    Antigravity,
 }
 
 /// Every harness an install touches, in the order they are reported.
-pub const HARNESSES: [Harness; 5] = [
+pub const HARNESSES: [Harness; 6] = [
     Harness::Claude,
     Harness::Gemini,
     Harness::Cursor,
     Harness::Codex,
     Harness::OpenCode,
+    Harness::Antigravity,
 ];
 
 /// How a harness spells one entry in its `hooks` object.
@@ -220,6 +242,21 @@ pub(super) enum Shape {
     /// Cursor: the command entry itself, directly under the event name, in a
     /// file whose root also carries a `version`.
     Flat,
+    /// The Antigravity CLI: no `hooks` object, but one object per *named* hook
+    /// at the root of the file, holding that hook's events. cctop's is `cctop`.
+    /// The two tool events take Claude Code's wrapper and a matcher; the rest
+    /// take the command itself.
+    Named,
+}
+
+impl Shape {
+    /// The key at the root of the file that holds the events.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Shape::Nested | Shape::Flat => "hooks",
+            Shape::Named => "cctop",
+        }
+    }
 }
 
 /// What an install has to write for one harness in one scope.
@@ -229,7 +266,8 @@ pub(super) enum Config {
         path: PathBuf,
         shape: Shape,
         events: &'static [&'static str],
-        /// The events that also get `cctop yolo-hook`, beside the observer.
+        /// The events that also get a deciding command, beside the observer:
+        /// see [`deciding_command`].
         deciding: &'static [&'static str],
     },
     /// Codex's single `notify` program, in TOML.
@@ -298,8 +336,8 @@ impl Config {
     /// Take cctop back out of this one file.
     fn remove(&self) -> anyhow::Result<String> {
         match self {
-            Config::Json { path, .. } => {
-                let removed = json_remove(path)?;
+            Config::Json { path, shape, .. } => {
+                let removed = json_remove(path, *shape)?;
                 Ok(format!("removed {removed} hooks from {}", path.display()))
             }
             Config::Notify(path) => notify_remove(path),
@@ -352,7 +390,7 @@ impl Config {
 }
 
 impl Harness {
-    /// The name to print. Long enough to be unambiguous in a list of five.
+    /// The name to print. Long enough to be unambiguous in the list.
     pub fn label(self) -> &'static str {
         match self {
             Harness::Claude => "Claude Code",
@@ -360,6 +398,7 @@ impl Harness {
             Harness::Cursor => "Cursor",
             Harness::Codex => "Codex",
             Harness::OpenCode => "OpenCode",
+            Harness::Antigravity => "Antigravity CLI",
         }
     }
 
@@ -456,6 +495,17 @@ impl Harness {
                 .join("plugins")
                 .join(PLUGIN_FILE),
             )],
+            // Not `antigravity-cli/settings.json`, whose hooks `agy` ignores.
+            Harness::Antigravity => vec![Config::Json {
+                path: match project {
+                    None => crate::config::GEMINI_HOME.join("config"),
+                    Some(dir) => dir.join(".agents"),
+                }
+                .join("hooks.json"),
+                shape: Shape::Named,
+                events: ANTIGRAVITY_EVENTS,
+                deciding: &["PreToolUse"],
+            }],
         }
     }
 
@@ -620,11 +670,12 @@ pub(super) fn json_merge(
             .or_insert_with(|| serde_json::json!(1));
     }
 
+    let key = shape.key();
     let hooks = root
-        .entry("hooks")
+        .entry(key)
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("`hooks` in {} is not an object", path.display()))?;
+        .ok_or_else(|| anyhow::anyhow!("`{key}` in {} is not an object", path.display()))?;
 
     // An event an older cctop registered and this one no longer wants is
     // swept as [`json_remove`] sweeps it: left behind, it keeps firing in a
@@ -651,7 +702,7 @@ pub(super) fn json_merge(
             .entry(*event)
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
-            .ok_or_else(|| anyhow::anyhow!("`hooks.{event}` is not an array"))?;
+            .ok_or_else(|| anyhow::anyhow!("`{key}.{event}` is not an array"))?;
         // Idempotent: running the installer twice must not fire twice, and an
         // entry left by an older cctop at a path that has since moved is
         // replaced rather than added to.
@@ -674,21 +725,29 @@ fn our_entries_for(
     // harness runs an event's hooks in parallel, so the observer reports
     // exactly as it does without it.
     if deciding.contains(&event) {
-        commands.push((yolo_hook_command(exe, event), deciding_matcher(event)));
+        commands.push((deciding_command(shape, exe, event), deciding_matcher(event)));
     }
     commands
         .into_iter()
         .map(|(command, matcher)| {
-            let command = serde_json::json!({
+            let mut command = serde_json::json!({
                 "type": "command",
                 "command": command,
             });
+            if shape == Shape::Named {
+                // Seconds. `agy` would otherwise hold a tool call for thirty
+                // on a cctop that never started.
+                command["timeout"] = 5.into();
+            }
             match (shape, matcher) {
+                (Shape::Named, _) if matches!(event, "PreToolUse" | "PostToolUse") => {
+                    serde_json::json!({ "matcher": "*", "hooks": [command] })
+                }
                 (Shape::Nested, Some(matcher)) => {
                     serde_json::json!({ "matcher": matcher, "hooks": [command] })
                 }
                 (Shape::Nested, None) => serde_json::json!({ "hooks": [command] }),
-                (Shape::Flat, _) => command,
+                (Shape::Flat | Shape::Named, _) => command,
             }
         })
         .collect()
@@ -703,8 +762,9 @@ fn our_entries_for(
 /// for a difference that changes nothing about what fires.
 pub(super) fn our_entries(
     root: &serde_json::Map<String, serde_json::Value>,
+    shape: Shape,
 ) -> std::collections::BTreeMap<&str, Vec<&serde_json::Value>> {
-    root.get("hooks")
+    root.get(shape.key())
         .and_then(|h| h.as_object())
         .into_iter()
         .flatten()
@@ -721,10 +781,10 @@ pub(super) fn our_entries(
 /// written by an older version that has since dropped an event is still cctop's
 /// to clean up, and leaving it behind would keep firing at a monitor that no
 /// longer reports it installed.
-fn json_remove(path: &Path) -> anyhow::Result<usize> {
+fn json_remove(path: &Path, shape: Shape) -> anyhow::Result<usize> {
     let mut root = read_settings(path)?;
     let mut removed = 0;
-    if let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+    if let Some(hooks) = root.get_mut(shape.key()).and_then(|h| h.as_object_mut()) {
         for (_, value) in hooks.iter_mut() {
             if let Some(list) = value.as_array_mut() {
                 removed += drop_ours(list);
@@ -736,8 +796,12 @@ fn json_remove(path: &Path) -> anyhow::Result<usize> {
         // And the `hooks` object itself, once cctop's were all it held.
         // `shift_remove`, not `remove`: under `preserve_order` the latter is a
         // swap, which would move the file's last key into the hole.
-        if hooks.is_empty() {
-            root.shift_remove("hooks");
+        // An `enabled` with nothing left to enable is not something held.
+        if hooks
+            .keys()
+            .all(|key| shape == Shape::Named && key == "enabled")
+        {
+            root.shift_remove(shape.key());
         }
     }
     if removed > 0 {
@@ -827,21 +891,51 @@ pub(super) fn hook_command(exe: &str, event: &str) -> String {
     command_line(exe, MARKER, event)
 }
 
-/// The command line for the deciding entry: see [`yolo_hook`].
-pub(super) fn yolo_hook_command(exe: &str, event: &str) -> String {
-    command_line(exe, YOLO_MARKER, event)
+/// The command that may decide `event`, in the harness that writes `shape`.
+pub(super) fn deciding_command(shape: Shape, exe: &str, event: &str) -> String {
+    match shape {
+        Shape::Named => command_line(exe, AGY_YOLO_MARKER, event),
+        Shape::Nested | Shape::Flat => command_line(exe, YOLO_MARKER, event),
+    }
+}
+
+/// Whether an `agy` working in `cwd` would run [`agy_yolo_hook`]: the entry is
+/// in a file it reads, not switched off, and names a cctop that exists.
+///
+/// Asked when YOLO is switched on, because that hook is the whole of YOLO
+/// there — with no key press behind it, a switch without it does nothing.
+pub fn agy_yolo_installed(cwd: Option<&Path>) -> bool {
+    let project = cwd.map(|dir| Scope::Project(dir.to_path_buf()));
+    std::iter::once(Scope::User)
+        .chain(project)
+        .flat_map(|scope| Harness::Antigravity.configs(&scope))
+        .any(|config| {
+            read_settings(config.path()).is_ok_and(|root| {
+                let ours = root.get(Shape::Named.key());
+                let on = ours.and_then(|o| o.get("enabled")) != Some(&false.into());
+                on && our_entries(&root, Shape::Named)
+                    .get("PreToolUse")
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|entry| entry_commands(entry))
+                    .filter(|command| command.contains(AGY_YOLO_MARKER))
+                    .filter_map(recorded_exe)
+                    .any(|exe| Path::new(&exe).exists())
+            })
+        })
 }
 
 fn command_line(exe: &str, marker: &str, event: &str) -> String {
     format!("{}{marker}{event}", crate::sandbox::sh_quote(exe))
 }
 
-/// A command line cut at whichever of cctop's two words it carries, into the
-/// binary and the event. The two cannot be confused: `yolo-hook` has no space
-/// before its `hook`.
+/// A command line cut at whichever of cctop's words it carries, into the
+/// binary and the event. They cannot be confused: each starts at a space, and
+/// none has a space before another's word.
 fn split_ours(command: &str) -> Option<(&str, &str)> {
     command
-        .rsplit_once(YOLO_MARKER)
+        .rsplit_once(AGY_YOLO_MARKER)
+        .or_else(|| command.rsplit_once(YOLO_MARKER))
         .or_else(|| command.rsplit_once(MARKER))
 }
 
@@ -1575,7 +1669,7 @@ mod tests {
         let done = install(&scope);
         assert_eq!(
             done.len(),
-            5,
+            6,
             "every harness with a project scope should have been written: {done:?}"
         );
 
@@ -1974,14 +2068,14 @@ mod tests {
             commands("PermissionRequest"),
             [
                 hook_command(&exe, "PermissionRequest"),
-                yolo_hook_command(&exe, "PermissionRequest")
+                deciding_command(Shape::Nested, &exe, "PermissionRequest")
             ]
         );
         assert_eq!(
             commands("UserPromptExpansion"),
             [
                 hook_command(&exe, "UserPromptExpansion"),
-                yolo_hook_command(&exe, "UserPromptExpansion")
+                deciding_command(Shape::Nested, &exe, "UserPromptExpansion")
             ]
         );
         // The observer hears every command; the deciding entry is spawned
@@ -2068,12 +2162,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Installed into a file with the person's own hooks in it, refreshed, and
+    /// taken out again: every entry of theirs is there after each step, and
+    /// after the last nothing of cctop's is.
+    #[test]
+    fn agy_hooks_merge_into_a_file_and_come_back_out_of_it() {
+        let dir = scratch("agy-hooks");
+        let scope = Scope::Project(dir.clone());
+        let path = Harness::Antigravity.config_file(&scope).unwrap();
+        assert_eq!(path, dir.join(".agents/hooks.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let theirs = serde_json::json!({
+            "gate": {"PreToolUse": [{"matcher": "run_command",
+                "hooks": [{"command": "./gate.sh"}]}]},
+            "reminder": {"enabled": false, "Stop": [{"command": "./remind.sh"}]},
+        });
+        std::fs::write(&path, theirs.to_string()).unwrap();
+        assert!(!agy_yolo_installed(Some(&dir)));
+
+        let exe = own_exe().unwrap();
+        Harness::Antigravity.install(&scope, &exe);
+        Harness::Antigravity.install(&scope, &exe);
+        assert_eq!(
+            Harness::Antigravity.health(&scope).unwrap(),
+            Health::Installed
+        );
+        assert!(agy_yolo_installed(Some(&dir)));
+        let mut root = read_settings(&path).unwrap();
+        let command =
+            |line: String| serde_json::json!({"type": "command", "command": line, "timeout": 5});
+        assert_eq!(
+            root["cctop"]["PreToolUse"],
+            serde_json::json!([
+                {"matcher": "*", "hooks": [command(hook_command(&exe, "PreToolUse"))]},
+                {"matcher": "*", "hooks": [command(format!("{exe} agy-yolo-hook PreToolUse"))]},
+            ])
+        );
+        assert_eq!(
+            root["cctop"]["Stop"],
+            serde_json::json!([command(hook_command(&exe, "Stop"))])
+        );
+        for name in ["gate", "reminder"] {
+            assert_eq!(root[name], theirs[name]);
+        }
+
+        // Switched off in agy's own terms: still installed, still off.
+        root["cctop"]["enabled"] = false.into();
+        write_settings(&path, &root).unwrap();
+        Harness::Antigravity.install(&scope, &exe);
+        assert_eq!(read_settings(&path).unwrap()["cctop"]["enabled"], false);
+        assert!(!agy_yolo_installed(Some(&dir)));
+
+        Harness::Antigravity.remove(&scope);
+        assert_eq!(
+            serde_json::Value::Object(read_settings(&path).unwrap()),
+            theirs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The deciding command is recognised as cctop's, under any binary name,
     /// and the path read back out of it.
     #[test]
     fn a_yolo_hook_command_is_recognised_as_ours() {
         for exe in ["/usr/local/bin/cctop", "/Applications/My Tools/cctop-0.29"] {
-            let command = yolo_hook_command(exe, "PermissionRequest");
+            let command = deciding_command(Shape::Nested, exe, "PermissionRequest");
             assert!(is_our_command(&command), "{command}");
             assert_eq!(recorded_exe(&command).as_deref(), Some(exe));
         }
