@@ -18,7 +18,7 @@ use std::path::Path;
 
 /// Every `[settings]` key: its name, its default as the file would spell it,
 /// and what it does.
-pub const SETTINGS: [(&str, &str, &str); 33] = [
+pub const SETTINGS: [(&str, &str, &str); 35] = [
     (
         "theme",
         "\"auto\"",
@@ -101,6 +101,17 @@ pub const SETTINGS: [(&str, &str, &str); 33] = [
         "checkpoints",
         "false",
         "Snapshot a session's checkout each turn, to rewind (0, u)",
+    ),
+    // The page shows all of `archive::auto::NOTICE` under this one.
+    (
+        "auto_archive",
+        "false",
+        "Archive old transcripts every day. Images lose some quality for good, but not with archive_exact",
+    ),
+    (
+        "archive_exact",
+        "false",
+        "…and keep their images exactly, taking more space",
     ),
     (
         "mcp_drive",
@@ -403,6 +414,12 @@ pub struct Settings {
     /// [`crate::checkpoint`]. Off unless the file says otherwise, because it
     /// writes refs and objects into the user's repositories.
     pub checkpoints: Option<bool>,
+    /// Whether a running cctop archives once a day — see
+    /// [`crate::archive::auto`]. Off unless the file says otherwise, because it
+    /// deletes the originals of finished subagents' transcripts.
+    pub auto_archive: Option<bool>,
+    /// Whether it leaves images as they are instead of making them lossy WebP.
+    pub archive_exact: Option<bool>,
     /// Whether `cctop --mcp` offers `spawn_agent` and `send_prompt` — see
     /// [`crate::drive`]. Off unless the file says otherwise, because they are
     /// the only tools there that act rather than read: one agent starting
@@ -528,6 +545,12 @@ impl Settings {
                     }
                     "warn_agents" => item.as_bool().map(|v| out.warn_agents = Some(v)).is_none(),
                     "checkpoints" => item.as_bool().map(|v| out.checkpoints = Some(v)).is_none(),
+                    "auto_archive" => item.as_bool().map(|v| out.auto_archive = Some(v)).is_none(),
+                    // Anything but a plain no is a yes: what is lost is lost.
+                    "archive_exact" => {
+                        out.archive_exact = Some(item.as_bool().unwrap_or(true));
+                        !item.is_bool()
+                    }
                     "mcp_drive" => item.as_bool().map(|v| out.mcp_drive = Some(v)).is_none(),
                     "mcp_launch" => item.as_bool().map(|v| out.mcp_launch = Some(v)).is_none(),
                     "plan_nudge" => item.as_bool().map(|v| out.plan_nudge = Some(v)).is_none(),
@@ -653,6 +676,8 @@ impl Settings {
             "telemetry" => self.telemetry.map(|v| v.to_string()),
             "warn_agents" => self.warn_agents.map(|v| v.to_string()),
             "checkpoints" => self.checkpoints.map(|v| v.to_string()),
+            "auto_archive" => self.auto_archive.map(|v| v.to_string()),
+            "archive_exact" => self.archive_exact.map(|v| v.to_string()),
             "mcp_drive" => self.mcp_drive.map(|v| v.to_string()),
             "mcp_launch" => self.mcp_launch.map(|v| v.to_string()),
             "plan_nudge" => self.plan_nudge.map(|v| v.to_string()),

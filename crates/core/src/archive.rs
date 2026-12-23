@@ -24,6 +24,11 @@
 //! `cctop archive delete` removes it: Claude Code deletes a restored one again
 //! in time.
 //!
+//! # Every day
+//!
+//! With `auto_archive` on, a running cctop starts `cctop archive --daily` once a
+//! day: [`auto`].
+//!
 //! # Why every step is there
 //!
 //! The archive becomes the only copy, so an original is deleted last, after
@@ -64,6 +69,7 @@ use tempfile::NamedTempFile;
 #[cfg(any(test, feature = "test-support"))]
 pub use cctop_discovery::archive::{add_test_home, single};
 
+pub mod auto;
 mod images;
 
 /// Why a row whose conversation is gone cannot be resumed.
@@ -95,7 +101,9 @@ cleanupPeriodDays in its settings. --conversations copies one into the archive
 in the last 7 of those days, subagents and all, and leaves the original for
 Claude Code to delete: `claude --resume` works until then, and afterwards cctop
 still counts, searches and shows it, and puts it back when you resume it there.
-Run it at least once a week, or give --older-than to copy them sooner.
+Run it at least once a week, or give --older-than to copy them sooner. Or switch
+on auto_archive in cctop's settings, which copies them, and archives finished
+subagents, once a day while a cctop dashboard or `cctop serve` is running.
 
 Images in a transcript are turned into WebP, which loses some of their quality
 for good: restoring brings back everything else exactly, and the WebP.
@@ -116,6 +124,9 @@ OPTIONS:
                     `claude --continue` may start a new conversation.
   --older-than AGE  Use this age instead of all of those: 30d, 2w. At least 1d.
   --keep-images     Keep images exactly as they are.
+  --daily           What auto_archive runs: like --yes --conversations, but only
+                    once a day, at low priority, and not when the disk is
+                    nearly full. Takes no other option but --keep-images.
 
 COMMANDS:
   restore           With no ID, list what is archived. ID is a session's id, a
@@ -197,6 +208,9 @@ struct Rules {
     closed_ms: i64,
     running_ms: i64,
     keep_images: bool,
+    /// How much of the disk to leave free: a transcript that could go below
+    /// that waits. Nothing, for somebody who is there to see it fill up.
+    reserve: u64,
     /// Tests run wherever the temporary directory is.
     any_filesystem: bool,
 }
@@ -210,6 +224,7 @@ impl Rules {
             closed_ms: older_than_ms.unwrap_or(DAY_MS),
             running_ms: older_than_ms.unwrap_or(3 * DAY_MS),
             keep_images: false,
+            reserve: 0,
             any_filesystem: false,
         }
     }
@@ -584,6 +599,15 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Whether `bytes` more fit on the archive's disk with the reserve untouched.
+fn room(root: &Path, rules: &Rules, bytes: u64) -> bool {
+    rules.reserve == 0
+        || crate::migrate::receive::free_bytes(root)
+            .is_some_and(|free| free >= rules.reserve.saturating_add(bytes))
+}
+
+const NO_ROOM: &str = "not enough free disk space";
+
 fn parent(path: &Path) -> io::Result<&Path> {
     path.parent().ok_or_else(|| io::ErrorKind::NotFound.into())
 }
@@ -839,11 +863,18 @@ struct Tally {
     copies: u64,
     /// Transcripts left where they were, by why.
     left: BTreeMap<String, usize>,
+    /// Those of them that something went wrong with.
+    failed: BTreeMap<String, usize>,
 }
 
 impl Tally {
     fn left(&mut self, why: impl ToString) {
         *self.left.entry(why.to_string()).or_default() += 1;
+    }
+
+    fn failed(&mut self, why: impl ToString) {
+        *self.failed.entry(why.to_string()).or_default() += 1;
+        self.left(why);
     }
 }
 
@@ -859,7 +890,7 @@ fn archive(
     for ready in ready {
         match ready {
             Ok(ready) => compressed.push(ready),
-            Err(why) => tally.left(why),
+            Err(why) => tally.failed(why),
         }
     }
     let Some(first) = compressed.first() else {
@@ -867,14 +898,14 @@ fn archive(
     };
     let _lock = match lock(&found::root_for(&first.t.path)) {
         Ok(lock) => lock,
-        Err(why) => return compressed.iter().for_each(|_| tally.left(&why)),
+        Err(why) => return compressed.iter().for_each(|_| tally.failed(&why)),
     };
 
     let mut placed = Vec::new();
     for ready in compressed {
         match put_in_place(ready) {
             Ok(ready) => placed.push(ready),
-            Err(why) => tally.left(why),
+            Err(why) => tally.failed(why),
         }
     }
 
@@ -920,7 +951,7 @@ fn archive(
         }
         if let Err(why) = std::fs::remove_file(&t.path) {
             undo(t, place);
-            tally.left(why);
+            tally.failed(why);
             continue;
         }
         reached("deleted");
@@ -985,7 +1016,7 @@ fn keep(batch: &[Transcript], keep_images: bool, tally: &mut Tally) {
                 tally.images += images;
                 tally.copies += std::fs::metadata(place).map_or(0, |m| m.len());
             }
-            Err(why) => tally.left(why),
+            Err(why) => tally.failed(why),
         }
     }
 }
@@ -1529,6 +1560,11 @@ pub fn run(argv: &[String]) -> i32 {
         {
             delete(&root, id, words.contains(&"--yes"))
         }
+        ["--daily", ref rest @ ..] => auto::daily_rules(rest).and_then(|rules| {
+            auto::give_way();
+            let mut collector = crate::proc::Collector::new();
+            auto::run(&own_roots(), &root, &rules, &mut || look(&mut collector)).map(|_| ())
+        }),
         _ => options(&words).and_then(|(yes, rules)| {
             let roots = own_roots();
             let mut collector = crate::proc::Collector::new();
@@ -1963,6 +1999,17 @@ fn dry_run(roots: &[PathBuf], root: &Path, rules: &Rules, busy: &Busy) -> Result
         Conversations::Copy => " --conversations",
         Conversations::Move => " --conversations --move",
     };
+    let settings = crate::settings::Settings::load();
+    println!(
+        "\nEvery day by itself (auto_archive in the settings): {}.",
+        match settings.auto_archive == Some(true) {
+            true => "on",
+            false => "off",
+        }
+    );
+    auto::lines()
+        .iter()
+        .for_each(|(line, _)| println!("  {line}"));
     println!("\nNothing was changed. `cctop archive --yes{flags}` does it.");
     Ok(())
 }
@@ -2028,6 +2075,9 @@ fn archive_all(
         }
     }
     warn_endangered(roots, rules);
+    if crate::settings::Settings::load().auto_archive != Some(true) {
+        println!("\nauto_archive in cctop's settings (,) does this once a day, never with --move.");
+    }
     Ok(())
 }
 
@@ -2039,21 +2089,41 @@ fn run_all(
     rules: &Rules,
     look: &mut dyn FnMut() -> Busy,
 ) -> Result<(Tally, Packed), String> {
+    let _run = run_lock(root)?.ok_or("another `cctop archive` is running")?;
+    run_locked(roots, root, rules, look)
+}
+
+/// The lock that says a run is going on, or `None` if one is.
+fn run_lock(root: &Path) -> Result<Option<File>, String> {
     let write = |e: io::Error| format!("{}: {e}", root.display());
-    let first = !root.exists();
     make_dirs(root).map_err(write)?;
+    // The tests start programs, and one that is just starting holds what this
+    // process had open.
+    let patience = Duration::from_millis(if cfg!(test) { 100 } else { 0 });
+    match crate::util::lock_within(&root.join(".run.lock"), patience) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(write(e)),
+    }
+}
+
+/// A run, for whoever holds [`run_lock`].
+fn run_locked(
+    roots: &[PathBuf],
+    root: &Path,
+    rules: &Rules,
+    look: &mut dyn FnMut() -> Busy,
+) -> Result<(Tally, Packed), String> {
     if !rules.any_filesystem && !filesystem_ok(root) {
         return Err(format!(
             "{} is on a filesystem cctop does not trust with the only copy",
             root.display()
         ));
     }
-    // The tests start programs, and one that is just starting holds what this
-    // process had open.
-    let patience = Duration::from_millis(if cfg!(test) { 100 } else { 0 });
-    let _run = crate::util::lock_within(&root.join(".run.lock"), patience)
-        .map_err(|_| "another `cctop archive` is running".to_string())?;
-    crate::util::write_atomic(&root.join("README"), README.as_bytes(), true).map_err(write)?;
+    let readme = root.join("README");
+    let first = !readme.exists();
+    crate::util::write_atomic(&readme, README.as_bytes(), true)
+        .map_err(|e| format!("{}: {e}", root.display()))?;
     if first {
         println!(
             "Archives go to {}. They are the only copies: keep that directory, and back it up\n\
@@ -2071,13 +2141,38 @@ fn run_all(
         tally.left.insert(why.to_string(), n);
     }
     // A session at a time, so what one look at the processes answers for is
-    // little and recent.
-    for session in ready.chunk_by(|a, b| a.main == b.main) {
+    // little and recent. First the conversations Claude Code deletes soonest: a
+    // run can be stopped at any moment, and the rest can wait for the next.
+    let mut sessions: Vec<_> = ready.chunk_by(|a, b| a.main == b.main).collect();
+    sessions.sort_by_cached_key(|session| {
+        let copied = session.iter().find(|t| t.copy);
+        copied.map_or(i64::MAX, |t| match std::fs::metadata(&t.main) {
+            Ok(main) => Identity::of(&main)
+                .mtime
+                .0
+                .saturating_mul(1000)
+                .saturating_add(cleanup_days(&t.root).0.saturating_mul(DAY_MS)),
+            Err(_) => i64::MAX,
+        })
+    });
+    let fits = |batch: &[Transcript], tally: &mut Tally| {
+        // Images kept exactly do not shrink, so a transcript may need its size.
+        let fits = room(root, rules, batch.iter().map(|t| t.identity.size).sum());
+        if !fits {
+            batch.iter().for_each(|_| tally.failed(NO_ROOM));
+        }
+        fits
+    };
+    for session in sessions {
         let (copied, moved): (Vec<_>, Vec<_>) = session.iter().cloned().partition(|t| t.copy);
         // The copies first: they are what a run that is stopped must have done.
-        keep(&copied, rules.keep_images, &mut tally);
+        if fits(&copied, &mut tally) {
+            keep(&copied, rules.keep_images, &mut tally);
+        }
         for batch in moved.chunks(BATCH) {
-            archive(batch, rules.keep_images, look, &mut tally);
+            if fits(batch, &mut tally) {
+                archive(batch, rules.keep_images, look, &mut tally);
+            }
         }
     }
     let due: Vec<PathBuf> = roots
@@ -2086,7 +2181,10 @@ fn run_all(
         .collect();
     let packed = due
         .into_iter()
-        .map(|dir| (dir.clone(), pack(&dir)))
+        .map(|dir| match room(root, rules, 0) {
+            true => (dir.clone(), pack(&dir)),
+            false => (dir, Err(NO_ROOM.into())),
+        })
         .collect();
     Ok((tally, packed))
 }
@@ -2110,12 +2208,12 @@ mod tests {
         }
     }
 
-    fn when(at: &'static str, act: impl FnOnce() + 'static) {
+    pub(super) fn when(at: &'static str, act: impl FnOnce() + 'static) {
         HOOK.set(Some((at, Box::new(act))));
     }
 
     /// Do `act`, with the power cut `at` a point it has to get to.
-    fn cut<T>(at: &'static str, act: impl FnOnce() -> T) {
+    pub(super) fn cut<T>(at: &'static str, act: impl FnOnce() -> T) {
         when(at, move || panic!("power cut: {at}"));
         assert!(catch_unwind(AssertUnwindSafe(act)).is_err(), "{at}");
     }
@@ -2130,17 +2228,17 @@ mod tests {
         std::fs::write(&half[0], bytes).unwrap();
     }
 
-    const ID: &str = "11111111-2222-4333-8444-555555555555";
-    const OTHER: &str = "99999999-2222-4333-8444-555555555555";
+    pub(super) const ID: &str = "11111111-2222-4333-8444-555555555555";
+    pub(super) const OTHER: &str = "99999999-2222-4333-8444-555555555555";
 
-    struct Home {
+    pub(super) struct Home {
         dir: tempfile::TempDir,
-        roots: Vec<PathBuf>,
-        main: PathBuf,
-        agents: Vec<PathBuf>,
+        pub(super) roots: Vec<PathBuf>,
+        pub(super) main: PathBuf,
+        pub(super) agents: Vec<PathBuf>,
     }
 
-    fn turn(id: &str, text: &str) -> String {
+    pub(super) fn turn(id: &str, text: &str) -> String {
         format!(
             r#"{{"type":"assistant","cwd":"/w","timestamp":"2026-08-05T10:00:00.000Z","requestId":"{id}","message":{{"id":"m_{id}","role":"assistant","model":"claude-opus-5","content":[{{"type":"text","text":"{text}"}}],"usage":{{"input_tokens":1000,"output_tokens":50}}}}}}"#
         ) + "\n"
@@ -2148,7 +2246,7 @@ mod tests {
 
     /// A home with one conversation that ran two agents and a workflow's one,
     /// and a second conversation beside it.
-    fn home() -> Home {
+    pub(super) fn home() -> Home {
         let dir = tempfile::tempdir().expect("tempdir");
         // Resolved, as the archive's own paths are.
         let home = std::fs::canonicalize(dir.path()).expect("canonical");
@@ -2201,7 +2299,7 @@ mod tests {
             self.main.with_extension("")
         }
 
-        fn root(&self) -> PathBuf {
+        pub(super) fn root(&self) -> PathBuf {
             found::root_for(&self.main)
         }
 
@@ -2219,7 +2317,7 @@ mod tests {
             self.run_as(days, &mut Busy::default).expect("a run")
         }
 
-        fn bytes(&self) -> Vec<Vec<u8>> {
+        pub(super) fn bytes(&self) -> Vec<Vec<u8>> {
             let read = |path: &PathBuf| {
                 let mut bytes = Vec::new();
                 found::open(path)?.read_to_end(&mut bytes)?;
@@ -2256,7 +2354,7 @@ mod tests {
         }
     }
 
-    fn rules(days: i64) -> Rules {
+    pub(super) fn rules(days: i64) -> Rules {
         let mut rules = Rules::new(None);
         // And an hour: the clock of a virtual machine is set back by a second
         // now and then, which would make a day a little less.
@@ -2944,13 +3042,13 @@ mod tests {
     }
 
     /// [`home`] with the one conversation.
-    fn lone() -> Home {
+    pub(super) fn lone() -> Home {
         let home = home();
         std::fs::remove_file(home.main.with_file_name(format!("{OTHER}.jsonl"))).unwrap();
         home
     }
 
-    fn with(conversations: Conversations, days: i64) -> Rules {
+    pub(super) fn with(conversations: Conversations, days: i64) -> Rules {
         let mut rules = rules(days);
         rules.conversations = conversations;
         rules
@@ -2972,12 +3070,12 @@ mod tests {
         }
 
         /// What Claude Code's cleanup does to a conversation: see the docs.
-        fn claude_deletes(&self) {
+        pub(super) fn claude_deletes(&self) {
             std::fs::remove_file(&self.main).unwrap();
             let _ = std::fs::remove_dir_all(self.session());
         }
 
-        fn main_bytes(&self) -> Vec<u8> {
+        pub(super) fn main_bytes(&self) -> Vec<u8> {
             let mut bytes = Vec::new();
             found::open(&self.main)
                 .and_then(|mut f| f.read_to_end(&mut bytes))
@@ -3004,12 +3102,12 @@ mod tests {
         }
     }
 
-    fn append(path: &Path, text: &str) {
+    pub(super) fn append(path: &Path, text: &str) {
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(text.as_bytes()).unwrap();
     }
 
-    fn written(path: &Path) -> SystemTime {
+    pub(super) fn written(path: &Path) -> SystemTime {
         std::fs::metadata(path).unwrap().modified().unwrap()
     }
 

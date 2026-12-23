@@ -760,7 +760,8 @@ fn keep_stale(base: &Path) {
     }
 }
 
-fn free_bytes(dir: &Path) -> Option<u64> {
+/// What this user can still write to the filesystem `dir` is on.
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
