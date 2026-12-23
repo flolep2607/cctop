@@ -173,11 +173,13 @@ fn is_noise(path: &Path) -> bool {
 }
 
 /// What SQLite makes and unmakes beside a database, which is never a session.
+///
+/// Told by the extension, `x.db-wal`, not the name: a project directory is
+/// named after its path, and `-home-u-journal` is one.
 fn is_sqlite_sidecar(path: &Path) -> bool {
-    let name = path.as_os_str().as_encoded_bytes();
-    [&b"-wal"[..], b"-shm", b"-journal"]
-        .iter()
-        .any(|end| name.ends_with(end))
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["-wal", "-shm", "-journal"].iter().any(|s| e.ends_with(s)))
 }
 
 /// Anything under a Claude projects root but a project's directory and the
@@ -351,7 +353,7 @@ mod tests {
     #[test]
     fn only_a_claude_transcript_is_news_among_a_sessions_files() {
         let root = &crate::config::claude_projects_roots()[0];
-        for news in ["slug", "slug/abc.jsonl"] {
+        for news in ["slug", "-home-u-journal", "slug/abc.jsonl"] {
             assert!(!is_noise(&root.join(news)), "{news} should be news");
         }
         for noise in [
