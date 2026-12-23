@@ -122,7 +122,7 @@ export function Sessions({ list, now }: { list: A[]; now: number }) {
         <DataTable
           head={[["Session"], ["Cost", "num"], ["Tokens", "num"], ...(anyHost ? [["Host"] as [string]] : []), ["Agent"], ["Model"], ["Last active", "num"]]}
           rows={ranked.slice(0, MAX_ROWS).map((s) => [
-            <Link key="l" href={"/session/" + encodeURIComponent(s.id)} className="hover:text-primary inline-block max-w-[46ch] max-sm:max-w-[18ch] truncate align-bottom" title={s.project}>
+            <Link key="l" href={"/session/" + encodeURIComponent(s.id)} className="hover:text-primary inline-block max-w-[46ch] max-sm:max-w-[16ch] truncate align-bottom" title={s.project}>
               {projKey(s)}
               {s.title && <span className="text-muted-foreground"> · {s.title}</span>}
             </Link>,
