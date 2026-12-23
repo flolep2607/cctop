@@ -134,6 +134,9 @@ impl Provider {
     /// The inverse of [`Provider::as_str`], and deliberately total in the other
     /// direction: a string that names no provider cctop knows is `None` rather
     /// than a guess, because every caller here is about to act on the answer.
+    ///
+    /// `agy` is Antigravity's command, which is what a launcher or an argv
+    /// calls it; see [`Provider::command`].
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "claude" => Provider::Claude,
@@ -145,9 +148,18 @@ impl Provider {
             "pi" => Provider::Pi,
             "vibe" => Provider::Vibe,
             "windsurf" => Provider::Windsurf,
-            "antigravity" => Provider::Antigravity,
+            "antigravity" | "agy" => Provider::Antigravity,
             _ => return None,
         })
+    }
+
+    /// The command that starts this provider's CLI: its key, for every one
+    /// but Antigravity.
+    pub fn command(&self) -> &'static str {
+        match self {
+            Provider::Antigravity => "agy",
+            _ => self.as_str(),
+        }
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -176,6 +188,7 @@ mod tests {
     fn every_provider_parses_back_from_its_key() {
         for p in Provider::ALL {
             assert_eq!(Provider::parse(p.as_str()), Some(p), "{p:?}");
+            assert_eq!(Provider::parse(p.command()), Some(p), "{p:?}");
         }
     }
 }
