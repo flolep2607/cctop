@@ -120,17 +120,19 @@ export function Sessions({ list, now }: { list: A[]; now: number }) {
     <Section title="Sessions" note={costful ? "The filtered set, most expensive first. Each row opens its session report." : "The filtered set, most tokens first — this set mostly records no cost."}>
       <Panel>
         <DataTable
-          head={[["Session"], ...(anyHost ? [["Host"] as [string]] : []), ["Agent"], ["Model"], ["Cost", "num"], ["Tokens", "num"], ["Last active", "num"]]}
+          head={[["Session"], ["Cost", "num"], ["Tokens", "num"], ...(anyHost ? [["Host"] as [string]] : []), ["Agent"], ["Model"], ["Last active", "num"]]}
           rows={ranked.slice(0, MAX_ROWS).map((s) => [
-            <Link key="l" href={"/session/" + encodeURIComponent(s.id)} className="hover:text-primary inline-block max-w-[46ch] truncate align-bottom" title={s.project}>
+            <Link key="l" href={"/session/" + encodeURIComponent(s.id)} className="hover:text-primary inline-block max-w-[46ch] max-sm:max-w-[18ch] truncate align-bottom" title={s.project}>
               {projKey(s)}
               {s.title && <span className="text-muted-foreground"> · {s.title}</span>}
             </Link>,
+            // Beside the name: they are what the list is ordered by, and the
+            // two columns a phone has room for.
+            costLabel({ total: s.cost, included: s.cost_included, available: !!s.cost_available }),
+            tokens(tok(s)),
             ...(anyHost ? [<span key="h" className="text-muted-foreground font-mono text-xs">{s.host}</span>] : []),
             s.label || s.provider || "—",
             <span key="m" className="font-mono text-xs">{s.model ? shortModel(s.model) : "—"}</span>,
-            costLabel({ total: s.cost, included: s.cost_included, available: !!s.cost_available }),
-            tokens(tok(s)),
             // A running session's last_active is always "now"; its state is the honest cell.
             s.running ? s.state || "running" : ago(s.last_active, now) || "—",
           ])}
