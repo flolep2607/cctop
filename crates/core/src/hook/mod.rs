@@ -34,8 +34,9 @@
 //!
 //! # The one answer that is not silence
 //!
-//! Two events answer on stdout at all. `Stop` and `SubagentStop` get the
-//! documented no-op `{"continue": true}` (see [`answer`](client::answer)). And, only with
+//! Few events answer on stdout at all. `Stop` and `SubagentStop` get the
+//! documented no-op `{"continue": true}` (see [`answer`](client::answer)), and
+//! every Antigravity event gets that agent's, `{}`. And, only with
 //! `[settings] warn_agents = true`, a file write another live session has
 //! recently made to the same file gets the harness's *context* channel —
 //! `hookSpecificOutput.additionalContext`, and nothing beside it. That is the
@@ -58,6 +59,9 @@
 //! the expansion of a typed `/yolo` with the switch's answer; it is otherwise
 //! exactly as silent as this one, under the same deadline and the same exit-0
 //! guarantee. [`crate::yolo`] has the matching rule.
+//!
+//! The Antigravity CLI has no such event, so it has a third command of its
+//! own, `cctop agy-yolo-hook` ([`agy_yolo_hook`]), on its `PreToolUse`.
 
 use std::collections::HashMap;
 use std::io::Read;

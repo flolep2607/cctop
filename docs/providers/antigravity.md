@@ -93,8 +93,20 @@ is used.
 copies of all three, and `agy` may hold any of them open. Removing only the
 transcript would leave `agy` listing a conversation with no log.
 
-There is no live-process match yet: an `agy` process is not tied to its row,
-so the row shows no pid. Resume is `agy --conversation <id>`.
+Resume is `agy --conversation <id>`.
+
+## Which process is whose
+
+An `agy` in a terminal is matched to its row by, in order:
+
+1. The lock `agy` holds on `presence/<id>.lock` while it has a conversation
+   open, read from `/proc/locks`.
+2. The conversation id its hooks reported (`cctop --install-hooks`).
+3. `--conversation`, `--resume` or `-r <id>` on its command line.
+4. Its working directory.
+
+A conversation held open only by `agy server` or a headless `agy -p` reads as
+running, with no pid: there is no terminal there to type into.
 
 > *ponytail:* written against `agy` 1.x as found on disk; Google publishes no
 > schema. Unknown fields are ignored and a missing one reads as zero, so a

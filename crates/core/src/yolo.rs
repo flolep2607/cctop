@@ -26,6 +26,14 @@
 //! which is what "this session" means. Nothing needs a cctop to be running for
 //! any of it: the process check is what bounds it, not a live owner.
 //!
+//! # Antigravity: the agent approves its own calls
+//!
+//! The Antigravity CLI has no event for a dialog about to go up, only one
+//! before every tool call, so it has a command of its own there: `cctop
+//! agy-yolo-hook` ([`crate::hook::agy_yolo_hook`]), matched on the same id and
+//! process as above. `agy` still puts up a prompt the person's own `ask` rules
+//! call for, and that one is left to them: no key is ever pressed at it.
+//!
 //! # Switching it on from the session: `/yolo`
 //!
 //! Typed in Claude Code, `/yolo` is answered by the same command,
@@ -596,6 +604,11 @@ impl Auto {
                 due(&mut self.seen, &id, false, None, now);
                 continue;
             };
+            // Its hook is the whole of YOLO there: a prompt still up is one
+            // the person's own rules asked for. See the module docs.
+            if session.provider == crate::pricing::Provider::Antigravity {
+                continue;
+            }
             let row_asking =
                 session.activity_state == ActivityState::Asking && !session.asking_question;
             let claude = session.provider == crate::pricing::Provider::Claude;
@@ -1550,6 +1563,25 @@ mod tests {
         );
         assert!(rows[0].yolo.is_some());
         assert!(auto.owner.is_none(), "it competed for the job");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `agy` prompt still up under YOLO is one the person's own rules
+    /// asked for, at a menu whose keys cctop does not know.
+    #[test]
+    fn an_agy_prompt_is_never_pressed() {
+        let dir = scratch("agy");
+        on(&dir, "a");
+        let mut auto = auto_in(&dir, true);
+        let mut rows = vec![asking_as(Provider::Antigravity, "a", Some("rm -rf build"))];
+        auto.tick_with(
+            &mut rows,
+            &silence(),
+            &mut |_| panic!("an agy prompt was pressed"),
+            &mut blind,
+        );
+        assert!(rows[0].yolo.is_some());
+        assert_eq!(rows[0].activity_state, ActivityState::Asking);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

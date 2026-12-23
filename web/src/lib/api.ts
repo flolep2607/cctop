@@ -68,6 +68,10 @@ export async function act(verb: string, sessionId: string, body: object = {}): P
 // any other, a guessed key could mean the opposite, so no button is offered.
 export const ANSWERABLE = new Set(["claude", "codex"]);
 
+// The harnesses YOLO can be switched on for (see `actions::yolo`). One more
+// than above: Antigravity is answered by a hook, not by a key.
+export const YOLO_ABLE = new Set([...ANSWERABLE, "antigravity"]);
+
 export async function answerPrompt(sessionId: string, choice: "allow" | "deny"): Promise<string> {
   const done = await act("answer", sessionId, { choice });
   return done.message || (choice === "allow" ? "Allowed" : "Denied");

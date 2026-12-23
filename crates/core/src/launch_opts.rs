@@ -64,8 +64,18 @@ impl Permissions {
         .find(|p| p.word() == word)
     }
 
-    /// What the launcher calls it.
-    pub fn label(self) -> &'static str {
+    /// What the launcher calls it for `agent`.
+    ///
+    /// Ask is no flag at all, and a bare `agy` does not always ask: from
+    /// 1.5.7 it starts in its auto mode wherever the account allows it.
+    pub fn label_for(self, agent: &str) -> &'static str {
+        match (agent, self) {
+            ("agy", Permissions::Ask) => "agy's default",
+            _ => self.label(),
+        }
+    }
+
+    fn label(self) -> &'static str {
         match self {
             Permissions::Ask => "ask first",
             Permissions::AcceptEdits => "accept edits",
@@ -84,6 +94,8 @@ pub fn permissions_for(agent: &str) -> &'static [Permissions] {
     match agent {
         "claude" => &[Ask, AcceptEdits, Plan, Bypass],
         "codex" => &[Ask, ReadOnly, Auto, Bypass],
+        // Not Auto, which promises a sandbox: agy's `--mode auto` is not one.
+        "agy" => &[Ask, AcceptEdits, Plan, Bypass],
         _ => &[],
     }
 }
@@ -96,6 +108,9 @@ fn permission_flags(agent: &str, permissions: Permissions) -> &'static [&'static
         ("claude", AcceptEdits) => &["--permission-mode", "acceptEdits"],
         ("claude", Plan) => &["--permission-mode", "plan"],
         ("claude", Bypass) => &["--dangerously-skip-permissions"],
+        ("agy", AcceptEdits) => &["--mode", "accept-edits"],
+        ("agy", Plan) => &["--mode", "plan"],
+        ("agy", Bypass) => &["--dangerously-skip-permissions"],
         ("codex", ReadOnly) => &["--sandbox", "read-only"],
         ("codex", Auto) => &["--full-auto"],
         ("codex", Bypass) => &["--dangerously-bypass-approvals-and-sandbox"],
@@ -105,7 +120,7 @@ fn permission_flags(agent: &str, permissions: Permissions) -> &'static [&'static
 
 /// Whether `agent` takes `--model`.
 pub fn takes_model(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex" | "opencode")
+    matches!(agent, "claude" | "codex" | "opencode" | "agy")
 }
 
 /// The names `agent` resolves to its current models itself, offered before
@@ -154,6 +169,9 @@ pub fn models_offered(agent: &str, sessions: &[crate::session::Session]) -> Vec<
         .map(|m| m.to_string())
         .chain(recent.into_iter().map(|s| s.model.clone()))
         .filter(|m| model_ok(agent, m))
+        // agy's own model for swarm workers, in transcripts but not in
+        // `agy models`: not one a session can be started on.
+        .filter(|m| m != "gemini-flash-worker-agy")
         .filter(|m| seen.insert(m.clone()))
         .take(8)
         .collect()
@@ -299,6 +317,15 @@ mod tests {
             Ok(vec!["--dangerously-bypass-approvals-and-sandbox".into()])
         );
         assert_eq!(opts(None, Permissions::Ask).flags("devin"), Ok(vec![]));
+        assert_eq!(
+            opts(Some("gemini-4-neon-high"), Permissions::Plan).flags("agy"),
+            Ok(["--model", "gemini-4-neon-high", "--mode", "plan"]
+                .map(String::from)
+                .to_vec())
+        );
+        assert!(opts(None, Permissions::Auto).flags("agy").is_err());
+        assert_eq!(Permissions::Ask.label_for("agy"), "agy's default");
+        assert_eq!(Permissions::Ask.label_for("claude"), "ask first");
         // A setting a harness does not have is refused, never dropped.
         assert!(opts(None, Permissions::Plan).flags("codex").is_err());
         assert!(opts(None, Permissions::Bypass).flags("opencode").is_err());
@@ -350,7 +377,7 @@ mod tests {
 
     #[test]
     fn every_permission_word_reads_back() {
-        for agent in ["claude", "codex"] {
+        for agent in ["claude", "codex", "agy"] {
             for p in permissions_for(agent) {
                 assert_eq!(Permissions::parse(p.word()), Some(*p));
             }

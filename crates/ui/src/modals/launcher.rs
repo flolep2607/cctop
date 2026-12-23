@@ -42,7 +42,7 @@ fn draw_launch_options(
             ),
             OptRow::Permissions => (
                 "permissions",
-                entry.options.permissions.label().to_string(),
+                entry.options.permissions.label_for(&agent).to_string(),
                 super::harness_opts::permission_is_loud(entry.options.permissions),
                 None,
             ),

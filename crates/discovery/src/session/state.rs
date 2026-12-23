@@ -70,6 +70,20 @@ fn activity_of(provider: Provider, item: &serde_json::Value) -> Option<ActivityS
     if is_api_error_event(item) {
         return Some(ActivityState::ApiError);
     }
+    if provider == Provider::Antigravity {
+        let field = |key: &str| item.get(key).and_then(serde_json::Value::as_str);
+        match (field("type"), field("status")) {
+            // Newest in the file, so nothing was retried after it.
+            (Some("ERROR_MESSAGE"), _) | (Some("PLANNER_RESPONSE"), Some("ERROR")) => {
+                return Some(ActivityState::ApiError);
+            }
+            // The person stopped the turn.
+            (Some("PLANNER_RESPONSE"), Some("CANCELED")) => {
+                return Some(ActivityState::WaitingForInput);
+            }
+            _ => {}
+        }
+    }
     if is_waiting_for_input_event(provider, item) {
         return Some(ActivityState::WaitingForInput);
     }
@@ -221,13 +235,24 @@ fn is_waiting_for_input_event(provider: Provider, item: &serde_json::Value) -> b
         // neither has a "newest event" this walk could read. Devin never gets
         // here — live_state hands it to its own database read first, as it
         // does Vibe to its journal.
-        // ponytail: no `agy` tool asking the person a question has been seen
-        // in a transcript yet, so there is nothing to match.
-        Provider::OpenCode
-        | Provider::Devin
-        | Provider::Vibe
-        | Provider::Windsurf
-        | Provider::Antigravity => false,
+        Provider::OpenCode | Provider::Devin | Provider::Vibe | Provider::Windsurf => false,
+        // ponytail: a question only. A turn that ended with no tool call is
+        // not proof `agy` is waiting — about half are followed by a background
+        // task or subagent reporting back — so a finished turn is left to the
+        // `Stop` hook, whose `fullyIdle` says which it was.
+        Provider::Antigravity => {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("PLANNER_RESPONSE")
+                && item
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|calls| {
+                        calls.iter().any(|call| {
+                            call.get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(is_input_request_tool)
+                        })
+                    })
+        }
     }
 }
 
@@ -236,6 +261,7 @@ pub fn is_input_request_tool(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "askuserquestion"
             | "ask_user_question"
+            | "ask_question"
             | "ask_user"
             | "askuser"
             | "askquestion"
@@ -262,6 +288,32 @@ mod tests {
             "payload": {"name": "request_user_input"}
         });
         assert!(is_waiting_for_input_event(Provider::Codex, &codex));
+    }
+
+    #[test]
+    fn an_agy_question_and_a_failed_turn_are_not_work_in_progress() {
+        let state = |item| activity_of(Provider::Antigravity, &item);
+        let call = |tool: &str| json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": tool}]});
+        assert_eq!(
+            state(call("ask_question")),
+            Some(ActivityState::WaitingForInput)
+        );
+        assert_eq!(state(call("run_command")), Some(ActivityState::Working));
+        assert_eq!(
+            state(json!({"type": "PLANNER_RESPONSE", "status": "DONE"})),
+            Some(ActivityState::Working),
+            "a turn's end may only be a pause for background work"
+        );
+        assert_eq!(
+            state(json!({"type": "PLANNER_RESPONSE", "status": "CANCELED"})),
+            Some(ActivityState::WaitingForInput)
+        );
+        for failed in [
+            json!({"type": "ERROR_MESSAGE", "status": "DONE", "error": "503"}),
+            json!({"type": "PLANNER_RESPONSE", "status": "ERROR"}),
+        ] {
+            assert_eq!(state(failed), Some(ActivityState::ApiError));
+        }
     }
 
     #[test]

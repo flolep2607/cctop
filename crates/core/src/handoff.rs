@@ -1040,7 +1040,9 @@ pub fn targets_among(
 /// session in the conventional directory is in. One with no accounts at all is
 /// the bare agent, which is how [`targets_among`] lists it.
 fn current(session: &Session, accounts: &[String]) -> Target {
-    let agent = session.provider.as_str().to_string();
+    // By its command, which is how [`agents`] lists it: `agy`, not
+    // `antigravity`.
+    let agent = session.provider.command().to_string();
     if accounts.is_empty() {
         return Target {
             agent,
@@ -1131,6 +1133,9 @@ pub fn opening_argv(argv: &[String], line: &str) -> Option<Vec<String>> {
         // `--`, so without it a brief is read as a directory name.
         "devin" => Some("--"),
         "opencode" => Some("--prompt"),
+        // Not `--prompt`, which is agy's headless print mode. This one waits
+        // for sign-in and the trust question before it sends.
+        "agy" => Some("--prompt-interactive"),
         _ => return None,
     };
     let mut out = argv.to_vec();
@@ -1538,6 +1543,20 @@ mod tests {
             opening_argv(&argv(&["devin"]), "Read /tmp/b.md"),
             Some(argv(&["devin", "--", "Read /tmp/b.md"]))
         );
+        assert_eq!(
+            opening_argv(&argv(&["agy"]), "Read /tmp/b.md"),
+            Some(argv(&["agy", "--prompt-interactive", "Read /tmp/b.md"]))
+        );
+    }
+
+    /// The picker lists commands and a row names its provider; for agy the
+    /// two differ, and a session must still not be offered to itself.
+    #[test]
+    fn an_agy_session_is_not_offered_agy() {
+        let current = current(&Session::new(Provider::Antigravity, "x".into()), &[]);
+        let offered = targets_among(&argv(&["claude", "agy"]), |_| Vec::new(), &current);
+        let names: Vec<_> = offered.iter().map(|t| t.agent.as_str()).collect();
+        assert_eq!(names, ["claude"]);
     }
 
     /// A profile launch is `env CODEX_HOME=… codex`, and the prompt belongs to

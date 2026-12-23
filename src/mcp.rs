@@ -234,6 +234,9 @@ pub fn install(scope: &str) -> Vec<String> {
                 ],
             );
             out.push("codex: has no per-project MCP servers; run --install-mcp user for it".into());
+            out.push(
+                "agy: `agy mcp add` has no project scope; run --install-mcp user for it".into(),
+            );
         }
         _ => {
             run(
@@ -243,6 +246,7 @@ pub fn install(scope: &str) -> Vec<String> {
                 ],
             );
             run("codex", vec!["mcp", "add", "cctop", "--", &exe, "--mcp"]);
+            run("agy", vec!["mcp", "add", "cctop", "--", &exe, "--mcp"]);
         }
     }
     out.push(format!(

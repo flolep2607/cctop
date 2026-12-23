@@ -93,6 +93,8 @@ pub struct Collector {
     /// Discovered id -> the process tree its own hook reported running under.
     /// See [`Collector::set_hook_claims`].
     claims: HashMap<String, Vec<u32>>,
+    /// See [`Collector::held`].
+    held: HashSet<String>,
 }
 
 /// One process, and the rule that decided which session owns it.
@@ -377,6 +379,8 @@ fn could_be_agent(name: &str, argv0: Option<&str>) -> bool {
         | "devin"
         // Mistral Vibe's frontend, which the `vibe` launcher execs into.
         | "vibe-rs"
+        // The Antigravity CLI.
+        | "agy"
     ) || is_codex_binary(name)
         || argv0.is_some_and(is_claude_argv0)
 }
@@ -399,9 +403,121 @@ fn resume_value(tokens: &[String]) -> Option<(&str, usize)> {
 }
 
 /// The session UUID a process was resumed with, if it was resumed by UUID.
-fn resume_uuid(tokens: &[String]) -> Option<&str> {
-    let (value, _) = resume_value(tokens)?;
+///
+/// `agy` calls the flag `--conversation`, with `-r` and `--resume` for short.
+/// Read for it alone, so an `-r` that means something else elsewhere stays so.
+fn resume_uuid(provider: crate::Provider, tokens: &[String]) -> Option<&str> {
+    let value = match provider {
+        crate::Provider::Antigravity => ["--conversation", "-r", "--resume"]
+            .iter()
+            .find_map(|flag| flag_value(tokens, flag))?,
+        _ => resume_value(tokens)?.0,
+    };
     crate::paths::is_full_uuid(value).then_some(value)
+}
+
+/// Whether an `agy` process is a conversation someone has open in a terminal,
+/// rather than a tool, a server, or a headless `-p` run.
+///
+/// The subcommand is the first word that is neither a flag nor a flag's value:
+/// `agy --add-dir ../x server start` is a server, and `agy -i "update"` is a
+/// session that was asked something. A server or a headless run may well be
+/// working in a conversation, and [`Collector::held`] says so — but neither is
+/// a process to type at, so neither is ever a root.
+fn is_agy_session(tokens: &[String]) -> bool {
+    let mut args = tokens.iter().skip(1).map(String::as_str);
+    let first_word = loop {
+        match args.next() {
+            Some(
+                "--add-dir"
+                | "--agent"
+                | "--conversation"
+                | "--effort"
+                | "--log-file"
+                | "--mode"
+                | "--model"
+                | "--project"
+                | "--prompt-interactive"
+                | "-i"
+                | "--resume"
+                | "-r"
+                | "--settings",
+            ) => _ = args.next(),
+            Some(flag) if flag.starts_with('-') => {}
+            word => break word,
+        }
+    };
+    let subcommand = matches!(
+        first_word,
+        Some(
+            "acp"
+                | "agent"
+                | "agents"
+                | "changelog"
+                | "conversations"
+                | "help"
+                | "install"
+                | "login"
+                | "logout"
+                | "mcp"
+                | "mic-serve"
+                | "models"
+                | "plugin"
+                | "plugins"
+                | "remote-control"
+                | "server"
+                | "update"
+                | "usage"
+        )
+    );
+    let headless = tokens.iter().skip(1).any(|t| {
+        let flag = t.split_once('=').map_or(t.as_str(), |(flag, _)| flag);
+        matches!(flag, "-p" | "--print" | "--prompt" | "--bg-updater")
+    });
+    !subcommand && !headless
+}
+
+/// Who holds each exclusive `flock` in a `/proc/locks` listing, by inode.
+///
+/// Only a held lock counts: a line with `->` is a process waiting for one.
+fn flock_holders(locks: &str) -> HashMap<u64, u32> {
+    locks
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            if (fields.next()?, fields.nth(1)?) != ("FLOCK", "WRITE") {
+                return None;
+            }
+            let pid = fields.next()?.parse().ok()?;
+            let inode = fields.next()?.rsplit(':').next()?.parse().ok()?;
+            Some((inode, pid))
+        })
+        .collect()
+}
+
+/// The conversations an `agy` process has open, newest first, as (session key,
+/// holder).
+///
+/// `agy` takes an exclusive `flock` on `presence/<conversation>.lock` for as
+/// long as it has a conversation open, so this is a match it states rather
+/// than one cctop infers — and the one that follows a conversation switched
+/// inside a running `agy`. Only listed rows are asked about: a subagent's
+/// conversation may hold a lock of its own.
+fn agy_presence(sessions: &[&Discovered], locks: &str) -> Vec<(String, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let holders = flock_holders(locks);
+    let mut held: Vec<(&Discovered, u32)> = sessions
+        .iter()
+        .filter(|s| s.provider == crate::Provider::Antigravity)
+        .filter_map(|s| {
+            let (app_dir, id) = crate::session::antigravity::locate(s.data_file.as_deref()?)?;
+            let lock = app_dir.join("presence").join(format!("{id}.lock"));
+            let pid = holders.get(&std::fs::metadata(lock).ok()?.ino())?;
+            Some((*s, *pid))
+        })
+        .collect();
+    held.sort_by(|a, b| b.0.touched().cmp(a.0.touched()));
+    held.into_iter().map(|(s, pid)| (s.key(), pid)).collect()
 }
 
 fn session_value(tokens: &[String]) -> Option<&str> {
@@ -452,6 +568,7 @@ impl Collector {
             orphans: HashMap::new(),
             attributions: Vec::new(),
             claims: HashMap::new(),
+            held: HashSet::new(),
         }
     }
 
@@ -468,6 +585,12 @@ impl Collector {
 
     pub fn orphans(&self) -> &HashMap<String, Orphan> {
         &self.orphans
+    }
+
+    /// Keys of the sessions some process has open that is not one to type at:
+    /// an `agy` server or a headless `agy -p`. Running, with no root.
+    pub fn held(&self) -> &HashSet<String> {
+        &self.held
     }
 
     /// How the last [`collect`](Self::collect) matched processes to sessions.
@@ -507,6 +630,7 @@ impl Collector {
         );
         self.orphans.clear();
         self.attributions.clear();
+        self.held.clear();
         // Filled as the decisions below are made, and moved onto `self` at the
         // end: `self` is borrowed immutably as `sys` for the length of this.
         let mut found: Vec<Attribution> = Vec::new();
@@ -670,7 +794,10 @@ impl Collector {
                     .iter()
                     .skip(1)
                     .any(|t| matches!(t.as_str(), "mcp" | "update" | "help"));
-            if is_opencode {
+            let is_agy = snap.name == "agy" && is_agy_session(&snap.tokens);
+            if is_agy {
+                Some(crate::Provider::Antigravity)
+            } else if is_opencode {
                 Some(crate::Provider::OpenCode)
             } else if is_pi {
                 Some(crate::Provider::Pi)
@@ -702,6 +829,25 @@ impl Collector {
             .filter_map(|c| provider_of(c).map(|p| (c.pid, p)))
             .collect();
         let hook_claimed = hook_claims(sessions, &self.claims, &agent_pids);
+
+        // Which `agy` has which conversation open. The holder must itself be an
+        // `agy`, since an inode number alone says nothing of its filesystem.
+        let agys: HashSet<u32> = candidates
+            .iter()
+            .filter(|c| c.name == "agy")
+            .map(|c| c.pid)
+            .collect();
+        let mut present: HashMap<u32, String> = HashMap::new();
+        if !agys.is_empty() {
+            let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+            for (key, pid) in agy_presence(sessions, &locks) {
+                if agent_pids.contains_key(&pid) && !present.contains_key(&pid) {
+                    present.insert(pid, key);
+                } else if agys.contains(&pid) {
+                    self.held.insert(key);
+                }
+            }
+        }
 
         let registries: Vec<std::path::PathBuf> = crate::paths::claude_projects_roots()
             .iter()
@@ -737,6 +883,18 @@ impl Collector {
                 unlisted.insert(pid);
             }
 
+            if let Some(key) = present.get(&pid) {
+                found.push(Attribution {
+                    pid,
+                    key: key.clone(),
+                    argv: snap.args.clone(),
+                    rule: "the presence lock agy holds on the conversation it has open",
+                    matched: key.clone(),
+                });
+                claim_root(&mut roots, key.clone(), pid);
+                continue;
+            }
+
             // Ahead of every rule below, all of which infer what this one was
             // told.
             if let Some((key, matched)) = hook_claimed.get(&pid) {
@@ -766,7 +924,7 @@ impl Collector {
                 continue;
             }
 
-            if let Some(uuid) = resume_uuid(&snap.tokens) {
+            if let Some(uuid) = resume_uuid(provider, &snap.tokens) {
                 let launched = launched_index
                     .get(&(provider, snap.owner.as_deref(), uuid))
                     .map(Vec::as_slice);
@@ -877,7 +1035,13 @@ impl Collector {
             match cwd_index.get(&(provider, owner.as_deref(), cwd.as_str())) {
                 Some(candidates) if !cwd.is_empty() => {
                     let earliest = pids.first().map_or(0, start_of);
-                    let live = live_sessions_for_group(candidates, pids.len(), &roots, earliest);
+                    let live = live_sessions_for_group(
+                        candidates,
+                        pids.len(),
+                        &roots,
+                        &self.held,
+                        earliest,
+                    );
                     for (i, pid) in pids.iter().enumerate() {
                         // Paired oldest with oldest, but each pair is checked
                         // again on its own: the group's earliest start let the
@@ -1005,7 +1169,9 @@ impl Collector {
 /// `candidates` must be ranked most-recently-active first: a directory
 /// accumulates finished sessions and at most `process_count` of them can be
 /// running. Sessions an exact UUID or title match already claimed are skipped,
-/// since that attribution is stronger than a shared working directory.
+/// since that attribution is stronger than a shared working directory. So are
+/// the ones in `held`: a process that is no terminal has them open, and a
+/// terminal paired with one would be typed at in its place.
 ///
 /// The result is ordered by start time so the caller can pair it against
 /// processes ordered the same way, keeping CPU and memory with the session that
@@ -1018,6 +1184,7 @@ fn live_sessions_for_group<'a>(
     candidates: &[&'a Discovered],
     process_count: usize,
     claimed: &HashMap<String, u32>,
+    held: &HashSet<String>,
     earliest_start: u64,
 ) -> Vec<&'a Discovered> {
     let mut key = String::new();
@@ -1027,7 +1194,10 @@ fn live_sessions_for_group<'a>(
         .filter(|s| written_since_start(s, earliest_start))
         // One buffer for the whole filter: a candidate's key is looked up and
         // dropped, and this runs for every process group on every refresh.
-        .filter(|s| !claimed.contains_key(s.key_into(&mut key)))
+        .filter(|s| {
+            let key = s.key_into(&mut key);
+            !claimed.contains_key(key) && !held.contains(key)
+        })
         .take(process_count)
         .collect();
     live.sort_by_key(|s| crate::time::parse_ts(&s.started_at));
@@ -1215,6 +1385,82 @@ mod tests {
 
     const UUID: &str = "7026d578-8cba-4880-b464-9700f1b77b71";
 
+    #[test]
+    fn an_agy_in_a_terminal_is_a_session_and_its_tools_are_not() {
+        assert!(could_be_agent("agy", Some("agy")));
+        for line in [
+            "agy",
+            "agy -i update",
+            "agy --model gemini-3-pro --mode plan",
+            "agy agentview",
+            "agy --no-server agentview",
+            "agy --sandbox -i update",
+        ] {
+            assert!(is_agy_session(&toks(line)), "{line}");
+        }
+        for line in [
+            "agy --bg-updater",
+            "agy -p hello",
+            "agy --print=hello",
+            "agy --model m --prompt hello",
+            "agy acp",
+            "agy server run",
+            "agy --add-dir ../x server start",
+            "agy --no-browser --log-file=x models",
+            "agy remote-control start",
+            "agy conversations list",
+        ] {
+            assert!(!is_agy_session(&toks(line)), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_agy_names_its_conversation_under_three_flags() {
+        use crate::Provider::{Antigravity, Claude};
+        for flag in ["--conversation", "--resume", "-r"] {
+            for line in [format!("agy {flag} {UUID}"), format!("agy {flag}={UUID}")] {
+                assert_eq!(resume_uuid(Antigravity, &toks(&line)), Some(UUID), "{line}");
+            }
+        }
+        let short = toks(&format!("claude -r {UUID}"));
+        assert_eq!(resume_uuid(Claude, &short), None);
+    }
+
+    /// The row whose lock is held is the one that is open, whichever is newer,
+    /// and a process only waiting for a lock has nothing open.
+    #[test]
+    fn a_held_presence_lock_names_the_open_conversation() {
+        use std::os::fd::AsRawFd;
+        let app = std::env::temp_dir().join(format!("cctop-agy-presence-{}", std::process::id()));
+        std::fs::create_dir_all(app.join("presence")).unwrap();
+        let row = |id: &str, touched: &str| {
+            let mut s = Discovered::new(crate::Provider::Antigravity, id.into());
+            s.data_file = Some(crate::session::antigravity::transcript_in(&app, id));
+            s.touched_at = touched.into();
+            s
+        };
+        let (open, newer) = (
+            row("open", "2026-01-01T00:00:00Z"),
+            row("newer", "2026-01-02T00:00:00Z"),
+        );
+        let lock = std::fs::File::create(app.join("presence/open.lock")).unwrap();
+        std::fs::File::create(app.join("presence/newer.lock")).unwrap();
+        let sessions = [&newer, &open];
+        let read = || std::fs::read_to_string("/proc/locks").unwrap();
+        let before = agy_presence(&sessions, &read());
+        // SAFETY: an open descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let during = agy_presence(&sessions, &read());
+        let _ = std::fs::remove_dir_all(&app);
+        assert!(before.is_empty());
+        assert_eq!(during, [("antigravity:open".into(), std::process::id())]);
+
+        let waiting = "1: FLOCK  ADVISORY  WRITE 10 08:20:77 0 EOF\n\
+                       1: -> FLOCK  ADVISORY  WRITE 11 08:20:77 0 EOF\n\
+                       2: POSIX  ADVISORY  WRITE 12 08:20:78 0 EOF";
+        assert_eq!(flock_holders(waiting), HashMap::from([(77, 10)]));
+    }
+
     /// A record left by an earlier process under the same pid names a session
     /// this one is not in.
     #[test]
@@ -1343,13 +1589,13 @@ mod tests {
         let candidates = vec![&newest, &older, &stale];
 
         // Two live processes: the two newest sessions are claimed, not just one.
-        let live = live_sessions_for_group(&candidates, 2, &HashMap::new(), 0);
+        let live = live_sessions_for_group(&candidates, 2, &HashMap::new(), &HashSet::new(), 0);
         let ids: Vec<&str> = live.iter().map(|s| s.session_id.as_str()).collect();
         // Oldest start first, so it pairs with the oldest process.
         assert_eq!(ids, vec!["older", "newest"]);
 
         // One process still resolves to the newest session alone, as before.
-        let single = live_sessions_for_group(&candidates, 1, &HashMap::new(), 0);
+        let single = live_sessions_for_group(&candidates, 1, &HashMap::new(), &HashSet::new(), 0);
         assert_eq!(
             single
                 .iter()
@@ -1359,7 +1605,9 @@ mod tests {
         );
 
         // Nothing is attributed when no process is running in the directory.
-        assert!(live_sessions_for_group(&candidates, 0, &HashMap::new(), 0).is_empty());
+        assert!(
+            live_sessions_for_group(&candidates, 0, &HashMap::new(), &HashSet::new(), 0).is_empty()
+        );
     }
 
     /// Regression: a `codex` started in `~` before its first prompt has no
@@ -1379,7 +1627,10 @@ mod tests {
         let started = secs("2026-10-14T09:00:00+00:00");
 
         assert!(!written_since_start(&old, started));
-        assert!(live_sessions_for_group(&candidates, 1, &HashMap::new(), started).is_empty());
+        assert!(
+            live_sessions_for_group(&candidates, 1, &HashMap::new(), &HashSet::new(), started)
+                .is_empty()
+        );
 
         // Once the process writes, the transcript postdates it and it matches —
         // which is also how a `codex resume --last` is picked up.
@@ -1408,7 +1659,7 @@ mod tests {
 
         // Claiming the longer key must not take the shorter one with it.
         let claimed = HashMap::from([(long.key(), 7u32)]);
-        let live = live_sessions_for_group(&candidates, 2, &claimed, 0);
+        let live = live_sessions_for_group(&candidates, 2, &claimed, &HashSet::new(), 0);
         assert_eq!(
             live.iter()
                 .map(|s| s.session_id.as_str())
@@ -1418,7 +1669,7 @@ mod tests {
 
         // And claiming neither leaves both, so the buffer is not being reused
         // with anything still in it.
-        let both = live_sessions_for_group(&candidates, 2, &HashMap::new(), 0);
+        let both = live_sessions_for_group(&candidates, 2, &HashMap::new(), &HashSet::new(), 0);
         assert_eq!(both.len(), 2);
 
         // The same for a resume: a forked session's key is the one compared, and
@@ -1468,13 +1719,18 @@ mod tests {
         let mut claimed = HashMap::new();
         claimed.insert(newest.key(), 4242);
 
-        let live = live_sessions_for_group(&candidates, 1, &claimed, 0);
+        let live = live_sessions_for_group(&candidates, 1, &claimed, &HashSet::new(), 0);
         assert_eq!(
             live.iter()
                 .map(|s| s.session_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["older"]
         );
+
+        // Nor may one that a server or a headless run has open: a process
+        // with nothing else to match is left without a transcript.
+        let held = HashSet::from([newest.key(), older.key()]);
+        assert!(live_sessions_for_group(&candidates, 1, &HashMap::new(), &held, 0).is_empty());
     }
 
     /// The bug the hook rule exists for. Two agents in one checkout, neither
@@ -1645,11 +1901,20 @@ mod tests {
     #[test]
     fn resume_uuid_extraction() {
         assert_eq!(
-            resume_uuid(&toks(&format!("claude --resume {UUID}"))),
+            resume_uuid(
+                crate::Provider::Claude,
+                &toks(&format!("claude --resume {UUID}"))
+            ),
             Some(UUID)
         );
-        assert_eq!(resume_uuid(&toks("claude --resume My Discovered")), None);
-        assert_eq!(resume_uuid(&toks("claude")), None);
+        assert_eq!(
+            resume_uuid(
+                crate::Provider::Claude,
+                &toks("claude --resume My Discovered")
+            ),
+            None
+        );
+        assert_eq!(resume_uuid(crate::Provider::Claude, &toks("claude")), None);
     }
 
     /// Regression: the remote harness spells this `--resume=UUID`. Handling only
@@ -1659,7 +1924,7 @@ mod tests {
         let t = toks(&format!(
             "/home/f/.claude/remote/ccd-cli/2.1.221 --verbose --resume={UUID} -"
         ));
-        assert_eq!(resume_uuid(&t), Some(UUID));
+        assert_eq!(resume_uuid(crate::Provider::Claude, &t), Some(UUID));
     }
 
     /// Regression: the native installer lives at
