@@ -21,6 +21,9 @@
 }
 
 @custom-variant dark (&:is(.dark *));
+/* Too little room for a page whose controls stay put while its list scrolls:
+   a phone, and the same phone on its side, which is wider than `sm` but short. */
+@custom-variant compact (@media (width < 40rem) or (height < 32rem));
 
 @theme inline {
     --font-heading: var(--font-sans);
@@ -179,6 +182,18 @@
   html {
     @apply font-sans;
     }
+}
+/* Every control inside is big enough for a finger. A minimum rather than a
+   height, so it wins over each control's own size without a variant on each. */
+@media (pointer: coarse) {
+  .touch-targets :is(a, button, [data-slot="input"]) { min-height: 2.75rem; }
+  .touch-targets :is(a, button) { min-width: 2.75rem; }
+  .touch-targets a { display: inline-flex; align-items: center; justify-content: center; }
+}
+/* An iPhone zooms into a field under 16px and stays zoomed. Outside every
+   layer, so it beats the text-size utilities. */
+@media (pointer: coarse) {
+  input, textarea, select { font-size: 16px; }
 }
 /* Text from a transcript keeps the line breaks it was written with. */
 .prose-chat p { white-space: pre-wrap; }

@@ -37,7 +37,7 @@ export function BulkBar({ picked, byId, onClear }: { picked: Set<string>; byId: 
     }
   };
   return (
-    <div className="bg-background flex shrink-0 flex-wrap items-center gap-2 border-t px-3 py-2 text-sm sm:px-4">
+    <div className="touch-targets bg-background flex shrink-0 flex-wrap items-center gap-2 border-t px-3 py-2 text-sm sm:px-4">
       <span className="font-medium">{picked.size} selected</span>
       <Button size="sm" variant="outline" disabled={busy} onClick={() => setComposing(!composing)}>
         <SendHorizontal /> Send…

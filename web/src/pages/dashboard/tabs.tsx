@@ -29,7 +29,7 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
   if (!tabs?.length) return null;
   return (
     <>
-      <nav className="flex flex-wrap gap-1.5" aria-label="Open tabs">
+      <nav className="touch-targets flex flex-wrap gap-1.5 compact:flex-nowrap compact:overflow-x-auto" aria-label="Open tabs">
         {tabs.map((t) => (
           <Button
             key={t.name}
@@ -48,7 +48,7 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
       </nav>
       {open && (
         <div className="bg-card overflow-hidden rounded-xl border shadow-xs">
-          <div className="text-muted-foreground flex items-center gap-2 border-b px-3 py-1.5 text-xs">
+          <div className="touch-targets text-muted-foreground flex items-center gap-2 border-b px-3 py-1.5 text-xs pointer-coarse:py-0">
             <SquareTerminal className="size-3.5" />
             {open.tab.label}
             {open.tab.cwd && <span>· {shortPath(open.tab.cwd)}</span>}
