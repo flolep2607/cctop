@@ -593,6 +593,16 @@ impl Session {
         }
     }
 
+    /// Whether this row already accounts for the transcript at `path`: its own,
+    /// or that of a subagent listed under it, which never gets a row.
+    pub fn accounts_for(&self, path: &std::path::Path) -> bool {
+        self.data_file.as_deref() == Some(path)
+            || self
+                .subagents
+                .iter()
+                .any(|sa| is_named_after(path, &sa.agent_id))
+    }
+
     /// A session standing in for subagent `agent_id`, pointed at its own
     /// transcript.
     ///
@@ -2451,11 +2461,19 @@ pub use cctop_discovery::session::{subagents_dir, transcript_files, workflow_run
 /// The transcript of subagent `agent_id` under the session at `main`: the file
 /// is named after the agent, or for Codex ends in its id.
 pub fn subagent_transcript(main: &std::path::Path, agent_id: &str) -> Option<PathBuf> {
-    transcript_files(main).into_iter().skip(1).find(|t| {
-        t.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+    transcript_files(main)
+        .into_iter()
+        .skip(1)
+        .find(|t| is_named_after(t, agent_id))
+}
+
+fn is_named_after(transcript: &std::path::Path, agent_id: &str) -> bool {
+    transcript
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
             stem == agent_id || crate::config::trailing_uuid(stem) == Some(agent_id)
         })
-    })
 }
 
 /// Newest mtime across a session's transcripts.

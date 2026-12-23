@@ -1197,11 +1197,7 @@ fn event_loop(
             let awaiting = !watched_change
                 && last_full_walk.elapsed() >= PENDING_WALK_INTERVAL
                 && watch.is_some_and(|w| {
-                    w.awaiting_discovery(|path| {
-                        app.sessions
-                            .iter()
-                            .any(|s| s.data_file.as_deref() == Some(path))
-                    })
+                    w.awaiting_discovery(|path| app.sessions.iter().any(|s| s.accounts_for(path)))
                 });
             let full_due =
                 watched_change || awaiting || last_full_walk.elapsed() >= FULL_WALK_INTERVAL;

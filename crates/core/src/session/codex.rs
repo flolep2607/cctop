@@ -1087,7 +1087,10 @@ mod tests {
             data.recent_writes
         );
 
+        // Neither file has the watcher walking for a row still to come.
+        assert!(!session.accounts_for(&sub));
         session.subagents = data.subagents.clone();
+        assert!(session.accounts_for(&main) && session.accounts_for(&sub));
         assert_eq!(
             session.subagent_stand_in(child).unwrap().data_file,
             Some(sub.clone())
