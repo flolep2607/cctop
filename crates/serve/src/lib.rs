@@ -805,7 +805,10 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
         // keep-the-last-rows-and-say-why as an ssh host's poller.
         let remotes = Arc::clone(&remotes);
         cctop_core::peer::spawn(move |machine, snapshot| {
-            remember(&remotes, machine, snapshot);
+            match snapshot {
+                Some(snapshot) => remember(&remotes, machine, snapshot),
+                None => pollers::forget(&remotes, machine),
+            }
             true
         });
     }

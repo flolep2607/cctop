@@ -1174,16 +1174,34 @@ pub fn fleet() -> Result<(Vec<Arc<Peer>>, Vec<Skipped>), FleetError> {
     discover(&api, &account_id, own.as_deref(), &[]).map_err(|e| FleetError::List(e.to_string()))
 }
 
+/// What to say about each of `held` that a new listing no longer `found`:
+/// `None` for one that left the account, and why for one that is still on it
+/// and could only not be read this time — whose rows are not to be dropped.
+fn departed(
+    held: &[Arc<Peer>],
+    found: &[Arc<Peer>],
+    skipped: &[Skipped],
+) -> Vec<(String, Option<Snapshot>)> {
+    held.iter()
+        .filter(|p| !found.iter().any(|f| f.machine == p.machine))
+        .map(|p| {
+            let unread = skipped.iter().find(|s| machine_of(&s.name) == p.machine);
+            let why = unread.map(|s| Snapshot::Failed(s.why.clone()));
+            (p.machine.clone(), why)
+        })
+        .collect()
+}
+
 /// Find and poll this account's other cctops on a thread of their own, for as
 /// long as `report` keeps returning `true`, handing it each sibling's
 /// snapshot as it lands. A sibling that leaves the account is reported once
-/// more, as failed, so its rows are not left looking current.
+/// more, as `None`, so its rows are not kept as those of one that is down.
 ///
 /// `false` when there is nothing to find them with — no account, or one
 /// connected by tunnel token alone, which holds no API token to list
 /// anything — and in a test, which must never reach a real account. Once per
 /// process: the dashboard and a server inside it share one poller.
-pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) -> bool {
+pub fn spawn(mut report: impl FnMut(&str, Option<Snapshot>) -> bool + Send + 'static) -> bool {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some((api, account_id, own)) = account_api() else {
         return false;
@@ -1203,16 +1221,8 @@ pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) ->
                     let held = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                     match discover(&api, &account_id, own.as_deref(), &held) {
                         Ok((found, skipped)) => {
-                            for gone in held
-                                .iter()
-                                .filter(|p| !found.iter().any(|f| f.machine == p.machine))
-                            {
-                                if !report(
-                                    &gone.machine,
-                                    Snapshot::Failed(
-                                        "its tunnel is no longer on the account".into(),
-                                    ),
-                                ) {
+                            for (machine, last) in departed(&held, &found, &skipped) {
+                                if !report(&machine, last) {
                                     return;
                                 }
                             }
@@ -1236,7 +1246,7 @@ pub fn spawn(mut report: impl FnMut(&str, Snapshot) -> bool + Send + 'static) ->
                 }
                 let peers = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                 for peer in peers {
-                    if !report(&peer.machine, peer.poll()) {
+                    if !report(&peer.machine, Some(peer.poll())) {
                         return;
                     }
                 }
@@ -1280,6 +1290,22 @@ mod tests {
             resolve_with("peer:443", Err(fail()), &cache).unwrap(),
             vec![addr]
         );
+    }
+
+    /// A renamed tunnel's old name goes; one whose ingress Cloudflare would
+    /// not read this minute is a machine still there.
+    #[test]
+    fn only_a_machine_off_the_account_is_reported_gone() {
+        let peer = |name: &str| Arc::new(Peer::fixed(name, "http://127.0.0.1:1", SECRET));
+        let held = [peer("kept"), peer("renamed"), peer("unread")];
+        let skipped = [Skipped {
+            name: format!("{TUNNEL_PREFIX}unread"),
+            why: "its ingress could not be read".into(),
+        }];
+        let said = departed(&held, &[peer("kept"), peer("new")], &skipped);
+        assert_eq!(said.len(), 2);
+        assert!(matches!(&said[0], (m, None) if m == "renamed"));
+        assert!(matches!(&said[1], (m, Some(Snapshot::Failed(_))) if m == "unread"));
     }
 
     #[test]

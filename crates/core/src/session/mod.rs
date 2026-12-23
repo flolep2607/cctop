@@ -414,6 +414,15 @@ pub struct Remote {
     /// and the TUI stamps it on as it merges the rows back in. `None` for a
     /// match and for a version not yet known, which draw the same.
     pub skew: Option<crate::fleet::Skew>,
+    /// How long ago its machine was last read, in seconds, once that machine
+    /// has been failing long enough for it to matter. Stamped on like `skew`,
+    /// and `None` for a machine that answers.
+    ///
+    /// Beside the row's state rather than instead of it: those agents may well
+    /// still be running, and rows that all stopped at once would ring for every
+    /// one of them. What it changes is what the row still counts towards — see
+    /// [`compute_stats`](crate::loader::compute_stats).
+    pub unread_secs: Option<u64>,
 }
 
 /// Tool names that mean "this file was modified", across harnesses.

@@ -276,6 +276,10 @@ pub(super) enum Response {
         host: String,
         snapshot: cctop_core::fleet::Snapshot,
     },
+    /// A machine that is no longer on the Cloudflare account.
+    RemoteGone {
+        host: String,
+    },
     /// What a host's `cctop --version` said. Sent once per connection by its
     /// poll thread, and again after an update there, which is the one time
     /// the answer is known to have changed.

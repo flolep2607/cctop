@@ -10,6 +10,10 @@ use super::*;
 use cctop_core::loader::Stats;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
+/// How long a machine may fail before its rows stop counting as live. Several
+/// polls, so one that was missed does not make the totals jump.
+const UNREAD_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl App {
     /// The footer's warning that two live agents have written the same file.
     ///
@@ -53,21 +57,44 @@ impl App {
     /// A no-op with no hosts configured, so the ordinary single-machine run
     /// pays nothing for this.
     pub fn merge_remotes(&mut self) {
-        if self.remotes.is_empty() {
+        if self.remotes.is_empty() && self.sessions.iter().all(|s| s.remote.is_none()) {
             return;
         }
         self.sessions.retain(|s| s.remote.is_none());
         for (host, rows) in &self.remotes {
             let skew = self.skew_of(host);
+            let unread_secs = self.unread_secs(host);
             self.sessions.extend(rows.iter().cloned().map(|mut s| {
                 if let Some(r) = s.remote.as_mut() {
                     r.skew = skew.clone();
+                    r.unread_secs = unread_secs;
                 }
                 s
             }));
         }
         self.stats = cctop_core::loader::compute_stats(&self.sessions);
         self.refilter();
+    }
+
+    /// How long ago `host` was last read, once it has failed for
+    /// [`UNREAD_AFTER`].
+    fn unread_secs(&self, host: &str) -> Option<u64> {
+        self.remote_errors.get(host)?;
+        let since = self.remote_read_at.get(host)?.elapsed();
+        (since >= UNREAD_AFTER).then_some(since.as_secs())
+    }
+
+    /// Drop everything held about a machine that is no longer on the account.
+    pub(super) fn forget_machine(&mut self, host: &str) {
+        for session in self.remotes.remove(host).unwrap_or_default() {
+            self.notify.forget(&session.key());
+        }
+        self.remote_errors.remove(host);
+        self.remote_read_at.remove(host);
+        self.remote_versions.remove(host);
+        self.remote_down_told.remove(host);
+        self.remote_skew_told.remove(host);
+        self.merge_remotes();
     }
 
     /// Take a walk's rows as this machine's, keeping the other machines' rows
@@ -553,6 +580,51 @@ mod tests {
         assert_eq!(app.remote_presence(), [("box".to_string(), false)]);
     }
 
+    /// A machine that is down keeps its rows and what they spent, but after a
+    /// couple of minutes not its place in what is live now — without the rows
+    /// reading as stopped, which would ring for each. One that has left the
+    /// account takes everything with it, silently.
+    #[test]
+    fn a_machine_that_is_gone_or_down_stops_counting_as_live() {
+        let mut app = test_app();
+        let mut away = session("away", true, "/srv/work");
+        away.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            ..Default::default()
+        });
+        away.total_cost = Some(3.0);
+        away.cost_per_min = 5.0;
+        app.sessions = Vec::new();
+        app.remotes.insert("box".into(), vec![away]);
+        let ago =
+            |secs| std::time::Instant::now().checked_sub(std::time::Duration::from_secs(secs));
+        let (Some(just_now), Some(a_while)) = (ago(15), ago(600)) else {
+            return; // a machine up for less than ten minutes
+        };
+
+        app.remote_errors.insert("box".into(), "timed out".into());
+        app.remote_read_at.insert("box".into(), just_now);
+        app.merge_remotes();
+        assert_eq!((app.stats.running, app.stats.spend_per_min), (1, 5.0));
+
+        app.remote_read_at.insert("box".into(), a_while);
+        app.merge_remotes();
+        assert_eq!((app.stats.running, app.stats.spend_per_min), (0, 0.0));
+        assert_eq!(app.stats.spend_claude, 3.0);
+        assert!(app.sessions[0].is_running());
+
+        app.notify.enabled = true;
+        app.notify.observe(&app.sessions);
+        app.forget_machine("box");
+        app.notify.observe(&app.sessions);
+        assert!(app.sessions.is_empty(), "the last machine's rows stayed");
+        assert!(app.remote_presence().is_empty());
+        assert!(
+            app.notify.unanswered(None).is_none(),
+            "leaving is not stopping"
+        );
+    }
+
     /// The same id here and on `box`, as a move leaves it, with the cursor on
     /// the row `on` names and one walk since it was put there.
     fn one_id_on_two_machines(on: Option<&str>) -> (App, std::sync::mpsc::Receiver<Request>) {
@@ -582,10 +654,10 @@ mod tests {
         (app, rx)
     }
 
-    fn deletes(rx: &std::sync::mpsc::Receiver<Request>) -> Vec<Box<Session>> {
+    fn deletes(rx: &std::sync::mpsc::Receiver<Request>) -> Vec<Session> {
         rx.try_iter()
             .filter_map(|r| match r {
-                Request::Delete(s) => Some(s),
+                Request::Delete(s) => Some(*s),
                 _ => None,
             })
             .collect()
