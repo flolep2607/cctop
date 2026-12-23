@@ -230,8 +230,9 @@ pub(crate) fn chat_mark(
 ///
 /// ponytail: rows are told apart by session id, as the page already does for
 /// its keys and its routes. A session two machines report is one row before it
-/// gets here (`fleet::dedupe`); two of this machine's sharing an id would be
-/// one row to the delta, and the page shows whichever it was sent last.
+/// gets here (`fleet::dedupe`); two of this machine's sharing an id, or two
+/// machines' unclaimed agents under one pid, would be one row to the delta, and
+/// the page shows whichever it was sent last.
 pub(crate) fn table_delta(
     before: &[(String, String)],
     after: &[(String, String)],

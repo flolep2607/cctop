@@ -475,18 +475,23 @@ impl Handshake {
 /// homes do. Counted twice it doubles the totals, and a page that tells rows
 /// apart by id shows one of them in both places.
 ///
-/// The running one is kept first, since the others are copies nothing writes
-/// to; then this machine's own, a sibling's over an ssh host's (`is_ssh`
-/// names those), because it can be acted on, and the newest. Two rows of this
-/// machine's are never touched: the loader decided on those.
-pub fn dedupe(rows: &mut Vec<Session>, is_ssh: impl Fn(&str) -> bool) {
+/// A row from a machine that still answers is kept first: the rows of one that
+/// does not are only its last good ones, and nothing can be read or done
+/// through it. Then the running one, since the others are copies nothing
+/// writes to; then this machine's own, a sibling's over an ssh host's, because
+/// it can be acted on, and the newest. `down` and `is_ssh` say which a host is.
+///
+/// Two rows of this machine's are never touched: the loader decided on those.
+/// Nor is a [`process_only`](Session::process_only) row, whose id is a pid and
+/// so names a different agent on every machine.
+pub fn dedupe(rows: &mut Vec<Session>, down: impl Fn(&str) -> bool, is_ssh: impl Fn(&str) -> bool) {
     let mut best: HashMap<(Provider, &str), &Session> = HashMap::new();
     let rank = |s: &Session| {
-        let ssh = s.remote.as_ref().is_some_and(|r| is_ssh(&r.host));
-        (s.is_running(), s.remote.is_none(), !ssh)
+        let on = |test: &dyn Fn(&str) -> bool| s.remote.as_ref().is_some_and(|r| test(&r.host));
+        (!on(&down), s.is_running(), s.remote.is_none(), !on(&is_ssh))
     };
     let host = |s: &Session| s.remote.as_ref().map(|r| r.host.clone());
-    for s in rows.iter() {
+    for s in rows.iter().filter(|s| !s.process_only()) {
         best.entry((s.provider, s.session_id.as_str()))
             .and_modify(|held| {
                 // The host last, so equals do not swap places with the order
@@ -499,14 +504,13 @@ pub fn dedupe(rows: &mut Vec<Session>, is_ssh: impl Fn(&str) -> bool) {
             })
             .or_insert(s);
     }
-    if best.len() == rows.len() {
-        return;
-    }
     let keep: Vec<bool> = rows
         .iter()
         .map(|s| {
-            let held = best[&(s.provider, s.session_id.as_str())];
-            std::ptr::eq(held, s) || (s.remote.is_none() && held.remote.is_none())
+            best.get(&(s.provider, s.session_id.as_str()))
+                .is_none_or(|held| {
+                    std::ptr::eq(*held, s) || (s.remote.is_none() && held.remote.is_none())
+                })
         })
         .collect();
     let mut keep = keep.into_iter();
@@ -790,7 +794,11 @@ mod tests {
             s
         };
         let left = |mut rows: Vec<Session>| -> Vec<Option<String>> {
-            dedupe(&mut rows, |host| host.starts_with("ssh"));
+            dedupe(
+                &mut rows,
+                |host| host.ends_with("down"),
+                |host| host.starts_with("ssh"),
+            );
             rows.into_iter().map(|s| s.remote.map(|r| r.host)).collect()
         };
         let some = |host: &str| Some(host.to_string());
@@ -810,6 +818,22 @@ mod tests {
                 row("a", Some("box"), true, "1"),
             ]),
             [some("box")]
+        );
+        // A machine that stopped answering loses to one that still does, and
+        // to a stopped copy here, whatever its last rows said.
+        let gone = row("a", Some("box-down"), true, "2");
+        assert_eq!(
+            left(vec![gone.clone(), row("a", Some("ssh-box"), false, "1")]),
+            [some("ssh-box")]
+        );
+        assert_eq!(left(vec![gone, row("a", None, false, "1")]), [None]);
+        // A pid is not a session: the same one on two machines is two agents.
+        assert_eq!(
+            left(vec![
+                row("_pid_42", Some("box"), true, "1"),
+                row("_pid_42", Some("ssh-box"), true, "1"),
+            ]),
+            [some("box"), some("ssh-box")]
         );
         // Equals settle the same way whichever came first.
         let (x, y) = (

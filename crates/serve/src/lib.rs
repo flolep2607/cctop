@@ -4221,6 +4221,17 @@ mod tests {
             serde_json::from_str(&own_rows(&snapshot, &b.store)).expect("rows");
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0]["session_id"], "own-row");
+
+        // The name that stops answering gives way to the one that still does.
+        let host_of_read_row = || {
+            let rows = &current(&b).sessions;
+            let row = rows.iter().find(|s| s.session_id == "read-row");
+            row.and_then(|s| s.remote.as_ref()).map(|r| r.host.clone())
+        };
+        assert_eq!(host_of_read_row().as_deref(), Some("alias-a"));
+        remember(&remotes, "alias-a", fleet::Snapshot::Failed("down".into()));
+        publish(&b, &remotes, &own, Plan::Retail, None, &mut 2, None);
+        assert_eq!(host_of_read_row().as_deref(), Some("alias-b"));
     }
 
     /// The hub relays a sibling's API for its own page: a read for any link,

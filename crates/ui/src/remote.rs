@@ -92,10 +92,12 @@ impl App {
     /// merge and not only when a snapshot lands: the worker hands this
     /// machine's rows back each time, the dropped ones included.
     fn dedupe(&mut self) {
-        let ssh = &self.remote_hosts;
-        cctop_core::fleet::dedupe(&mut self.sessions, |host| {
-            ssh.iter().any(|h| h.target == host)
-        });
+        let (down, ssh) = (&self.remote_errors, &self.remote_hosts);
+        cctop_core::fleet::dedupe(
+            &mut self.sessions,
+            |host| down.contains_key(host),
+            |host| ssh.iter().any(|h| h.target == host),
+        );
     }
 
     /// Take the worker's totals, unless remote rows mean they are not the whole
@@ -585,6 +587,12 @@ mod tests {
         assert!(app.sessions[0].remote.is_some(), "the running one");
         app.adopt_local(vec![session("same", false, "/here")]);
         assert_eq!(app.sessions.len(), 1);
+
+        // Once that machine stops answering, the copy here is the one to read.
+        app.remote_errors.insert("box".into(), "offline".into());
+        app.adopt_local(vec![session("same", false, "/here")]);
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].remote.is_none(), "the readable one");
     }
 
     /// A machine on the account that names a cctop and cannot be read is a
