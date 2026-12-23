@@ -297,7 +297,7 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
         </Button>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="outline" size="sm" className={toggles} onClick={() => setOpenTools(!openTools)} aria-pressed={openTools}>
+            <Button variant="outline" size="sm" className={cn("pointer-coarse:min-w-11", toggles)} onClick={() => setOpenTools(!openTools)} aria-pressed={openTools}>
               {openTools ? <ChevronsDownUp /> : <ChevronsUpDown />}
               <span className="max-sm:sr-only">Tools</span>
             </Button>

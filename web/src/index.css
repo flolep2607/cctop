@@ -212,6 +212,15 @@
     linear-gradient(transparent, var(--shade)) bottom / 100% 0.5rem no-repeat,
     var(--background);
 }
+/* Toasts stand above the reply box rather than over it and its Send. With no
+   box on screen, or a browser without anchors, they keep their corner. */
+[data-composer] { anchor-name: --composer; }
+[data-sonner-toaster][data-y-position="bottom"] {
+  bottom: calc(anchor(--composer top, 0.5rem) + 0.5rem) !important;
+}
+@media (pointer: coarse) {
+  [data-sonner-toast] [data-button] { min-width: 2.75rem; min-height: 2.75rem; justify-content: center; }
+}
 /* An iPhone zooms into a field under 16px and stays zoomed. Outside every
    layer, so it beats the text-size utilities. */
 @media (pointer: coarse) {
