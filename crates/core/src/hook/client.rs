@@ -1102,12 +1102,28 @@ fn waiting_on(body: &serde_json::Value) -> usize {
         })
 }
 
-/// The longest [`ask_of`] summary kept: enough for a command line or a path,
-/// and bounded so a tool input the size of a file never rides every event.
-pub(crate) const MAX_ASK: usize = 300;
+/// The most characters of an [`ask_of`] kept. All of nearly every command a
+/// person is asked about, since what is left out is approved unseen; and
+/// bounded, so a heredoc the size of a file never rides every event and every
+/// page's copy of the table.
+pub(crate) const MAX_ASK: usize = 4000;
 
-/// One line saying what a `PermissionRequest` wants to do — `Bash: rm -rf
-/// build`, `Edit: src/main.rs` — or `None` for every other event.
+/// `ask` within [`MAX_ASK`], saying so when it is not all there.
+///
+/// In the text itself rather than a flag beside it, so every place that shows
+/// the prompt says it — a page or a peer older than this one included. A bare
+/// `…` would not do: agents write those themselves.
+pub(crate) fn bounded_ask(ask: &str) -> String {
+    let left = ask.chars().count().saturating_sub(MAX_ASK);
+    if left == 0 {
+        return ask.to_string();
+    }
+    let kept: String = ask.chars().take(MAX_ASK).collect();
+    format!("{kept}\n[cut here: {left} more characters — read the rest in its terminal]")
+}
+
+/// What a `PermissionRequest` wants to do — `Bash: rm -rf build`, `Edit:
+/// src/main.rs` — or `None` for every other event.
 ///
 /// Only the permission events, because this is the question a person is being
 /// asked to say yes to; every other event is answered by nobody. The one field
@@ -1176,16 +1192,14 @@ fn ask_of(body: &serde_json::Value) -> Option<String> {
             }
         }
     };
-    // One line, because it is shown on one: a heredoc's body is not what the
-    // person needs to see to recognise the command.
+    // Every line of it: the second line of a command runs as surely as the
+    // first, and this is shown beside an Allow button.
     let line: String = line
-        .split(['\n', '\r'])
-        .next()
-        .unwrap_or_default()
+        .trim_end()
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
         .collect();
-    Some(crate::util::truncate(&line, MAX_ASK))
+    Some(bounded_ask(&line))
 }
 
 #[cfg(test)]
@@ -1328,7 +1342,8 @@ mod tests {
         let ask = |raw: &str| ask_of(&serde_json::from_str(raw).unwrap());
         assert_eq!(
             ask(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build\necho done"}}"#).as_deref(),
-            Some("Bash: rm -rf build")
+            Some("Bash: rm -rf build\necho done"),
+            "the second line runs too"
         );
         assert_eq!(
             ask(r#"{"hook_event_name":"PermissionRequest","tool_name":"Edit","tool_input":{"file_path":"/w/src/main.rs","old_string":"a"}}"#).as_deref(),
@@ -1346,9 +1361,13 @@ mod tests {
         );
         let long = format!(
             r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"{}"}}}}"#,
-            "x".repeat(2000)
+            "x".repeat(MAX_ASK)
         );
-        assert_eq!(ask(&long).unwrap().chars().count(), MAX_ASK);
+        let long = ask(&long).unwrap();
+        assert!(
+            long.ends_with("x\n[cut here: 6 more characters — read the rest in its terminal]"),
+            "{long}"
+        );
     }
 
     /// The line shown beside an Allow button, which is the whole reason to read
@@ -1373,7 +1392,7 @@ mod tests {
             Some("Which database should this use?"),
             "the agent's own sentence beats an assembled one"
         );
-        // A path, and a prompt long enough to need cutting down to one line.
+        // A path, and a command longer than anything shown used to be.
         let path = ask_of(&serde_json::json!({
             "type": "permission.asked",
             "tool_name": "edit",
@@ -1383,10 +1402,9 @@ mod tests {
         let long = ask_of(&serde_json::json!({
             "type": "permission.asked",
             "tool_name": "shell",
-            "tool_input": { "command": format!("echo {}\nsecond line", "x".repeat(MAX_ASK)) },
+            "tool_input": { "command": format!("echo {}\nsecond line", "x".repeat(900)) },
         }));
-        assert_eq!(long.as_ref().map(|l| l.chars().count()), Some(MAX_ASK));
-        assert!(!long.unwrap_or_default().contains('\n'));
+        assert!(long.unwrap_or_default().ends_with("x\nsecond line"));
         // Not a permission event, so no line at all.
         assert!(ask_of(&serde_json::json!({ "type": "session.idle" })).is_none());
     }

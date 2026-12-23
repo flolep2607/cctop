@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppShell } from "@/components/app-shell";
 import { StateBadge, StateDot } from "@/components/status";
-import { dotOf } from "@/lib/status";
+import { dotOf, outdated } from "@/lib/status";
 import { TerminalFrame } from "@/components/terminal";
 import { popOut, type Terminal } from "@/lib/terminal";
 import { POLL_EVERY, useSessions, useTick } from "@/hooks/use-live";
@@ -50,7 +50,7 @@ export function SessionPage() {
   // connection that drops during it leaves nothing on screen to recover from.
   // Read whether or not the tab is shown, so a session opened in a background
   // tab is ready when it is looked at.
-  const { data: r, error } = usePoll<Report>("/api/report/" + encodeURIComponent(urlId), 5000, { once: true, visibleOnly: false });
+  const { data: r, error, refresh } = usePoll<Report>("/api/report/" + encodeURIComponent(urlId), 5000, { once: true, visibleOnly: false });
   useEffect(() => {
     if (r) document.title = "cctop — " + (r.title || r.project || r.session_id);
   }, [r]);
@@ -64,6 +64,15 @@ export function SessionPage() {
     [sessions, id, urlId],
   );
   const running = live ? live.running : !!r?.running;
+  // Read once, the report is out of date the moment the session is resumed or
+  // stops, and Terminal is offered on its word. A read at a time: the next
+  // waits for this one to land.
+  const stale = outdated(r, live);
+  useEffect(() => {
+    if (!stale) return;
+    const t = setTimeout(refresh, 1000);
+    return () => clearTimeout(t);
+  }, [stale, r, refresh]);
   const state = dotOf(live ?? (r ? { running: r.running, state: r.state } : null));
 
   const show = useCallback((v: View) => {

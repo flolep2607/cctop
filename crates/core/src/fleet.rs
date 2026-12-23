@@ -559,17 +559,34 @@ impl Handshake {
 /// A row from a machine that still answers is kept first: the rows of one that
 /// does not are only its last good ones, and nothing can be read or done
 /// through it. Then the running one, since the others are copies nothing
-/// writes to; then this machine's own, a sibling's over an ssh host's, because
-/// it can be acted on, and the newest. `down` and `is_ssh` say which a host is.
+/// writes to. Then one that went on elsewhere after the copy here stopped, as a
+/// moved session does: hidden, resuming the row left would continue the stale
+/// copy. Then this machine's own, a sibling's over an ssh host's, because it
+/// can be acted on, and the newest. `down` and `is_ssh` say which a host is.
 ///
 /// Two rows of this machine's are never touched: the loader decided on those.
 /// Nor is a [`process_only`](Session::process_only) row, whose id is a pid and
 /// so names a different agent on every machine.
 pub fn dedupe(rows: &mut Vec<Session>, down: impl Fn(&str) -> bool, is_ssh: impl Fn(&str) -> bool) {
+    let mut here: HashMap<(Provider, &str), &str> = HashMap::new();
+    for s in rows.iter().filter(|s| s.remote.is_none()) {
+        let at = here.entry((s.provider, &s.session_id)).or_default();
+        *at = (*at).max(&s.last_active);
+    }
     let mut best: HashMap<(Provider, &str), &Session> = HashMap::new();
     let rank = |s: &Session| {
         let on = |test: &dyn Fn(&str) -> bool| s.remote.as_ref().is_some_and(|r| test(&r.host));
-        (!on(&down), s.is_running(), s.remote.is_none(), !on(&is_ssh))
+        let went_on = s.remote.is_some()
+            && here
+                .get(&(s.provider, s.session_id.as_str()))
+                .is_some_and(|at| s.last_active.as_str() > *at);
+        (
+            !on(&down),
+            s.is_running(),
+            went_on,
+            s.remote.is_none(),
+            !on(&is_ssh),
+        )
     };
     let host = |s: &Session| s.remote.as_ref().map(|r| r.host.clone());
     for s in rows.iter().filter(|s| !s.process_only()) {
@@ -923,7 +940,14 @@ mod tests {
         let some = |host: &str| Some(host.to_string());
         // This machine's own over a copy of it.
         let own = row("a", None, false, "1");
-        assert_eq!(left(vec![row("a", Some("box"), false, "2"), own]), [None]);
+        assert_eq!(left(vec![row("a", Some("box"), false, "1"), own]), [None]);
+        // Unless it went on there after it stopped here, as a moved one does.
+        let (stale, moved) = (
+            row("a", None, false, "1"),
+            row("a", Some("box"), false, "2"),
+        );
+        assert_eq!(left(vec![moved.clone(), stale.clone()]), [some("box")]);
+        assert_eq!(left(vec![stale, moved]), [some("box")]);
         // But not a stopped copy here over the one that is running there.
         let copy = row("a", None, false, "2");
         assert_eq!(
