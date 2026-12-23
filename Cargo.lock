@@ -487,7 +487,9 @@ dependencies = [
  "dirs",
  "flate2",
  "hkdf",
+ "image",
  "libc",
+ "libwebp-sys",
  "notify",
  "percent-encoding",
  "pulldown-cmark",
@@ -515,6 +517,7 @@ dependencies = [
  "uuid",
  "vt100",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -2241,7 +2244,7 @@ version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -2414,6 +2417,17 @@ dependencies = [
  "pkg-config",
  "sqlite-wasm-rs",
  "vcpkg",
+]
+
+[[package]]
+name = "libwebp-sys"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5fb44f18054c7f3ceaab5c75ee33077edc79a25de3420eb8d7efda7b3de0e"
+dependencies = [
+ "cc",
+ "glob",
+ "pkg-config",
 ]
 
 [[package]]

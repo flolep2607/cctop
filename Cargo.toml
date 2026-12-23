@@ -228,6 +228,10 @@ tar = "0.4.46"
 # 670 KB of the binary; the pure Rust encoders stop at a fraction of the ratio.
 # Without the default features: no legacy formats, no dictionary builder.
 zstd = { version = "0.14.3", default-features = false }
+# And the images in them, which zstd cannot make smaller, as lossy WebP. The
+# `image` crate only writes the lossless kind. A C library again, its encoder
+# alone linked; the decoder that checks it is `image`'s own, in Rust.
+libwebp-sys = { version = "0.14.5", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 # How many colours the terminal can show, read from the environment the way
 # `TERM`/`COLORTERM`/`FORCE_COLOR` conventions intend, and the 256→16 table the

@@ -2,8 +2,10 @@
 //!
 //! Subagents are most of what Claude Code leaves on disk, and nothing needs
 //! them once they are done: their conversation resumes without them. So they
-//! go into cctop's own archive, byte for byte, and cctop reads them from there
-//! ([`cctop_discovery::archive`], which also says where things are). A
+//! go into cctop's own archive and cctop reads them from there
+//! ([`cctop_discovery::archive`], which also says where things are). They come
+//! back byte for byte but for their images, which become lossy WebP unless
+//! `--keep-images` was given ([`images`]). A
 //! conversation Claude Code has since deleted leaves its subagents behind in
 //! the archive; those are packed together, harder, and still count and are
 //! still found.
@@ -14,8 +16,8 @@
 //! everything that could make that wrong has been ruled out:
 //!
 //! 1. The original is opened without following links, and what it is recorded.
-//! 2. It is compressed into a temporary, hashed on the way, and fsynced.
-//! 3. The temporary is decompressed again and has to be the same bytes.
+//! 2. It is compressed into a temporary, and that is fsynced.
+//! 3. The temporary is decompressed again and compared with the original.
 //! 4. It is renamed into place and the directories fsynced, so a power cut
 //!    after the delete cannot take the archive too.
 //! 5. A kernel write lease is taken on the original, which is refused while
@@ -31,18 +33,20 @@
 //! the delete, and a Claude Code in a container this cannot see into.
 
 use crate::session::{self, Session};
-use crate::util::{compact_bytes, plural, tildify};
+use crate::util::{plural, tildify};
 use cctop_discovery::archive::{self as found, Index, Member};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
+
+mod images;
 
 /// Why a row whose conversation is gone cannot be resumed.
 pub const LEFTOVER: &str =
@@ -52,7 +56,7 @@ pub const HELP: &str = "\
 cctop archive — compress the transcripts of finished subagents
 
 USAGE:
-  cctop archive [--yes] [--older-than 30d]
+  cctop archive [--yes] [--older-than 30d] [--keep-images]
   cctop archive restore [ID | --all]
   cctop archive delete ID [--yes]
 
@@ -66,6 +70,10 @@ of the size, and is deleted from ~/.claude only once the archive has been read
 back and matches. cctop goes on counting, searching and showing it, and puts it
 back when you resume its session from cctop.
 
+Images in a transcript are turned into WebP, which loses some of their quality
+for good: restoring brings back everything else exactly, and the WebP.
+--keep-images keeps them as they are, and takes more space.
+
 When Claude Code deletes a conversation, its archived subagents stay. Once they
 are older than cleanupPeriodDays they are packed together into one .tar.zst.
 Nothing deletes a pack but `cctop archive delete`.
@@ -74,6 +82,7 @@ OPTIONS:
   --yes             Do it.
   --older-than AGE  Use this age instead of one and three days: 30d, 2w. At
                     least 1d.
+  --keep-images     Keep images exactly as they are.
 
 COMMANDS:
   restore           With no ID, list what is archived. ID is a session's id, a
@@ -88,7 +97,8 @@ Without cctop: zstd -d FILE.zst, or tar --zstd -xf FILE.tar.zst.
 const README: &str = "\
 These are transcripts of finished Claude Code subagents, moved here by
 `cctop archive`. They are the ONLY copies: do not delete this directory to
-free space.
+free space. Their images were made smaller, as WebP, unless it was run with
+--keep-images; the rest is exactly as it was.
 
   cctop archive restore            lists them
   cctop archive restore ID         puts a session's back
@@ -97,6 +107,14 @@ free space.
 Each file is at the path it came from. Without cctop, `zstd -d FILE.zst`
 recovers one transcript, and `tar --zstd -xf FILE.tar.zst` a conversation's.
 ";
+
+/// A size, `compact_bytes` being blank for none.
+fn compact_bytes(bytes: u64) -> String {
+    match bytes {
+        0 => "0B".into(),
+        bytes => crate::util::compact_bytes(bytes),
+    }
+}
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -127,6 +145,7 @@ struct Rules {
     now_ms: i64,
     closed_ms: i64,
     running_ms: i64,
+    keep_images: bool,
     /// Tests run wherever the temporary directory is.
     any_filesystem: bool,
 }
@@ -137,6 +156,7 @@ impl Rules {
             now_ms: crate::util::now_ms(),
             closed_ms: older_than_ms.unwrap_or(DAY_MS),
             running_ms: older_than_ms.unwrap_or(3 * DAY_MS),
+            keep_images: false,
             any_filesystem: false,
         }
     }
@@ -174,7 +194,9 @@ impl Busy {
 /// Look at every process and at what Claude Code says about its own.
 fn look(collector: &mut crate::proc::Collector) -> Busy {
     collector.set_hook_claims(crate::hook::load_claims());
-    let sessions = session::claude::list_sessions();
+    let mut sessions = session::claude::list_sessions();
+    // A process in the directory of a deleted conversation is not in that one.
+    sessions.retain(|s| !s.leftover);
     collector.collect(&sessions);
     let mut busy = Busy::default();
     let mut unsure = |cwd: &str| match cwd.is_empty() {
@@ -456,6 +478,17 @@ fn temporary(dir: &Path) -> io::Result<NamedTempFile> {
         .tempfile_in(dir)
 }
 
+/// Remove what a cctop that was killed was in the middle of writing below
+/// `dir`. For whoever holds the lock that says nobody is writing there now.
+fn clear_unfinished(dir: &Path) {
+    for file in crate::config::rglob(dir, ".tmp") {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with(TEMPORARY) {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
+
 /// Everything that goes through is hashed and counted.
 struct Hashing<T> {
     inner: T,
@@ -493,38 +526,19 @@ fn digest(from: impl Read) -> io::Result<(String, u64)> {
     Ok(from.done())
 }
 
-/// Whether `plain` starts with everything the archive holds, which is what an
-/// append-only file that went on growing does.
-fn is_prefix(mut archived: impl Read, plain: &Path) -> io::Result<bool> {
-    let mut plain = io::BufReader::new(File::open(plain)?);
-    let (mut a, mut b) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
-    loop {
-        let n = archived.read(&mut a)?;
-        if n == 0 {
-            return Ok(true);
-        }
-        match plain.read_exact(&mut b[..n]) {
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-            read => read?,
-        }
-        if a[..n] != b[..n] {
-            return Ok(false);
-        }
-    }
-}
-
 /// Whether the archive and the file at `path` both exist and disagree.
 fn conflicts(path: &Path) -> io::Result<bool> {
     match found::open_archived(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        archived => Ok(!is_prefix(archived?, path)?),
+        archived => Ok(!images::same(archived?, File::open(path)?, true)?),
     }
 }
 
 /// Serializes the moments the archive and the originals change places, so a
 /// resume from another cctop cannot restore a file this one is deleting.
 fn lock(root: &Path) -> Result<File, String> {
-    crate::util::lock_within(&root.join(".lock"), Duration::from_secs(10))
+    let patience = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+    crate::util::lock_within(&root.join(".lock"), patience)
         .map_err(|e| format!("another cctop is using the archive: {e}"))
 }
 
@@ -544,11 +558,13 @@ struct Ready<'a> {
     source: File,
     temporary: NamedTempFile,
     place: PathBuf,
+    /// Images that are WebP in it and were not in the original.
+    images: usize,
 }
 
 /// Steps 1 to 3.
-fn compress(t: &Transcript) -> io::Result<Ready<'_>> {
-    let mut source = std::fs::OpenOptions::new()
+fn compress(t: &Transcript, keep_images: bool) -> io::Result<Ready<'_>> {
+    let source = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&t.path)?;
@@ -560,35 +576,84 @@ fn compress(t: &Transcript) -> io::Result<Ready<'_>> {
     let dir = parent(&place)?;
     make_dirs(dir)?;
     let mut temporary = temporary(dir)?;
-    let expected = write_zst(&mut source, meta.len(), temporary.as_file_mut())?;
+    let changed = match keep_images {
+        true => Vec::new(),
+        false => smaller_images(&source)?,
+    };
+    write_zst(&source, meta.len(), &changed, temporary.as_file_mut())?;
     let file = temporary.as_file();
     file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
     file.set_modified(meta.modified()?)?;
     file.sync_all()?;
-    verify(temporary.path(), &expected)?;
+    verify(temporary.path(), &source)?;
     Ok(Ready {
         t,
         source,
         temporary,
         place,
+        images: changed.iter().map(|line| line.images).sum(),
     })
 }
 
-/// Compress `size` bytes of `from` into `to`, and say what they were.
-fn write_zst(from: impl Read, size: u64, to: &mut File) -> io::Result<(String, u64)> {
+/// A line that goes into the archive with smaller images than it had.
+struct Changed {
+    /// Where the line is in the original.
+    at: u64,
+    len: u64,
+    new: String,
+    images: usize,
+}
+
+/// Found before anything is written, because the archive's header says how long
+/// it is. Only these lines are held in memory.
+fn smaller_images(mut source: &File) -> io::Result<Vec<Changed>> {
+    source.rewind()?;
+    let mut source = io::BufReader::new(source);
+    let (mut line, mut at, mut changed) = (Vec::new(), 0, Vec::new());
+    loop {
+        line.clear();
+        let len = source.read_until(b'\n', &mut line)? as u64;
+        if len == 0 {
+            return Ok(changed);
+        }
+        if let Some((new, images)) = images::converted(&line) {
+            changed.push(Changed {
+                at,
+                len,
+                new,
+                images,
+            });
+        }
+        at += len;
+    }
+}
+
+/// Compress `from`, which is `size` bytes long, into `to`, with the lines in
+/// `changed` as they are to be.
+fn write_zst(mut from: &File, size: u64, changed: &[Changed], to: &mut File) -> io::Result<()> {
     let mut encoder = zstd::Encoder::new(to, LEVEL)?;
     encoder.include_checksum(true)?;
     // Written into the header, which is where the size of an archived
     // transcript is read from; zstd fails the frame if it turns out wrong.
-    encoder.set_pledged_src_size(Some(size))?;
-    let mut from = Hashing::new(from);
+    let now = changed.iter().map(|line| line.new.len() as u64);
+    let was = changed.iter().map(|line| line.len);
+    encoder.set_pledged_src_size(Some(size + now.sum::<u64>() - was.sum::<u64>()))?;
+    let mut at = 0;
+    for line in changed {
+        from.seek(SeekFrom::Start(at))?;
+        io::copy(&mut from.take(line.at - at), &mut encoder)?;
+        encoder.write_all(line.new.as_bytes())?;
+        at = line.at + line.len;
+    }
+    from.seek(SeekFrom::Start(at))?;
     io::copy(&mut from, &mut encoder)?;
     encoder.finish()?;
-    Ok(from.done())
+    Ok(())
 }
 
-fn verify(archive: &Path, expected: &(String, u64)) -> io::Result<()> {
-    match digest(zstd::Decoder::new(File::open(archive)?)?)? == *expected {
+fn verify(archive: &Path, mut source: &File) -> io::Result<()> {
+    source.rewind()?;
+    match images::same(zstd::Decoder::new(File::open(archive)?)?, source, false)? {
         true => Ok(()),
         false => Err(io::Error::other("the archive did not read back the same")),
     }
@@ -632,6 +697,8 @@ struct Tally {
     files: usize,
     before: u64,
     after: u64,
+    /// Images that are WebP now.
+    images: usize,
     /// Transcripts left where they were, by why.
     left: BTreeMap<String, usize>,
 }
@@ -643,8 +710,13 @@ impl Tally {
 }
 
 /// Archive one session's `batch`.
-fn archive(batch: &[Transcript], look: &mut dyn FnMut() -> Busy, tally: &mut Tally) {
-    let ready: Vec<_> = batch.par_iter().map(compress).collect();
+fn archive(
+    batch: &[Transcript],
+    keep_images: bool,
+    look: &mut dyn FnMut() -> Busy,
+    tally: &mut Tally,
+) {
+    let ready: Vec<_> = batch.par_iter().map(|t| compress(t, keep_images)).collect();
     let mut compressed = Vec::new();
     for ready in ready {
         match ready {
@@ -680,6 +752,7 @@ fn archive(batch: &[Transcript], look: &mut dyn FnMut() -> Busy, tally: &mut Tal
             source,
             temporary,
             place,
+            images,
         } = ready;
         if let Err(why) = temporary.persist(&place) {
             tally.left(why.error);
@@ -691,14 +764,15 @@ fn archive(batch: &[Transcript], look: &mut dyn FnMut() -> Busy, tally: &mut Tal
             tally.left(why);
             continue;
         }
-        placed.push((t, source, place));
+        keep_sidecar(&t.path);
+        placed.push((t, source, place, images));
     }
 
     // Step 5. Whoever has it open is reading or writing it: next time.
     let mut held = Vec::new();
-    for (t, source, place) in &placed {
+    for (t, source, place, images) in &placed {
         match Lease::take(source) {
-            Ok(lease) => held.push((*t, lease, place)),
+            Ok(lease) => held.push((*t, lease, place, *images)),
             Err(_) => {
                 undo(t, place);
                 tally.left("open in another program");
@@ -714,7 +788,13 @@ fn archive(batch: &[Transcript], look: &mut dyn FnMut() -> Busy, tally: &mut Tal
     // as their files are what the first look already read.
     let busy = look();
     let mut dirs: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
-    for (t, lease, place) in held {
+    for (t, lease, place, images) in held {
+        if let Some(dir) = t.path.parent()
+            && let Ok(modified) = std::fs::metadata(dir).and_then(|m| m.modified())
+        {
+            dirs.entry(dir.to_path_buf()).or_insert(modified);
+        }
+        // Step 7, and nothing between it and the delete.
         let unchanged =
             || std::fs::symlink_metadata(&t.path).is_ok_and(|now| Identity::of(&now) == t.identity);
         let refused = match busy.running(&t.project, &t.id) {
@@ -728,12 +808,6 @@ fn archive(batch: &[Transcript], look: &mut dyn FnMut() -> Busy, tally: &mut Tal
             tally.left(why);
             continue;
         }
-        keep_sidecar(&t.path);
-        if let Some(dir) = t.path.parent()
-            && let Ok(modified) = std::fs::metadata(dir).and_then(|m| m.modified())
-        {
-            dirs.entry(dir.to_path_buf()).or_insert(modified);
-        }
         if let Err(why) = std::fs::remove_file(&t.path) {
             undo(t, place);
             tally.left(why);
@@ -741,6 +815,7 @@ fn archive(batch: &[Transcript], look: &mut dyn FnMut() -> Busy, tally: &mut Tal
         }
         crash_point("deleted");
         tally.files += 1;
+        tally.images += images;
         tally.before += t.identity.size;
         tally.after += std::fs::metadata(place).map_or(0, |m| m.len());
     }
@@ -772,7 +847,7 @@ fn keep_sidecar(transcript: &Path) {
         let meta = source.metadata()?;
         let place = found::single(&sidecar).ok_or(io::ErrorKind::NotFound)?;
         let mut temporary = temporary(parent(&place)?)?;
-        write_zst(source, meta.len(), temporary.as_file_mut())?;
+        write_zst(&source, meta.len(), &[], temporary.as_file_mut())?;
         temporary.as_file().set_modified(meta.modified()?)?;
         temporary.as_file().sync_all()?;
         temporary.persist(&place)?;
@@ -939,6 +1014,7 @@ fn pack(dir: &Path) -> Result<(u64, u64), String> {
     crash_point("packed");
     for single in &singles {
         let _ = remove(single);
+        crash_point("half replaced");
     }
     Ok((before, after))
 }
@@ -952,7 +1028,7 @@ fn agrees(dir: &Path, pack: &Path) -> io::Result<()> {
         };
         let newer = zstd::Decoder::new(File::open(single)?)?;
         let older = found::open_member(pack, &member.path)?;
-        if digest(newer.take(member.size))? != digest(older)? {
+        if !images::same(older, newer, true)? {
             let why = format!("{} differs from its packed copy", member.path);
             return Err(io::Error::other(why));
         }
@@ -1062,7 +1138,7 @@ fn write_back(path: &Path, target: &Path, modified: Option<SystemTime>) -> io::R
 /// archived one went instead.
 fn put_back(path: &Path, orphan: bool) -> io::Result<Option<PathBuf>> {
     if path.exists() {
-        if is_prefix(found::open_archived(path)?, path)? {
+        if images::same(found::open_archived(path)?, File::open(path)?, true)? {
             return Ok(None);
         }
         let mut name = path.as_os_str().to_owned();
@@ -1087,6 +1163,7 @@ fn restore(dir: &Path, agent: Option<&str>) -> Restored {
             return done;
         }
     };
+    clear_unfinished(dir);
     let pack = found::pack_of(dir).filter(|p| p.is_file());
     if let Some(Err(why)) = pack.as_ref().map(|pack| agrees(dir, pack)) {
         done.failed.push(why.to_string());
@@ -1154,6 +1231,12 @@ pub fn restore_for_resume(session: &Session) -> Option<String> {
 
 /// Delete whatever the archive holds of the session in `dir`.
 pub fn forget(dir: &Path) -> io::Result<()> {
+    let root = found::root_for(dir);
+    if !root.is_dir() {
+        return Ok(());
+    }
+    // A run may be putting this very session's originals away.
+    let _lock = lock(&root).map_err(io::Error::other)?;
     let gone = |removed: io::Result<()>| match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
@@ -1213,18 +1296,21 @@ pub fn run(argv: &[String]) -> i32 {
 }
 
 fn options(words: &[&str]) -> Result<(bool, Rules), String> {
-    let (mut yes, mut older_than) = (false, None);
+    let (mut yes, mut keep_images, mut older_than) = (false, false, None);
     let mut words = words.iter();
     while let Some(word) = words.next() {
         match *word {
             "--yes" => yes = true,
+            "--keep-images" => keep_images = true,
             "--older-than" => {
                 older_than = Some(age(words.next().copied().unwrap_or_default())?);
             }
             other => return Err(format!("unknown argument {other}; see --help")),
         }
     }
-    Ok((yes, Rules::new(older_than)))
+    let mut rules = Rules::new(older_than);
+    rules.keep_images = keep_images;
+    Ok((yes, rules))
 }
 
 /// `30d`, `2w`, or a bare number of days.
@@ -1384,7 +1470,6 @@ fn delete(root: &Path, id: &str, yes: bool) -> Result<(), String> {
         println!("Would delete {what}. They are the only copies. Add --yes to do it.");
         return Ok(());
     }
-    let _lock = lock(root)?;
     forget(&dir).map_err(|e| e.to_string())?;
     println!("Deleted {what}.");
     Ok(())
@@ -1424,6 +1509,12 @@ fn dry_run(roots: &[PathBuf], root: &Path, rules: &Rules, busy: &Busy) -> Result
         compact_bytes(bytes),
         compact_bytes(bytes / 100 * 83),
     );
+    if !rules.keep_images {
+        println!(
+            "Their images become WebP, which loses some quality for good. --keep-images keeps\n\
+             them exactly, and saves less."
+        );
+    }
     print_left(&left);
 
     let both: Vec<PathBuf> = transcripts(roots)
@@ -1539,6 +1630,12 @@ fn archive_all(
         compact_bytes(tally.before),
         compact_bytes(tally.after)
     );
+    if tally.images > 0 {
+        println!(
+            "{} became WebP and lost some quality for good. Everything else is kept exactly.",
+            plural(tally.images, "image")
+        );
+    }
     print_left(&tally.left);
     for (dir, outcome) in &packed {
         let id = dir.file_name().unwrap_or_default().to_string_lossy();
@@ -1582,15 +1679,7 @@ fn run_all(
             tildify(&root.to_string_lossy())
         );
     }
-    // What a run that was killed was in the middle of writing.
-    for stale in crate::config::rglob(root, ".tmp") {
-        if stale
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with(TEMPORARY))
-        {
-            let _ = std::fs::remove_file(stale);
-        }
-    }
+    clear_unfinished(root);
 
     let busy = look();
     let (ready, left) = plan(roots, rules, &busy);
@@ -1602,7 +1691,7 @@ fn run_all(
     // little and recent.
     for session in ready.chunk_by(|a, b| a.main == b.main) {
         for batch in session.chunks(BATCH) {
-            archive(batch, look, &mut tally);
+            archive(batch, rules.keep_images, look, &mut tally);
         }
     }
     let due: Vec<PathBuf> = roots
@@ -1778,6 +1867,8 @@ mod tests {
         let home = home();
         let (bytes, data) = (home.bytes(), home.data());
         let files = session::transcript_files(&home.main);
+        let tail = |path: &PathBuf| cctop_discovery::session::read_tail(path, 100).unwrap();
+        let tails: Vec<_> = files.iter().map(tail).collect();
         let stamps: Vec<_> = files.iter().map(|f| crate::chat::stamp_of(f)).collect();
         let folder = std::fs::metadata(home.agents[0].parent().unwrap())
             .unwrap()
@@ -1793,6 +1884,7 @@ mod tests {
         assert_eq!(home.bytes(), bytes);
         assert_eq!(home.data(), data);
         assert_eq!(session::transcript_files(&home.main), files);
+        assert_eq!(files.iter().map(tail).collect::<Vec<_>>(), tails);
         assert_eq!(
             files
                 .iter()
@@ -1819,9 +1911,120 @@ mod tests {
             assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), at);
         }
         assert_eq!(home.archived(), Vec::<PathBuf>::new());
-        assert!(!home.root().join("tmp").exists() || home.archived().is_empty());
         // Restored a moment ago, whatever its mtime says.
         assert_eq!(home.run(0).0.files, 0);
+    }
+
+    #[test]
+    fn images_become_webp_and_nothing_else_changes_unless_they_are_to_be_kept() {
+        let png = images::tests::picture(image::ImageFormat::Png);
+        let with_image = |home: &Home| {
+            let line = images::tests::line(&png, "image/png");
+            let mut agent = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&home.agents[0])
+                .unwrap();
+            agent
+                .write_all((line + &turn("z", "after")).as_bytes())
+                .unwrap();
+        };
+        let home = home();
+        with_image(&home);
+        let before = home.bytes();
+        let mut keep = rules(2);
+        keep.keep_images = true;
+        let (tally, _) = run_all(&home.roots, &home.root(), &keep, &mut Busy::default).unwrap();
+        assert_eq!((tally.files, tally.images), (3, 0));
+        assert_eq!(home.bytes(), before);
+        restore(&home.session(), None);
+        assert_eq!(home.bytes(), before);
+
+        let data = home.data();
+        // A run killed once the archive was there: the two differ by their
+        // images, which is no conflict, and the next one finishes.
+        CRASH_AT.set("renamed");
+        assert!(catch_unwind(AssertUnwindSafe(|| home.run(2))).is_err());
+        assert!(found::archived(&home.agents[0]) && !conflicts(&home.agents[0]).unwrap());
+        assert_eq!(home.bytes(), before);
+        let (tally, _) = home.run(2);
+        assert_eq!((tally.files, tally.images), (3, 2), "{tally:?}");
+        let after = home.bytes();
+        assert_eq!(after[1..], before[1..]);
+        assert!(after[0].len() < before[0].len());
+        assert!(images::same(&after[0][..], &before[0][..], false).unwrap());
+        assert_eq!(home.data(), data);
+
+        // Restored as WebP, and not made worse by going round again.
+        restore(&home.session(), None);
+        assert_eq!(home.bytes(), after);
+        assert_eq!(home.run(2).0.images, 0);
+        assert_eq!(home.bytes(), after);
+    }
+
+    /// The kernel refusing a write part-way, as a full disk does: this test run
+    /// again in a process that may not write a file past a few KB.
+    #[test]
+    fn a_disk_that_fills_up_loses_nothing() {
+        const CHILD: &str = "CCTOP_TEST_DISK_FULL";
+        if std::env::var_os(CHILD).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "archive::tests::a_disk_that_fills_up_loses_nothing",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let full = |at: libc::rlim_t| {
+            let limit = libc::rlimit {
+                rlim_cur: at,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            // SAFETY: only this process, which runs only this test.
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+        };
+        let home = home();
+        // Nothing zstd can do about it, so the archives are over the limit.
+        for (n, agent) in home.agents.iter().enumerate() {
+            let noise: String = (0..2000u32)
+                .map(|i| {
+                    format!(
+                        "{:x}",
+                        Sha256::digest((n as u32 * 10_000 + i).to_le_bytes())
+                    )
+                })
+                .collect();
+            std::fs::write(agent, turn(&format!("f{n}"), &noise)).unwrap();
+        }
+        let bytes = home.bytes();
+        full(20_000);
+        let (tally, _) = home.run(2);
+        assert_eq!(tally.files, 0, "{tally:?}");
+        assert!(home.agents.iter().all(|a| a.exists()));
+        assert_eq!(home.archived(), Vec::<PathBuf>::new());
+        full(libc::RLIM_INFINITY);
+        assert_eq!(home.run(2).0.files, 3);
+
+        // No room to put them back, nor for a pack.
+        full(20_000);
+        assert_eq!(restore(&home.session(), None).failed.len(), 3);
+        assert_eq!(home.bytes(), bytes);
+        std::fs::remove_file(&home.main).unwrap();
+        std::fs::remove_dir_all(home.session()).unwrap();
+        let (_, packed) = home.run(31);
+        assert!(matches!(packed.as_slice(), [(_, Err(_))]), "{packed:?}");
+        full(libc::RLIM_INFINITY);
+        assert_eq!(home.bytes(), bytes);
+        assert!(!found::pack_of(&home.session()).unwrap().exists());
+        assert!(matches!(home.run(31).1.as_slice(), [(_, Ok(_))]));
+        assert_eq!(home.bytes(), bytes);
     }
 
     #[test]
@@ -1962,14 +2165,21 @@ mod tests {
                 "{at}"
             );
             assert_eq!(home.bytes(), bytes, "{at}");
+            // Killed while writing, it leaves this as well.
+            let half = home.root().join(".cctop-x.tmp");
+            std::fs::write(&half, "half").unwrap();
             home.run(2);
+            assert!(!half.exists());
             assert!(home.agents.iter().all(|a| !a.exists()), "{at}");
             assert_eq!(home.bytes(), bytes, "{at}");
 
             CRASH_AT.set("restored");
             assert!(catch_unwind(AssertUnwindSafe(|| restore(&home.session(), None))).is_err());
             assert_eq!(home.bytes(), bytes);
+            let half = home.session().join("subagents/.cctop-x.tmp");
+            std::fs::write(&half, "half").unwrap();
             let done = restore(&home.session(), None);
+            assert!(!half.exists());
             assert!(done.failed.is_empty() && done.beside.is_empty(), "{done:?}");
             assert!(home.agents.iter().all(|a| a.exists()));
             assert_eq!(home.archived(), Vec::<PathBuf>::new());
@@ -1980,16 +2190,16 @@ mod tests {
     fn a_damaged_archive_is_never_taken_for_the_original() {
         let home = home();
         let t = &transcripts(&home.roots)[0];
-        let ready = compress(t).expect("compressed");
+        let ready = compress(t, false).expect("compressed");
         let path = ready.temporary.path().to_path_buf();
-        let expected = digest(File::open(&t.path).unwrap()).unwrap();
-        assert!(verify(&path, &expected).is_ok());
+        let original = File::open(&t.path).unwrap();
+        assert!(verify(&path, &original).is_ok());
         let mut bytes = std::fs::read(&path).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xff;
         std::fs::write(&path, &bytes).unwrap();
-        assert!(verify(&path, &expected).is_err());
-        drop(ready);
+        assert!(verify(&path, &original).is_err());
+        drop((ready, original));
 
         home.run(2);
         let single = found::single(&t.path).unwrap();
@@ -2102,10 +2312,14 @@ mod tests {
 
         // Not before cleanupPeriodDays, 30 unless the settings say otherwise.
         assert!(home.run(29).1.is_empty());
-        // Killed with the pack in place and the single archives still there.
-        CRASH_AT.set("packed");
-        assert!(catch_unwind(AssertUnwindSafe(|| home.run(31))).is_err());
-        assert_eq!(home.data(), single, "nothing is counted twice");
+        // Killed with the pack in place and the single archives still there,
+        // and again with some of them gone.
+        for at in ["packed", "half replaced"] {
+            CRASH_AT.set(at);
+            assert!(catch_unwind(AssertUnwindSafe(|| home.run(31))).is_err());
+            assert_eq!(home.data(), single, "nothing is counted twice");
+            assert_eq!(home.bytes(), bytes);
+        }
         let (_, packed) = home.run(31);
         assert!(matches!(packed.as_slice(), [(_, Ok(_))]), "{packed:?}");
         let pack = found::pack_of(&home.session()).unwrap();
@@ -2129,6 +2343,9 @@ mod tests {
                 .contains("needle-a")
         );
         assert!(crate::embed::index::Fingerprint::of(&home.main).is_some());
+        let recalled = crate::recall::recall(std::slice::from_ref(&row), "needle-c", 8, None);
+        assert_eq!(recalled.passages.len(), 1);
+        assert!(crate::chat::stamp_of(&home.main).is_some());
         // Not packed again every day.
         assert!(home.run(90).1.is_empty());
 
@@ -2165,6 +2382,10 @@ mod tests {
         assert!(!pack.exists());
 
         home.run(2);
+        // Not from under a run that is moving files.
+        let held = lock(&home.root()).unwrap();
+        assert!(delete(&home.root(), ID, true).is_err());
+        drop(held);
         delete(&home.root(), ID, true).unwrap();
         assert_eq!(home.archived(), Vec::<PathBuf>::new());
         assert_eq!(found::leftovers(&home.roots[0]), Vec::<PathBuf>::new());
@@ -2189,9 +2410,20 @@ mod tests {
         home.run(2);
         std::fs::remove_file(&home.main).unwrap();
         std::fs::remove_dir_all(home.session()).unwrap();
+        let (id, singles) = (Path::new(ID), archived_files(&home.session()));
         home.run(31);
         let pack = found::pack_of(&home.session()).unwrap();
         let bytes = std::fs::read(&pack).unwrap();
+        // One member that is not what it was made from is enough to refuse it.
+        let members = found::index(&pack).unwrap().members.clone();
+        assert_eq!(members.len(), singles.len());
+        assert!(verify_pack(&pack, id, &members).is_ok());
+        for n in 0..members.len() {
+            let mut other = members.clone();
+            other[n].sha256 = "0".repeat(64);
+            assert!(verify_pack(&pack, id, &other).is_err());
+        }
+        assert!(verify_pack(&pack, id, &members[1..]).is_err());
         std::fs::write(&pack, &bytes[..bytes.len() - 40]).unwrap();
         let done = restore(&home.session(), None);
         assert!(!done.failed.is_empty(), "{done:?}");
