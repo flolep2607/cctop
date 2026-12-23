@@ -858,10 +858,8 @@ impl UiPrefs {
             return;
         };
         if !crate::under_test() {
-            let disk = std::fs::read_to_string(&*config::UI_PREFS_FILE)
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok());
-            let merged = merge_prefs(baseline, &mine, disk).to_string();
+            let disk = std::fs::read_to_string(&*config::UI_PREFS_FILE).ok();
+            let merged = merge_prefs(baseline, &mine, disk.as_deref()).to_string();
             // Not on disk, so still to be written by the next save.
             if crate::util::write_atomic(&config::UI_PREFS_FILE, merged.as_bytes(), false).is_err()
             {
@@ -874,11 +872,18 @@ impl UiPrefs {
 
 /// `disk` with the preferences that differ between `baseline` and `mine` set to
 /// mine; all of mine when there is nothing usable on disk.
+///
+/// Usable means [`UiPrefs::load`] would take it. Merged into, a file with one
+/// field of the wrong type would keep that field, and every later start would
+/// throw the whole file away.
 fn merge_prefs(
     baseline: &serde_json::Value,
     mine: &serde_json::Value,
-    disk: Option<serde_json::Value>,
+    disk: Option<&str>,
 ) -> serde_json::Value {
+    let disk = disk
+        .filter(|text| serde_json::from_str::<UiPrefs>(text).is_ok())
+        .and_then(|text| serde_json::from_str(text).ok());
     let (Some(serde_json::Value::Object(mut out)), Some(all)) = (disk, mine.as_object()) else {
         return mine.clone();
     };
@@ -919,11 +924,14 @@ mod tests {
         let mine = serde_json::to_value(&prefs).unwrap();
 
         let merged: UiPrefs =
-            serde_json::from_value(merge_prefs(&baseline, &mine, Some(disk))).unwrap();
+            serde_json::from_value(merge_prefs(&baseline, &mine, Some(&disk.to_string()))).unwrap();
         assert_eq!(merged.telemetry_id, None);
         assert!(merged.tree);
         assert!(merged.tool_show_diff);
         assert_eq!(merge_prefs(&baseline, &mine, None), mine);
+        // Valid JSON that does not load is repaired, not carried forward.
+        disk["tree"] = "yes".into();
+        assert_eq!(merge_prefs(&baseline, &mine, Some(&disk.to_string())), mine);
     }
 
     #[test]
