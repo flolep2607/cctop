@@ -1032,6 +1032,9 @@ pub struct App {
     /// keyboard, and nothing on screen saying why. It runs beside the loop
     /// instead, and the corner spins while it does.
     pub share_opening: Option<Opening>,
+    /// An agent's share being minted for `W`, on a thread for the same reason:
+    /// the first one registers a tunnel.
+    share_minting: Option<share::Minting>,
     /// The focused remote tab's link, as its bridge last wrote it. See
     /// [`link`].
     pub link: Option<link::Seen>,
@@ -1114,7 +1117,10 @@ pub struct App {
     pub paste: cctop_core::paste::Debounce,
 
     prefs: UiPrefs,
-    tx: Sender<Request>,
+    /// `prefs` as last read or written, so a save writes only what changed here
+    /// — see [`UiPrefs::save_changes`].
+    prefs_saved: serde_json::Value,
+    tx: worker::ToWorker,
     pub needs_redraw: bool,
     pub should_quit: bool,
 }
@@ -1356,8 +1362,9 @@ impl App {
             rave: rave::Rave::default(),
             drunk: drunk::Drunk::new(drunk::CODE),
             high: high::High::new(high::CODE),
+            prefs_saved: serde_json::to_value(&prefs).unwrap_or_default(),
             prefs,
-            tx,
+            tx: tx.into(),
             tabs: Vec::new(),
             recent_tabs: Vec::new(),
             preview: preview::Capture::default(),
@@ -1416,6 +1423,7 @@ impl App {
             connected: None,
             serve_error: None,
             share_opening: None,
+            share_minting: None,
             link: None,
             down: link::Down::default(),
             share_arm: false,
@@ -1466,7 +1474,7 @@ impl App {
         self.prefs.codex_profile = self.chosen_profile(Provider::Codex).map(|p| p.name.clone());
         self.prefs.notify = self.notify.enabled;
         self.prefs.search_history = self.search_history.clone();
-        self.prefs.save();
+        self.prefs.save_changes(&mut self.prefs_saved);
     }
 
     /// Say something. It goes up as a toast, alongside whatever else was said

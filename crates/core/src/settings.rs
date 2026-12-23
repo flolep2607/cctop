@@ -465,9 +465,16 @@ impl Settings {
     }
 
     pub fn load_from(path: &Path) -> Settings {
-        std::fs::read_to_string(path)
-            .map(|text| Settings::parse(&text))
-            .unwrap_or_default()
+        match std::fs::read_to_string(path) {
+            Ok(text) => Settings::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            // There is a file and it may say no: see `telemetry` in `parse`.
+            Err(e) => Settings {
+                telemetry: Some(false),
+                problems: vec![format!("could not be read: {e}")],
+                ..Settings::default()
+            },
+        }
     }
 
     pub fn parse(text: &str) -> Settings {
@@ -476,6 +483,10 @@ impl Settings {
             Ok(doc) => doc,
             Err(e) => {
                 out.problems.push(format!("not valid TOML: {e}"));
+                // Every other setting falls back to its default, but this one's
+                // default sends something: a typo elsewhere in the file must not
+                // undo someone's opt-out.
+                out.telemetry = Some(false);
                 return out;
             }
         };
@@ -505,7 +516,11 @@ impl Settings {
                         .is_none(),
                     "notify" => item.as_bool().map(|v| out.notify = Some(v)).is_none(),
                     "auto_update" => item.as_bool().map(|v| out.auto_update = Some(v)).is_none(),
-                    "telemetry" => item.as_bool().map(|v| out.telemetry = Some(v)).is_none(),
+                    // Anything but a plain yes is a no, `"off"` included.
+                    "telemetry" => {
+                        out.telemetry = Some(item.as_bool().unwrap_or(false));
+                        !item.is_bool()
+                    }
                     "warn_agents" => item.as_bool().map(|v| out.warn_agents = Some(v)).is_none(),
                     "checkpoints" => item.as_bool().map(|v| out.checkpoints = Some(v)).is_none(),
                     "mcp_drive" => item.as_bool().map(|v| out.mcp_drive = Some(v)).is_none(),
@@ -701,7 +716,7 @@ impl Settings {
             error_rate: self.alert_errors.map_or(default.error_rate, |p| p / 100.0),
             error_calls: self.alert_error_calls.unwrap_or(default.error_calls),
             stall: self.alert_stall.map_or(default.stall, |m| {
-                std::time::Duration::from_secs_f64(m * 60.0)
+                std::time::Duration::try_from_secs_f64(m * 60.0).unwrap_or(std::time::Duration::MAX)
             }),
         }
     }
@@ -1414,6 +1429,27 @@ mod tests {
         assert_eq!(Settings::parse("not toml [").problems.len(), 1);
     }
 
+    /// An opt-out survives a mistake in the file it is written in.
+    #[test]
+    fn telemetry_stays_off_when_the_file_cannot_be_understood() {
+        let read = |text| Settings::parse(text).telemetry;
+        assert_eq!(
+            read("[settings]\ntelemetry = false\nx = = 1\n"),
+            Some(false)
+        );
+        assert_eq!(read("[settings]\ntelemetry = \"off\"\n"), Some(false));
+        assert_eq!(read("[settings]\ntelemetry = true\n"), Some(true));
+        assert_eq!(read(""), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        assert_eq!(Settings::load_from(&file).telemetry, None, "no file at all");
+        std::fs::write(&file, b"[settings]\ntelemetry = false # \xff\n").unwrap();
+        let unreadable = Settings::load_from(&file);
+        assert_eq!(unreadable.telemetry, Some(false));
+        assert_eq!(unreadable.problems.len(), 1);
+    }
+
     /// The file speaks in the units a person thinks in — dollars, a
     /// percentage, minutes — and the rules in the ones they are compared in.
     #[test]
@@ -1430,6 +1466,8 @@ mod tests {
         assert_eq!(rules.error_calls, 6);
         assert_eq!(rules.stall, std::time::Duration::from_secs(600));
         assert_eq!(s.value_of("alert_cost"), ("20".to_string(), true));
+        let never = Settings::parse("[settings]\nalert_stall = 1e19\n").alert_rules();
+        assert_eq!(never.stall, std::time::Duration::MAX, "not a panic");
 
         let bad = Settings::parse(
             "[settings]\nalert_cost = -1\nalert_errors = 120\nalert_error_calls = 0\nalert_stall = \"10m\"\n",

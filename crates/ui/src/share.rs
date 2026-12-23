@@ -184,6 +184,14 @@ pub(super) fn share_rename(
     }
 }
 
+/// An agent's share on its way, and what to say about it when it comes.
+pub(super) struct Minting {
+    rx: Receiver<Result<(cctop_core::rmux::Share, bool), String>>,
+    label: String,
+    session_id: String,
+    name: String,
+}
+
 impl App {
     /// Open the selected agent's terminal in a browser, via the multiplexer.
     ///
@@ -230,15 +238,49 @@ impl App {
         // it has one — see [`crate::address`].
         let session_id = session.session_id.clone();
         let address = cctop_core::tunnel::account().and_then(|a| a.share_host_for(&session_id));
-        let mut reachable = false;
-        let share = cctop_core::rmux::share_link_at(&name, address.as_deref(), false).map(
-            |(share, tunnelled)| {
-                reachable = tunnelled;
-                share
-            },
-        );
-        match share {
-            Ok(share) => {
+        // One at a time, like the page's tunnel.
+        if self.share_minting.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let asked = name.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(cctop_core::rmux::share_link_at(
+                &asked,
+                address.as_deref(),
+                false,
+            ));
+        });
+        self.set_status(format!("Sharing {label}…"));
+        self.share_minting = Some(Minting {
+            rx,
+            label,
+            session_id,
+            name,
+        });
+    }
+
+    /// Take the share `W` asked for from the thread minting it, once it is done.
+    pub(super) fn tick_minting(&mut self) {
+        let Some(minting) = &self.share_minting else {
+            return;
+        };
+        let done = match minting.rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(done) => done,
+            Err(TryRecvError::Disconnected) => Err("it gave no answer".to_string()),
+        };
+        let Some(Minting {
+            label,
+            session_id,
+            name,
+            ..
+        }) = self.share_minting.take()
+        else {
+            return;
+        };
+        match done {
+            Ok((share, reachable)) => {
                 // `web_share` refuses a share with no operator link, so this is
                 // the link or the error above it — never the spectator one.
                 let Some(operator) = share.operator.as_deref() else {
@@ -262,7 +304,9 @@ impl App {
                 self.set_status(format!(
                     "Sharing {label} — operator link copied{pin}{reach}"
                 ));
-                if reachable {
+                // Only over the table `W` was pressed on: anything opened since
+                // has the keyboard, and the link is on the clipboard already.
+                if reachable && self.mode == Mode::List && self.tab == 0 {
                     self.share_qr = Some(ShareQr {
                         label,
                         link: operator.to_string(),
@@ -507,6 +551,37 @@ impl App {
 mod tests {
     use super::*;
     use crate::tests::test_app;
+
+    /// A share that lands after the user has moved on is copied and said, and
+    /// does not take the keyboard from what they moved on to.
+    #[test]
+    fn a_share_that_lands_late_does_not_open_over_something_else() {
+        for (mode, shown) in [(Mode::List, true), (Mode::Search, false)] {
+            let mut app = test_app();
+            app.mode = mode;
+            let (tx, rx) = channel();
+            app.share_minting = Some(Minting {
+                rx,
+                label: "api".into(),
+                session_id: "s".into(),
+                name: "n".into(),
+            });
+            app.tick_minting();
+            assert!(app.share_minting.is_some(), "still on its way");
+            let share = cctop_core::rmux::Share {
+                operator: Some("https://x.example/#t=1".into()),
+                pin: None,
+                host: None,
+                own_domain: false,
+            };
+            assert!(tx.send(Ok((share, true))).is_ok());
+            app.tick_minting();
+            assert!(app.share_minting.is_none());
+            assert_eq!(app.share_qr.is_some(), shown);
+            assert_eq!(app.mode == Mode::ShareQr, shown);
+            assert!(app.status().is_some_and(|s| s.contains("Sharing api")));
+        }
+    }
 
     /// A loopback serve as the dashboard holds one, with the shape of link a
     /// real one hands out — 32 hex characters of token, which is what decides

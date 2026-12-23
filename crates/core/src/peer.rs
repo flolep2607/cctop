@@ -64,7 +64,7 @@ pub const SKEW_SECS: u64 = 60;
 /// How long a request to a sibling may take, whole. A poll is a memory read
 /// over there; a forwarded conversation is a transcript parse, which is the
 /// slow end this is sized for.
-pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most one answer may hold, on the wire and once unpacked.
 const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;

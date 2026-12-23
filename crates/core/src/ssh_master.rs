@@ -27,12 +27,10 @@
 //! is killed outright never lets go, which is what `ControlPersist`'s idle
 //! timeout is for: a master nobody is using exits on its own.
 
-use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 /// The longest a Unix socket path may be, less a margin.
@@ -402,57 +400,12 @@ pub fn run_bounded(cmd: Command, timeout: Duration) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| "output was not UTF-8".to_string())
 }
 
-/// `Command::output`, killed after `timeout`.
-///
-/// The pipes are read on threads of their own, and waited for under the same
-/// deadline as the process: something `cmd` left in the background may hold
-/// one open long after `cmd` itself has gone.
+/// [`util::output_within`](crate::util::output_within), its failures in the
+/// words ssh's callers show.
 pub(crate) fn output_within(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
-    fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            let _ = tx.send(buf);
-        });
-        rx
-    }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run ssh: {e}"))?;
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timed out".to_string());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    // At least a moment, for a process that finished right at its deadline.
-    let left = timeout
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_secs(1));
-    let stdout = out.recv_timeout(left).map_err(|_| "timed out")?;
-    // Only a failure is explained by it, so only a failure waits for it.
-    let stderr = match status.success() {
-        true => Vec::new(),
-        false => err.recv_timeout(left).unwrap_or_default(),
-    };
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
+    crate::util::output_within(&mut cmd, timeout).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => "timed out".to_string(),
+        _ => format!("could not run ssh: {e}"),
     })
 }
 

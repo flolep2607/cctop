@@ -63,6 +63,22 @@ type Tail = (
     Option<crate::hook::Permission>,
 );
 
+/// Remote reads under way at once. Each is mostly a wait, and an ssh process;
+/// the requests come one per row the selection crosses, so something has to cap
+/// them.
+const REMOTE_THREADS: usize = 4;
+
+fn pool(threads: usize, name: &'static str) -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("cctop-{name}-{i}"))
+        // Without one, rayon aborts the process when a spawned job panics. The
+        // panic hook has recorded it by now, and all that is lost is an answer.
+        .panic_handler(|_| {})
+        .build()
+        .ok()
+}
+
 #[derive(Default)]
 pub struct Loader {
     /// Behind an `Arc` so a parse can be handed to a pool thread — see
@@ -72,6 +88,10 @@ pub struct Loader {
     /// Small pool for background extraction; `None` if one can't be built, which
     /// just means falling back to rayon's default.
     gentle: Option<rayon::ThreadPool>,
+    /// The pool for reads another machine answers, built when there is one. Not
+    /// `gentle`: every full walk needs a thread of that, and a far side slow to
+    /// answer held them all.
+    remote: OnceLock<Option<rayon::ThreadPool>>,
     collector: proc::Collector,
     rates: HashMap<String, RateState>,
     /// Last known-good context reading, so a tail read that misses doesn't
@@ -99,15 +119,21 @@ pub struct Loader {
     walked: Option<Vec<Session>>,
 }
 
+fn spawn_on(pool: Option<&rayon::ThreadPool>, job: impl FnOnce() + Send + 'static) {
+    match pool {
+        Some(pool) => pool.spawn(job),
+        None => {
+            std::thread::spawn(job);
+        }
+    }
+}
+
 impl Loader {
     pub fn new() -> Self {
         Loader {
             store: OnceLock::new(),
-            gentle: rayon::ThreadPoolBuilder::new()
-                .num_threads(gentle_threads())
-                .thread_name(|i| format!("cctop-extract-{i}"))
-                .build()
-                .ok(),
+            gentle: pool(gentle_threads(), "extract"),
+            remote: OnceLock::new(),
             collector: proc::Collector::new(),
             rates: HashMap::new(),
             context_cache: HashMap::new(),
@@ -162,12 +188,13 @@ impl Loader {
     /// answer travels a channel instead. No pool means a plain thread — the
     /// fallback is "somewhere else", never "on the request loop".
     pub fn gently_spawn(&self, job: impl FnOnce() + Send + 'static) {
-        match self.gentle.as_ref() {
-            Some(pool) => pool.spawn(job),
-            None => {
-                std::thread::spawn(job);
-            }
-        }
+        spawn_on(self.gentle.as_ref(), job);
+    }
+
+    /// [`Self::gently_spawn`] for a job that waits on another machine.
+    pub fn remotely_spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let pool = self.remote.get_or_init(|| pool(REMOTE_THREADS, "remote"));
+        spawn_on(pool.as_ref(), job);
     }
 
     /// Discover, extract, and annotate every session.
@@ -1140,6 +1167,37 @@ pub fn compute_stats(sessions: &[Session]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Machines that never answer hold up neither the walks nor the panels.
+    #[test]
+    fn remote_reads_leave_the_gentle_pool_free() {
+        let loader = Loader::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        for _ in 0..REMOTE_THREADS * 2 {
+            let held = Arc::clone(&held);
+            loader.remotely_spawn(move || {
+                let _ = held.lock().map(|held| held.recv());
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        loader.gently_spawn(move || {
+            let _ = tx.send(());
+        });
+        let answered = rx.recv_timeout(std::time::Duration::from_secs(30));
+        drop(release);
+        assert!(answered.is_ok(), "a remote read held the local pool");
+    }
+
+    /// Without the pool's panic handler this does not fail but abort the run.
+    #[test]
+    fn a_background_job_that_panics_costs_only_itself() {
+        let loader = Loader::new();
+        for _ in 0..gentle_threads() {
+            loader.gently_spawn(|| panic!("a parser bug, on purpose"));
+        }
+        assert_eq!(loader.gently(|| 7), 7);
+    }
     use crate::pricing::Provider;
 
     fn live_as(id: &str, pid: u32) -> Session {
