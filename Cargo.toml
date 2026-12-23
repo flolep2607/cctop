@@ -197,7 +197,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 # `raw_value` so a transcript reader can keep a field it may not need as the
 # slice of the line it occupies, and build it only if it does: see
 # `crates/core/src/session/claude_line.rs`.
-serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+#
+# 1.0.157 is a floor, not just what the lock holds: before it, `raw_value` let
+# crafted JSON overflow the stack (RUSTSEC-2026-0650), and an abort is the one
+# way out of `cctop hook` that nothing in the hook can catch.
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 sysinfo = "0.39.6"
 # Hashes the binary `--update` downloaded as the user, so the root step that
 # installs it can check it is the same file. Already in the tree under the TLS
