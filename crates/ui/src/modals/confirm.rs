@@ -201,7 +201,7 @@ fn session_header(s: &cctop_core::session::Session, with_id: bool) -> Vec<Line<'
 }
 
 pub(crate) fn draw_delete_confirm(frame: &mut Frame, area: Rect, app: &App, layout: &mut Layout) {
-    let Some(s) = app.selected_session() else {
+    let Some(s) = app.confirming_session() else {
         return;
     };
     let mut lines = session_header(s, true);
@@ -248,7 +248,7 @@ pub(crate) fn draw_delete_blocked(frame: &mut Frame, area: Rect, app: &App, layo
 pub(super) const DISMISS_KEYS: &str = "  [any key] dismiss";
 
 pub(crate) fn draw_kill_confirm(frame: &mut Frame, area: Rect, app: &App, layout: &mut Layout) {
-    let Some(s) = app.selected_session() else {
+    let Some(s) = app.confirming_session() else {
         return;
     };
     let mut lines = session_header(s, true);

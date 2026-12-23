@@ -502,6 +502,29 @@ impl std::ops::DerefMut for Session {
 }
 
 impl Session {
+    /// [`Discovered::key`], with the machine added for a row from another one.
+    ///
+    /// The same id can be here and there at once — a moved session keeps its
+    /// id, and agent homes get synced — and those are two transcripts. A map
+    /// or a cursor keyed by the id alone takes one for the other, which for a
+    /// delete means the wrong file. A local key carries no machine, so what is
+    /// already saved under one still matches.
+    pub fn key(&self) -> String {
+        let mut key = String::new();
+        self.key_into(&mut key);
+        key
+    }
+
+    /// [`Self::key`] into the caller's buffer — see [`Discovered::key_into`].
+    pub fn key_into<'a>(&self, buf: &'a mut String) -> &'a str {
+        self.found.key_into(buf);
+        if let Some(remote) = &self.remote {
+            buf.push('@');
+            buf.push_str(&remote.host);
+        }
+        buf
+    }
+
     /// Why this session looks stuck in a loop, if it does — see
     /// [`crate::stuck`]. Asked of the row as it is now: only a working local
     /// agent can be looping.

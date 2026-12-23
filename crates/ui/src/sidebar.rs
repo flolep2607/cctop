@@ -75,10 +75,14 @@ pub struct State {
     /// names it answers to. Resolving it walks every session, so it is redone
     /// only when this changes, not on every turn of the loop.
     pane: Option<PaneId>,
-    /// The session the pane holds, by provider and id; empty while it holds
-    /// none cctop has found — a freshly started agent has no transcript yet.
-    provider: String,
-    id: String,
+    /// The [`Session::key`] of the session the pane holds; empty while it
+    /// holds none cctop has found — a freshly started agent has no transcript
+    /// yet.
+    key: String,
+    /// What its notes are filed under: the session without its machine, so
+    /// they are still there after a move, and those written before keys named
+    /// a machine are still found.
+    notes: String,
     /// Whether the focused pane is an agent here, which is what shows the
     /// sidebar at all — before its session is found, so the agent is not
     /// resized a second time when it is.
@@ -125,7 +129,7 @@ impl State {
 
     /// The session key the sidebar is about, when it has one.
     fn key(&self) -> Option<String> {
-        (!self.id.is_empty()).then(|| format!("{}:{}", self.provider, self.id))
+        (!self.key.is_empty()).then(|| self.key.clone())
     }
 }
 
@@ -314,22 +318,22 @@ impl App {
             pane.resumed.clone(),
             pane.rmux.clone(),
         );
-        if self.sidebar.pane.as_ref() != Some(&identity) || self.sidebar.id.is_empty() {
+        if self.sidebar.pane.as_ref() != Some(&identity) || self.sidebar.key.is_empty() {
             let found = self
                 .sessions
                 .iter()
                 .find(|s| holds(pane, s) || shows_remote(pane, s))
-                .map(|s| (s.provider.as_str().to_string(), s.session_id.clone()));
-            let (provider, id) = found.unwrap_or_default();
-            if id != self.sidebar.id || provider != self.sidebar.provider {
+                .map(|s| (s.key(), s.found.key()));
+            let (key, notes) = found.unwrap_or_default();
+            if key != self.sidebar.key {
                 // A note half written about the session the sidebar is
                 // leaving goes with it, rather than being saved onto this one.
                 if self.mode == Mode::Note {
                     self.mode = Mode::List;
                 }
                 self.sidebar = State {
-                    provider,
-                    id,
+                    key,
+                    notes,
                     shown: self.sidebar.shown,
                     ..State::default()
                 };
@@ -337,16 +341,14 @@ impl App {
             }
             self.sidebar.pane = Some(identity);
         }
-        if !self.sidebar.shown || self.sidebar.in_flight || self.sidebar.id.is_empty() {
+        if !self.sidebar.shown || self.sidebar.in_flight || self.sidebar.key.is_empty() {
             return;
         }
-        let (provider, id) = (&self.sidebar.provider, &self.sidebar.id);
-        let remote_pane = pane.transport.is_some();
-        let Some(session) = self.sessions.iter().find(|s| {
-            s.remote.is_some() == remote_pane
-                && s.session_id == *id
-                && s.provider.as_str() == provider
-        }) else {
+        let Some(session) = self
+            .sessions
+            .iter()
+            .find(|s| super::select::keyed_as(&self.sidebar.key, s))
+        else {
             return;
         };
         let stamp = session.touched();
@@ -510,12 +512,13 @@ impl App {
     /// Write the note at `at` on the focused pane's session, or a new one: a
     /// click on a note, or on the Notes header.
     pub(super) fn edit_note_at(&mut self, at: Option<usize>) {
-        let Some(key) = self.sidebar.key().filter(|_| self.sidebar.shown) else {
+        let key = self.sidebar.notes.clone();
+        if key.is_empty() || !self.sidebar.shown {
             return self.set_status(match self.sidebar.shown {
                 true => "No session to note yet — the agent has not written its transcript",
                 false => "Notes are for an agent's tab on this machine",
             });
-        };
+        }
         self.sidebar_folded = false;
         let notes = self.notes.of(&key);
         match at.and_then(|i| notes.get(i).map(|text| (i, text.clone()))) {
@@ -575,8 +578,8 @@ const REMOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 /// open from another machine gives its tab, which is how the table's tab
 /// mark finds it too.
 ///
-/// ponytail: notes on such a tab are kept on this machine, under the remote
-/// session's key; they do not travel to the machine the agent runs on.
+/// ponytail: notes on such a tab are kept on this machine, under the
+/// session's id; they do not travel to the machine the agent runs on.
 fn shows_remote(pane: &super::tabs::Pane, session: &Session) -> bool {
     let Some(remote) = &session.remote else {
         return false;
@@ -683,7 +686,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App) -> Hits {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let key = app.sidebar.key();
-    let notes = key.as_deref().map_or(&[][..], |k| app.notes.of(k));
+    let notes = app.notes.of(&app.sidebar.notes);
     if folded {
         frame.render_widget(Paragraph::new(strip(&app.sidebar, notes.len())), inner);
         return Hits::default();

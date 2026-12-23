@@ -452,7 +452,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{session, test_app};
+    use crate::tests::{key, session, test_app};
     use std::sync::mpsc::channel;
     /// Two live agents in one checkout, both having written the same file —
     /// the arrangement the whole warning exists for.
@@ -551,6 +551,76 @@ mod tests {
         app.remote_errors
             .insert("box".into(), "Permission denied".into());
         assert_eq!(app.remote_presence(), [("box".to_string(), false)]);
+    }
+
+    /// The same id here and on `box`, as a move leaves it, with the cursor on
+    /// the row `on` names and one walk since it was put there.
+    fn one_id_on_two_machines(on: Option<&str>) -> (App, std::sync::mpsc::Receiver<Request>) {
+        let (tx, rx) = channel();
+        let mut app = App::new(Plan::Retail, tx);
+        let mut away = session("moved", false, "/far/work");
+        away.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            ..Default::default()
+        });
+        app.remotes.insert("box".into(), vec![away]);
+        let here = || vec![session("moved", false, "/here/work")];
+        app.sessions = here();
+        app.merge_remotes();
+        assert_eq!(app.visible.len(), 2);
+        app.selected = app
+            .visible
+            .iter()
+            .position(|r| {
+                let s = &app.sessions[r.session().expect("a session row")];
+                s.remote.as_ref().map(|r| r.host.as_str()) == on
+            })
+            .expect("the row");
+        app.adopt_local(here());
+        app.refilter();
+        app.merge_remotes();
+        (app, rx)
+    }
+
+    fn deletes(rx: &std::sync::mpsc::Receiver<Request>) -> Vec<Box<Session>> {
+        rx.try_iter()
+            .filter_map(|r| match r {
+                Request::Delete(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The cursor used to move to this machine's copy at the next refresh,
+    /// and `d` then `y` deleted a transcript nobody had chosen.
+    #[test]
+    fn a_delete_key_on_a_remote_row_never_takes_the_local_copy() {
+        let (mut app, rx) = one_id_on_two_machines(Some("box"));
+        assert!(app.selected_is_remote(), "the cursor changed machine");
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::List, "it asked to delete a remote row");
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(deletes(&rx).is_empty());
+
+        // A mark is on the one row too, and so is the panels' data.
+        app.toggle_mark();
+        assert_eq!(app.marked_sessions().len(), 1);
+        assert_ne!(app.sessions[0].key(), app.sessions[1].key());
+    }
+
+    /// `y` answers for the session the dialog named, wherever the cursor has
+    /// been moved to since.
+    #[test]
+    fn a_confirmed_delete_takes_the_session_it_asked_about() {
+        let (mut app, rx) = one_id_on_two_machines(None);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::DeleteConfirm);
+        app.selected = 1 - app.selected;
+        app.on_key(key(KeyCode::Char('y')));
+        let sent = deletes(&rx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].label_source, "/here/work");
+        assert!(sent[0].remote.is_none());
     }
 
     /// A machine on the account that names a cctop and cannot be read is a
