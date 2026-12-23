@@ -50,6 +50,10 @@ pub enum Error {
     #[error("the tunnel registered, but no hostname was configured for it")]
     NoHostname,
 
+    /// The start budget ran out before the first registration.
+    #[error("the tunnel did not come up in time")]
+    TimedOut,
+
     #[error("connection lost; supervisor giving up after {0} attempts")]
     PermanentFailure(u32),
 
