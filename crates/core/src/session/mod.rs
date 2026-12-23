@@ -711,6 +711,9 @@ impl Session {
             Provider::Vibe => vec!["vibe", "--resume", &self.session_id],
             Provider::Antigravity => vec!["agy", "--conversation", &self.session_id],
             Provider::Gemini => {
+                // It looks only in the history of the project it is run from,
+                // and older chats do not say which project that was.
+                self.work_dir()?;
                 gemini_id = gemini::chat_id(self.data_file.as_deref()?)?;
                 vec!["gemini", "--resume", &gemini_id]
             }
@@ -1130,6 +1133,8 @@ mod tests {
             std::fs::write(&chat, body).unwrap();
             let mut gemini = Session::new(Provider::Gemini, "session-x".into());
             gemini.data_file = Some(chat);
+            assert_eq!(gemini.resume_argv(), None, "no project to run it in");
+            gemini.label_source = dir.path().to_string_lossy().into_owned();
             assert_eq!(
                 gemini.resume_argv(),
                 Some(vec![

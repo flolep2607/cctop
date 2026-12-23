@@ -89,7 +89,8 @@ figures.
 
 A chat can be resumed: `Session::resume_argv` is `gemini --resume <sessionId>`,
 with the id read from the chat's header, because the filename the row goes by
-holds only the start of it.
+holds only the start of it. Gemini looks only in the current project's history,
+so a chat whose project directory is unknown or gone offers no resume.
 
 Tool outcomes *are* recorded — a call's `status == "error"` — so `ERR%` is real
 here, unlike Pi's.
