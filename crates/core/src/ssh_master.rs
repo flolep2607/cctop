@@ -30,8 +30,9 @@
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 /// The longest a Unix socket path may be, less a margin.
@@ -388,24 +389,38 @@ impl Runner for Ssh {
 }
 
 /// Run `cmd`, give up on it after `timeout`, and return its stdout.
+pub fn run_bounded(cmd: Command, timeout: Duration) -> Result<String, String> {
+    let out = output_within(cmd, timeout)?;
+    if !out.status.success() {
+        return Err(failure_reason(&String::from_utf8_lossy(&out.stderr), false));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "output was not UTF-8".to_string())
+}
+
+/// `Command::output`, killed after `timeout`.
 ///
-/// Read on a thread of its own, so a far side that stops answering is a
-/// timeout here rather than a read that never returns.
-pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+/// The pipes are read on threads of their own, and waited for under the same
+/// deadline as the process: something `cmd` left in the background may hold
+/// one open long after `cmd` itself has gone.
+pub(crate) fn output_within(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not run ssh: {e}"))?;
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(out) = out.as_mut() {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -419,15 +434,21 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<String, String
             Err(e) => return Err(e.to_string()),
         }
     };
-    let stdout = reader.join().unwrap_or_default();
-    if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
-        return Err(failure_reason(&err, false));
-    }
-    String::from_utf8(stdout).map_err(|_| "output was not UTF-8".to_string())
+    // At least a moment, for a process that finished right at its deadline.
+    let left = timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(1));
+    let stdout = out.recv_timeout(left).map_err(|_| "timed out")?;
+    // Only a failure is explained by it, so only a failure waits for it.
+    let stderr = match status.success() {
+        true => Vec::new(),
+        false => err.recv_timeout(left).unwrap_or_default(),
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]
@@ -550,5 +571,12 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo hi"]);
         assert_eq!(run_bounded(cmd, Duration::from_secs(5)), Ok("hi\n".into()));
+        // One that exits but leaves something holding its stdout is bounded
+        // too: waiting for the pipe to close would be waiting for that.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 20 & echo hi"]);
+        let started = Instant::now();
+        assert!(run_bounded(cmd, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 }

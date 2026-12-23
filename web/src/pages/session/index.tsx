@@ -4,7 +4,7 @@ import { ExternalLink, SquareTerminal, X } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { act } from "@/lib/api";
-import { CAN_ACT } from "@/lib/config";
+import { CAN_ACT, canAct } from "@/lib/config";
 import { ago, clock, copyText, shortModel, shortPath } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -157,7 +157,7 @@ export function SessionPage() {
               {CAN_ACT && <AgentAddress session={r.session_id} agent={r.title || shortPath(r.project) || r.session_id.slice(0, 8)} />}
             </div>
           </div>
-          <Actions r={r} id={id} running={running} term={term} onTerminal={toggleTerminal} />
+          <Actions r={r} id={id} acts={canAct(live)} running={running} term={term} onTerminal={toggleTerminal} />
         </div>
         {live?.yolo && <YoloLog session={live} className="mt-2" />}
         {r.error && (

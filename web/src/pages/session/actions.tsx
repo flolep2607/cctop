@@ -20,9 +20,12 @@ type HandoffTarget = { agent: string; account?: string | null; label: string };
 // The buttons that are not a prompt: the terminal, put the session back, give
 // its work to another agent. Absent entirely when this run serves no actions.
 export function Actions({
-  r, id, running, term, onTerminal,
+  r, id, acts, running, term, onTerminal,
 }: {
-  r: Report; id: string; running: boolean; term: unknown; onTerminal: () => void;
+  r: Report; id: string;
+  /** Whether this page may act on the session — see `canAct`. */
+  acts: boolean;
+  running: boolean; term: unknown; onTerminal: () => void;
 }) {
   // Every (agent, account) this session can go to — the server leaves out the
   // pair it is already on, so the menu never offers a session back to itself.
@@ -52,7 +55,7 @@ export function Actions({
       .catch((e) => toast.error("Copy failed: " + String(e?.message || e)));
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {CAN_ACT && (
+      {acts && (
         <Tooltip>
           <TooltipTrigger asChild>
             <span>
@@ -67,7 +70,7 @@ export function Actions({
           </TooltipContent>
         </Tooltip>
       )}
-      {CAN_ACT && (
+      {acts && (
         <Button variant="outline" size="sm" disabled={busy} onClick={() => run("resume", {}, "Resume")} title="Start this session's harness back up on this transcript">
           <Play />
           {running ? "Reattach" : "Resume"}

@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { ANSWERABLE, answerPrompt, isNotAsking } from "@/lib/api";
 import { dropPrompt } from "@/hooks/use-live";
-import { CAN_ACT } from "@/lib/config";
+import { canAct } from "@/lib/config";
 import { Button } from "@/components/ui/button";
 import { AllowAllButton } from "@/components/yolo";
 import type { Session } from "@/lib/types";
@@ -21,7 +21,7 @@ export function PromptBar({ session, className, compact }: { session: Session; c
   // terminal can do: Allow would press `1` — the first answer — and Deny
   // would press Esc and throw the question away.
   const question = !!session.asking_question;
-  const answerable = CAN_ACT && ANSWERABLE.has(session.provider) && !question;
+  const answerable = canAct(session) && ANSWERABLE.has(session.provider) && !question;
   const go = async (choice: "allow" | "deny") => {
     setBusy(true);
     try {

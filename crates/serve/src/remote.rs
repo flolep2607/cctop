@@ -13,6 +13,11 @@ use cctop_core::{actions, chat, export};
 use http::Request;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a page waits on a command run over ssh. The same as a forwarded
+/// request to a sibling gets, for the same slow end: a transcript parse.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The sibling whose row a session route names, when it is one — not this
 /// machine's row, and not an ssh host's, which [`remote_json`] reads.
@@ -228,17 +233,10 @@ pub(crate) fn remote_chat(
     args: &[String],
     since: &chat::Since,
 ) {
-    let Some(host) = session
-        .remote
-        .as_ref()
-        .and_then(|r| shared.hosts.get(&r.host))
-    else {
-        return remote_json(shared, stream, request, session, args);
-    };
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let body = match host.run(&argv) {
+    let body = match remote_text(shared, session, &argv) {
         Ok(body) => body,
-        Err(_) => return remote_json(shared, stream, request, session, args),
+        Err(why) => return http::respond_error(stream, Some(request), 502, &why),
     };
     let Ok(mut conversation) = serde_json::from_str::<chat::Conversation>(&body) else {
         return http::respond_json(stream, request, &body);
@@ -302,7 +300,7 @@ pub(crate) fn remote_text(
     // The far side's own words are usually the answer: "command not found",
     // "no session id starts with …", or — for a cctop older than these flags —
     // clap's "unexpected argument".
-    host.run(args)
+    host.run_within(args, REQUEST_TIMEOUT)
         .map_err(|why| format!("{} could not answer: {why}", remote.host))
 }
 
@@ -342,5 +340,37 @@ mod tests {
         assert_eq!(without_token("agent=x&t=secret"), "agent=x");
         assert_eq!(without_token("t"), "");
         assert_eq!(without_token("top=1"), "top=1");
+    }
+
+    /// A host that does not answer is dialled once per request: a second try
+    /// of the same command only doubles the wait and the connection it holds.
+    ///
+    /// The "host" is an ssh option, so ssh runs a proxy command that logs the
+    /// dial and fails, and nothing leaves this machine.
+    #[test]
+    fn a_host_that_fails_is_dialled_once_per_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("dials");
+        let target = format!("-oProxyCommand=echo x >> {}; exit 1", log.display());
+        let host = cctop_core::fleet::Host {
+            target: target.clone(),
+            command: "cctop".into(),
+        };
+        let mut session = crate::tests::session("away");
+        session.remote = Some(cctop_core::session::Remote {
+            host: target.clone(),
+            ..Default::default()
+        });
+        let mut shared = crate::tests::shared("full", "view");
+        shared.hosts.insert(target, host);
+        *shared.latest.lock().unwrap() = Arc::new(crate::Snapshot {
+            version: 1,
+            doc: crate::Doc::ready("[]".into(), Vec::new()),
+            sessions: vec![session],
+            host_errors: Vec::new(),
+        });
+        let raw = crate::tests::response_of(&shared, "GET", "/api/chat/away?t=full", "");
+        assert!(raw.starts_with("HTTP/1.1 502"), "{raw}");
+        assert_eq!(std::fs::read_to_string(&log).expect("dialled"), "x\n");
     }
 }

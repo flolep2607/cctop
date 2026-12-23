@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { getJson } from "@/lib/api";
+import { oneAtATime } from "@/lib/one-at-a-time";
 import type { Chat, Turn } from "@/lib/types";
 import { ChatSignal } from "./chat-signal";
 
@@ -38,7 +39,7 @@ export function useChat(id: string, running: boolean, agent?: string) {
   // update visibly sits in a callback that runs once the read lands: the
   // effects below call this on mount, and React's lint takes a setState in an
   // async function's own body for one made synchronously in the effect.
-  const refresh = useCallback(() => {
+  const read = useCallback(() => {
     const newest = held.current.length ? held.current[held.current.length - 1].seq : null;
     const narrow = stamp.current !== null && newest !== null;
     const scope = agent ? { agent } : {};
@@ -52,6 +53,13 @@ export function useChat(id: string, running: boolean, agent?: string) {
       })
       .catch((e) => setError(String((e as Error).message || e)));
   }, [id, agent, merge]);
+  // One read out at a time: a machine slow to answer must not be asked again
+  // on every mark and tick, each holding one of the server's connections.
+  const gate = useRef<{ read: typeof read; go: typeof read } | null>(null);
+  const refresh = useCallback(() => {
+    if (gate.current?.read !== read) gate.current = { read, go: oneAtATime(read) };
+    return gate.current.go();
+  }, [read]);
 
   // Turns the transcript holds before everything fetched: the seq of the
   // oldest held turn is exactly the count of what came before it.

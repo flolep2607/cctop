@@ -8,6 +8,7 @@
 use crate::pollers::lock_provider_status;
 use crate::remote::{remote_chat, remote_json, remote_markdown, remote_text};
 use crate::{Access, NO_SUCH_SESSION, Shared, current, http, markdown, search};
+use cctop_core::reach::{Unreached, reach};
 use cctop_core::session::Session;
 use cctop_core::{actions, chat, export, report};
 use http::{Request, json};
@@ -337,12 +338,23 @@ pub(crate) fn api_act(
             .unwrap_or_default()
             .to_string()
     };
+    // A sibling that is offline was not forwarded to ([`peer_of`]). Its reason
+    // is the answer, where the actions below would only say the row is
+    // another machine's and to run a cctop there — which there is.
+    if let Some(remote) = &session.remote
+        && let Err(why @ Unreached::Offline { .. }) =
+            reach(&remote.host, shared.hosts.get(&remote.host))
+    {
+        return http::respond_error(stream, Some(request), 502, &why.to_string());
+    }
     // Also out of shape, and also not about the session it names: an image is
     // filed on this machine and the answer is where. The session id rides along
     // so the route is the same shape as its neighbours — one place that checks
-    // the token, insists on a JSON POST, and refuses a read-only serve.
+    // the token, insists on a JSON POST, and refuses a read-only serve. A row
+    // of another machine's is refused like the rest: a path here is no use to
+    // an agent over there.
     if verb == "image" {
-        return match actions::image(&field("data")) {
+        return match actions::local(session).and_then(|()| actions::image(&field("data"))) {
             Ok(filed) => json(stream, request, &filed),
             Err((status, why)) => http::respond_error(stream, Some(request), status, &why),
         };

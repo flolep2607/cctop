@@ -139,6 +139,7 @@ use api::{
 };
 use cctop_core::actions;
 use cctop_core::fleet;
+use cctop_core::peer::Signature;
 use cctop_core::pricing::Plan;
 use cctop_core::session::Session;
 use cctop_core::tunnel;
@@ -1440,14 +1441,17 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
     // off nothing but a login comes through. Full, because the hub relays
     // the actions of whoever it already let act; never `handed` and never
     // `admin`, so a sibling cannot carry a token away or change who logs in.
-    let from_peer = !tokens_refused
-        && cctop_core::peer::verify(
+    let signature = match tokens_refused {
+        true => Signature::Bad,
+        false => cctop_core::peer::verify(
             &shared.peer_secret,
             request.header("authorization"),
             &request.method,
             &request.path,
             cctop_core::peer::now(),
-        );
+        ),
+    };
+    let from_peer = signature == Signature::Good;
     let peer = from_peer.then_some(Access::Full);
     // Who may change who logs in: the full token, or the owner's own login.
     // A full invite is not enough — it may act on sessions, not hand out
@@ -1467,6 +1471,16 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
             "request",
             serde_json::json!({"method": request.method, "path": request.path, "access": "denied"}),
         );
+        // Still refused, but the sibling holds the right token: sending its
+        // owner after a link would send them the wrong way.
+        if let Signature::Skewed(off) = signature {
+            return http::respond_error(
+                stream,
+                Some(&request),
+                401,
+                &format!("this machine's clock and yours differ by {off} s — set the wrong one"),
+            );
+        }
         return http::respond_error(
             stream,
             Some(&request),
@@ -1607,7 +1621,7 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
             "",
             None,
         ),
-        "/api/config" => config_route(shared, stream, &request, access, handed),
+        "/api/config" => config_route(shared, stream, &request, access, handed, from_peer),
         "/api/sessions" => {
             // Tagged, because a page whose event stream is not getting through
             // — a quick tunnel, which does not carry SSE — polls this instead,
@@ -1978,18 +1992,15 @@ fn launch_offer(sessions: &[Session], agents: &[String]) -> serde_json::Value {
 
 /// The table document with this machine's own rows only.
 fn own_rows(snapshot: &Snapshot, store: &cctop_core::cache::Store) -> String {
-    let remote: std::collections::HashSet<&str> = snapshot
-        .sessions
-        .iter()
-        .filter(|s| s.remote.is_some())
-        .map(|s| s.session_id.as_str())
-        .collect();
+    // By each row's own machine and not by its id, which another machine's row
+    // may share: `rows` is `sessions`, rendered one for one.
     let rows: Vec<&str> = snapshot
         .built(store)
         .rows
         .iter()
-        .filter(|(id, _)| !remote.contains(id.as_str()))
-        .map(|(_, row)| row.as_str())
+        .zip(&snapshot.sessions)
+        .filter(|(_, s)| s.remote.is_none())
+        .map(|((_, row), _)| row.as_str())
         .collect();
     format!("[{}]", rows.join(","))
 }
@@ -2227,6 +2238,7 @@ fn config_route(
     request: &Request,
     access: Access,
     handed: Option<Access>,
+    from_peer: bool,
 ) {
     let credential = match handed {
         Some(Access::Full) => shared.token.as_str(),
@@ -2234,17 +2246,32 @@ fn config_route(
         None => "",
     };
     let actions = access == Access::Full && shared.actions;
-    http::respond_json(stream, request, &app_config(credential, actions));
+    // The names of machines only this one reads, so only for a page that could
+    // act on their rows, and never for a hub relaying to a page of its own.
+    let ssh_hosts: Vec<&str> = match actions && !from_peer {
+        true => shared.hosts.keys().map(String::as_str).collect(),
+        false => Vec::new(),
+    };
+    http::respond_json(
+        stream,
+        request,
+        &app_config(credential, actions, &ssh_hosts),
+    );
 }
 
 /// The config [`config_route`] answers with, as JSON.
-fn app_config(credential: &str, actions: bool) -> String {
+///
+/// `ssh_hosts` are the `--host` machines, whose rows can be read and not acted
+/// on (see [`fleet`]). Here rather than on each row, because the rows are the
+/// `--json` document and how this run reached a machine is not in it.
+fn app_config(credential: &str, actions: bool, ssh_hosts: &[&str]) -> String {
     let home = dirs::home_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     serde_json::json!({
         "token": credential,
         "actions": actions,
+        "sshHosts": ssh_hosts,
         "home": home,
         "version": cctop_core::update::current_version(),
     })
@@ -3973,12 +4000,20 @@ mod tests {
 
         for refused in [
             signed("GET", "/api/sessions", "eyJhIjoi-another-token", now),
-            signed("GET", "/api/sessions", SIBLING_SECRET, now - 600),
             signed("GET", "/api/config", SIBLING_SECRET, now),
         ] {
             let raw = response_of(&b, "GET", "/api/sessions", &refused);
             assert!(raw.starts_with("HTTP/1.1 403"), "{refused}: {raw}");
         }
+        // The right token and a wrong clock is refused too, and says which.
+        let raw = response_of(
+            &b,
+            "GET",
+            "/api/sessions",
+            &signed("GET", "/api/sessions", SIBLING_SECRET, now - 600),
+        );
+        assert!(raw.starts_with("HTTP/1.1 401"), "{raw}");
+        assert!(raw.contains("clock") && !raw.contains("own-row"), "{raw}");
         // Not on the account's tunnel: no secret, no signature gets in.
         let raw = response_of(&shared("full", "view"), "GET", "/api/sessions", &ok);
         assert!(raw.starts_with("HTTP/1.1 403"), "{raw}");
@@ -4057,15 +4092,15 @@ mod tests {
             assert!(raw.starts_with("HTTP/1.1 413"), "{target}: {raw}");
         }
         // A hub never carries one on, whoever asks it to.
-        cctop_core::peer::set_known(vec![Arc::new(cctop_core::peer::Peer::fixed(
-            "box",
+        cctop_core::peer::add_known(Arc::new(cctop_core::peer::Peer::fixed(
+            "move-box",
             "http://127.0.0.1:9",
             SIBLING_SECRET,
-        ))]);
+        )));
         let relayed = response_of(
             &shared("full", "view"),
             "GET",
-            "/api/peer/box/api/move/hello?t=full",
+            "/api/peer/move-box/api/move/hello?t=full",
             "",
         );
         assert!(relayed.starts_with("HTTP/1.1 404"), "{relayed}");
@@ -4115,6 +4150,90 @@ mod tests {
         assert!(!gone.contains("HTTP"), "{gone}");
     }
 
+    /// A row whose machine cannot be acted on from here says why: an offline
+    /// sibling its own reason, an ssh host that it is another machine — for an
+    /// image too, whose path would mean nothing over there. The page is told
+    /// which hosts those are, and a link that cannot act is not.
+    #[test]
+    fn an_action_on_another_machines_row_is_refused_with_its_reason() {
+        cctop_core::peer::add_known(Arc::new(
+            cctop_core::peer::Peer::fixed("act-asleep", "http://127.0.0.1:9", SIBLING_SECRET)
+                .failing("no connector"),
+        ));
+        let mut hub = shared("full", "view");
+        let ssh = fleet::Host::parse("act-ssh").expect("a host");
+        hub.hosts.insert("act-ssh".into(), ssh);
+        let away = |id: &str, host: &str| {
+            let mut s = session(id);
+            s.remote = Some(cctop_core::session::Remote {
+                host: host.into(),
+                ..Default::default()
+            });
+            s
+        };
+        *hub.latest.lock().unwrap() = Arc::new(Snapshot {
+            version: 1,
+            doc: Doc::ready("[]".into(), Vec::new()),
+            sessions: vec![away("asleep-row", "act-asleep"), away("ssh-row", "act-ssh")],
+            host_errors: Vec::new(),
+        });
+        let asleep = post_json(&hub, "/api/act/send/asleep-row", "full", r#"{"text":"hi"}"#);
+        assert!(asleep.starts_with("HTTP/1.1 502"), "{asleep}");
+        assert!(asleep.contains("no connector"), "{asleep}");
+        for verb in ["send", "image"] {
+            let raw = post_json(
+                &hub,
+                &format!("/api/act/{verb}/ssh-row"),
+                "full",
+                r#"{"text":"hi","data":"data:image/png;base64,iVBORw0KGgo="}"#,
+            );
+            assert!(raw.starts_with("HTTP/1.1 409"), "{verb}: {raw}");
+        }
+
+        let hosts = |target: &str| config_with(&hub, target, "").1["sshHosts"].clone();
+        assert_eq!(hosts("/api/config?t=full"), serde_json::json!(["act-ssh"]));
+        assert_eq!(hosts("/api/config?t=view"), serde_json::json!([]));
+    }
+
+    /// One machine's rows under two names are counted once, and this
+    /// machine's own are still what a sibling is given.
+    #[test]
+    fn a_session_reported_twice_is_published_once() {
+        let b = sibling();
+        let copy = |id: &str, host: &str| {
+            let mut s = session(id);
+            s.remote = Some(cctop_core::session::Remote {
+                host: host.into(),
+                ..Default::default()
+            });
+            s
+        };
+        let remotes = Mutex::new(Remotes::default());
+        for host in ["alias-a", "alias-b"] {
+            let rows = vec![copy("own-row", host), copy("read-row", host)];
+            remember(&remotes, host, fleet::Snapshot::Rows(rows));
+        }
+        let own = [session("own-row")];
+        publish(&b, &remotes, &own, Plan::Retail, None, &mut 1, None);
+        let snapshot = current(&b);
+        assert_eq!(snapshot.sessions.len(), 2);
+        let mine: Vec<serde_json::Value> =
+            serde_json::from_str(&own_rows(&snapshot, &b.store)).expect("rows");
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0]["session_id"], "own-row");
+
+        // The name that stops answering gives way to the one that still does.
+        let host_of_read_row = || {
+            let rows = &current(&b).sessions;
+            let row = rows.iter().find(|s| s.session_id == "read-row");
+            row.and_then(|s| s.remote.as_ref()).map(|r| r.host.clone())
+        };
+        assert_eq!(host_of_read_row().as_deref(), Some("alias-a"));
+        remember(&remotes, "alias-a", fleet::Snapshot::Failed("down".into()));
+        publish(&b, &remotes, &own, Plan::Retail, None, &mut 2, None);
+        assert_eq!(host_of_read_row().as_deref(), Some("alias-b"));
+    }
+
     /// The hub relays a sibling's API for its own page: a read for any link,
     /// an action only for one that may act here, and never with the page's
     /// token on the way out.
@@ -4133,11 +4252,11 @@ mod tests {
                 }
             });
         }
-        cctop_core::peer::set_known(vec![Arc::new(cctop_core::peer::Peer::fixed(
+        cctop_core::peer::add_known(Arc::new(cctop_core::peer::Peer::fixed(
             "box",
             &format!("http://127.0.0.1:{port}"),
             SIBLING_SECRET,
-        ))]);
+        )));
 
         let hub = shared("full", "view");
         let read = response_of(&hub, "GET", "/api/peer/box/api/sessions?t=view", "");
@@ -4185,7 +4304,8 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&body).expect("json")
         };
         let full = agents("full");
-        assert_eq!(full["machines"][0]["name"], "box", "{full}");
+        let machines = full["machines"].as_array().expect("machines");
+        assert!(machines.iter().any(|m| m["name"] == "box"), "{full}");
         assert!(full["options"].is_object(), "{full}");
         let view = agents("view");
         assert!(

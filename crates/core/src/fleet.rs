@@ -56,6 +56,8 @@ pub const POLL: Duration = Duration::from_secs(15);
 /// ponytail: neither bounds a remote cctop that *is* answering but is slow —
 /// a first run over a corpus of thousands of transcripts can take a while, and
 /// killing it would mean that machine never produced a first snapshot at all.
+/// That is the poll's reasoning only: a browser's request is bounded, by
+/// [`Host::run_within`].
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const ALIVE_INTERVAL_SECS: u64 = 5;
 const ALIVE_RETRIES: u64 = 2;
@@ -158,6 +160,8 @@ impl Host {
         let mut argv: Vec<String> = [
             "ssh",
             "-T",
+            // The table is megabytes of JSON a poll, and compresses sevenfold.
+            "-C",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -231,12 +235,30 @@ impl Host {
     /// has it. Both are the same `ssh target -- command …` with the same
     /// options — the flag differs, the transport does not.
     pub fn run(&self, args: &[&str]) -> Result<String, String> {
-        let argv = self.ssh_argv(args);
-        let out = Command::new(&argv[0])
-            .args(&argv[1..])
+        let out = self
+            .ssh(args)
             .output()
             .map_err(|e| format!("could not run ssh: {e}"))?;
+        self.answer(out)
+    }
 
+    /// [`Host::run`], given up on after `timeout` — for an answer somebody is
+    /// waiting on. A server's request holds one of its few connections until
+    /// this returns, and a far cctop that hangs behind a live ssh would hold
+    /// it for good.
+    pub fn run_within(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        self.answer(crate::ssh_master::output_within(self.ssh(args), timeout)?)
+    }
+
+    fn ssh(&self, args: &[&str]) -> Command {
+        let argv = self.ssh_argv(args);
+        let mut ssh = Command::new(&argv[0]);
+        ssh.args(&argv[1..]);
+        ssh
+    }
+
+    /// What a finished run says: its stdout, or why there is none.
+    fn answer(&self, out: std::process::Output) -> Result<String, String> {
         if !out.status.success() {
             // ssh's own diagnostics are on stderr and are almost always the
             // actual answer ("Permission denied", "command not found"), so they
@@ -454,6 +476,55 @@ impl Handshake {
             }
         }
     }
+}
+
+/// Leave one row for a session two machines reported.
+///
+/// It happens when one machine is reached under two names — an ssh alias and
+/// its Cloudflare sibling — and when two hold the same transcript, as synced
+/// homes do. Counted twice it doubles the totals, and a page that tells rows
+/// apart by id shows one of them in both places.
+///
+/// A row from a machine that still answers is kept first: the rows of one that
+/// does not are only its last good ones, and nothing can be read or done
+/// through it. Then the running one, since the others are copies nothing
+/// writes to; then this machine's own, a sibling's over an ssh host's, because
+/// it can be acted on, and the newest. `down` and `is_ssh` say which a host is.
+///
+/// Two rows of this machine's are never touched: the loader decided on those.
+/// Nor is a [`process_only`](Session::process_only) row, whose id is a pid and
+/// so names a different agent on every machine.
+pub fn dedupe(rows: &mut Vec<Session>, down: impl Fn(&str) -> bool, is_ssh: impl Fn(&str) -> bool) {
+    let mut best: HashMap<(Provider, &str), &Session> = HashMap::new();
+    let rank = |s: &Session| {
+        let on = |test: &dyn Fn(&str) -> bool| s.remote.as_ref().is_some_and(|r| test(&r.host));
+        (!on(&down), s.is_running(), s.remote.is_none(), !on(&is_ssh))
+    };
+    let host = |s: &Session| s.remote.as_ref().map(|r| r.host.clone());
+    for s in rows.iter().filter(|s| !s.process_only()) {
+        best.entry((s.provider, s.session_id.as_str()))
+            .and_modify(|held| {
+                // The host last, so equals do not swap places with the order
+                // the machines happened to be read in.
+                let newer = (rank(s), &s.last_active, host(held))
+                    > (rank(held), &held.last_active, host(s));
+                if newer {
+                    *held = s;
+                }
+            })
+            .or_insert(s);
+    }
+    let keep: Vec<bool> = rows
+        .iter()
+        .map(|s| {
+            best.get(&(s.provider, s.session_id.as_str()))
+                .is_none_or(|held| {
+                    std::ptr::eq(*held, s) || (s.remote.is_none() && held.remote.is_none())
+                })
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// Turn one host's `--json` output into rows.
@@ -741,6 +812,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_session_two_machines_report_is_one_row() {
+        let row = |id: &str, host: Option<&str>, running: bool, at: &str| {
+            let mut s = Session::new(Provider::Claude, id.into());
+            s.inferred_running = running;
+            s.last_active = at.into();
+            s.remote = host.map(|host| Remote {
+                host: host.into(),
+                ..Default::default()
+            });
+            s
+        };
+        let left = |mut rows: Vec<Session>| -> Vec<Option<String>> {
+            dedupe(
+                &mut rows,
+                |host| host.ends_with("down"),
+                |host| host.starts_with("ssh"),
+            );
+            rows.into_iter().map(|s| s.remote.map(|r| r.host)).collect()
+        };
+        let some = |host: &str| Some(host.to_string());
+        // This machine's own over a copy of it.
+        let own = row("a", None, false, "1");
+        assert_eq!(left(vec![row("a", Some("box"), false, "2"), own]), [None]);
+        // But not a stopped copy here over the one that is running there.
+        let copy = row("a", None, false, "2");
+        assert_eq!(
+            left(vec![copy, row("a", Some("box"), true, "1")]),
+            [some("box")]
+        );
+        // The sibling can be acted on, the ssh host only read.
+        assert_eq!(
+            left(vec![
+                row("a", Some("ssh-box"), true, "2"),
+                row("a", Some("box"), true, "1"),
+            ]),
+            [some("box")]
+        );
+        // A machine that stopped answering loses to one that still does, and
+        // to a stopped copy here, whatever its last rows said.
+        let gone = row("a", Some("box-down"), true, "2");
+        assert_eq!(
+            left(vec![gone.clone(), row("a", Some("ssh-box"), false, "1")]),
+            [some("ssh-box")]
+        );
+        assert_eq!(left(vec![gone, row("a", None, false, "1")]), [None]);
+        // A pid is not a session: the same one on two machines is two agents.
+        assert_eq!(
+            left(vec![
+                row("_pid_42", Some("box"), true, "1"),
+                row("_pid_42", Some("ssh-box"), true, "1"),
+            ]),
+            [some("box"), some("ssh-box")]
+        );
+        // Equals settle the same way whichever came first.
+        let (x, y) = (
+            row("a", Some("ssh-x"), true, "1"),
+            row("a", Some("ssh-y"), true, "1"),
+        );
+        assert_eq!(left(vec![x.clone(), y.clone()]), [some("ssh-x")]);
+        assert_eq!(left(vec![y, x]), [some("ssh-x")]);
+        // Different sessions, and two rows of this machine's, are left alone.
+        assert_eq!(
+            left(vec![
+                row("a", None, true, "1"),
+                row("a", None, false, "1"),
+                row("b", Some("box"), true, "1"),
+            ]),
+            [None, None, some("box")]
+        );
+    }
+
     /// A far side in Auckland and one in UTC, ten minutes apart: compared as
     /// written, `+13:00` would sort a day out of place.
     #[test]
@@ -961,6 +1104,7 @@ mod tests {
         let argv = host.ssh_argv(&["--update"]);
         assert_eq!(argv[0], "ssh");
         assert!(argv.contains(&"-T".to_string()), "no pty: {argv:?}");
+        assert!(argv.contains(&"-C".to_string()), "compressed: {argv:?}");
         assert!(argv.contains(&"BatchMode=yes".to_string()));
         assert_eq!(
             &argv[argv.len() - 4..],

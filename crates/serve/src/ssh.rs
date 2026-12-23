@@ -51,6 +51,9 @@ const PATH_MAX: usize = 4096;
 /// in the server.
 type Connect = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
+/// Whether the master a connect took is still there to ride.
+type Alive = dyn Fn(&str) -> bool + Send + Sync;
+
 /// The hosts on offer: `ssh_config::hosts` in the server.
 type Hosts = dyn Fn() -> Vec<ssh_config::Host> + Send + Sync;
 
@@ -58,6 +61,7 @@ type Hosts = dyn Fn() -> Vec<ssh_config::Host> + Send + Sync;
 pub struct Reach {
     runner: Arc<dyn Runner>,
     connect: Box<Connect>,
+    alive: Box<Alive>,
     hosts: Box<Hosts>,
     known: Mutex<HashMap<String, Arc<Mutex<HostState>>>>,
 }
@@ -92,6 +96,9 @@ impl Reach {
         Reach {
             runner: Arc::new(ssh_master::Ssh),
             connect: Box::new(|host| ssh_master::connect(host).map(|_| ())),
+            // The socket's file, not `ssh -O check`: this is asked on every
+            // completion, and a master takes its socket with it when it goes.
+            alive: Box::new(|host| ssh_master::socket_for(host).is_some_and(|s| s.exists())),
             hosts: Box::new(ssh_config::hosts),
             known: Mutex::default(),
         }
@@ -108,6 +115,7 @@ impl Reach {
         Reach {
             runner,
             connect,
+            alive: Box::new(|_| true),
             hosts: Box::new(move || hosts.clone()),
             known: Mutex::default(),
         }
@@ -136,14 +144,16 @@ impl Reach {
 
     /// The host's home once commands run there, or why they do not.
     ///
-    /// Connects when it has not yet, under the host's own lock so two requests
+    /// Connects when it has not yet, or when the master has gone since — ten
+    /// idle minutes or a laptop's sleep ends one, and every command after that
+    /// would log in on its own. Under the host's own lock so two requests
     /// for one host start one master. Blocks for up to the connect deadline;
     /// each request has a thread of its own.
     fn home(&self, host: &str) -> Result<String, String> {
         let state = self.state(host);
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         match &state.conn {
-            Some(Conn::Ready { home }) => return Ok(home.clone()),
+            Some(Conn::Ready { home }) if (self.alive)(host) => return Ok(home.clone()),
             Some(Conn::Offline { why, at }) if at.elapsed() < OFFLINE_KEPT => {
                 return Err(why.clone());
             }
@@ -409,6 +419,17 @@ mod tests {
         assert_eq!(*connects.lock().expect("count"), 1);
         assert!(offline("needs a password or key prompt".into()).prompt);
         assert!(!offline("unknown host".into()).prompt);
+    }
+
+    #[test]
+    fn a_master_that_has_gone_is_connected_again() {
+        let (_keep, mut reach, connects) = local_host(true);
+        reach.home("devbox").expect("connects");
+        reach.home("devbox").expect("rides the same one");
+        assert_eq!(*connects.lock().expect("count"), 1);
+        reach.alive = Box::new(|_| false);
+        reach.home("devbox").expect("connects again");
+        assert_eq!(*connects.lock().expect("count"), 2);
     }
 
     #[test]

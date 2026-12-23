@@ -66,6 +66,7 @@ impl App {
                 s
             }));
         }
+        self.dedupe();
         self.stats = cctop_core::loader::compute_stats(&self.sessions);
         self.refilter();
     }
@@ -83,7 +84,20 @@ impl App {
         if !self.remotes.is_empty() {
             self.sessions
                 .extend(old.into_iter().filter(|s| s.remote.is_some()));
+            self.dedupe();
         }
+    }
+
+    /// Leave one row for a session another machine reports too. After every
+    /// merge and not only when a snapshot lands: the worker hands this
+    /// machine's rows back each time, the dropped ones included.
+    fn dedupe(&mut self) {
+        let (down, ssh) = (&self.remote_errors, &self.remote_hosts);
+        cctop_core::fleet::dedupe(
+            &mut self.sessions,
+            |host| down.contains_key(host),
+            |host| ssh.iter().any(|h| h.target == host),
+        );
     }
 
     /// Take the worker's totals, unless remote rows mean they are not the whole
@@ -91,7 +105,10 @@ impl App {
     pub(super) fn adopt_stats(&mut self, stats: Stats) {
         self.stats = match self.remotes.is_empty() {
             true => stats,
-            false => cctop_core::loader::compute_stats(&self.sessions),
+            false => {
+                self.dedupe();
+                cctop_core::loader::compute_stats(&self.sessions)
+            }
         };
     }
 
@@ -551,6 +568,31 @@ mod tests {
         app.remote_errors
             .insert("box".into(), "Permission denied".into());
         assert_eq!(app.remote_presence(), [("box".to_string(), false)]);
+    }
+
+    /// The session this machine and another both report is one row, and
+    /// stays one when a walk hands this machine's copy back.
+    #[test]
+    fn a_session_reported_by_two_machines_is_counted_once() {
+        let mut app = test_app();
+        app.sessions = vec![session("same", false, "/here")];
+        let mut away = session("same", true, "/here");
+        away.remote = Some(cctop_core::session::Remote {
+            host: "box".into(),
+            ..Default::default()
+        });
+        app.remotes.insert("box".into(), vec![away]);
+        app.merge_remotes();
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].remote.is_some(), "the running one");
+        app.adopt_local(vec![session("same", false, "/here")]);
+        assert_eq!(app.sessions.len(), 1);
+
+        // Once that machine stops answering, the copy here is the one to read.
+        app.remote_errors.insert("box".into(), "offline".into());
+        app.adopt_local(vec![session("same", false, "/here")]);
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].remote.is_none(), "the readable one");
     }
 
     /// A machine on the account that names a cctop and cannot be read is a

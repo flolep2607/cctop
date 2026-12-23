@@ -66,6 +66,9 @@ pub const SKEW_SECS: u64 = 60;
 /// slow end this is sized for.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most one answer may hold, on the wire and once unpacked.
+const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// How often the account's tunnels are listed again. Machines join and leave
 /// on a scale of days; a sibling's tunnel going up or down is read off the
 /// same listing, so this also bounds how stale an offline dot can be.
@@ -97,37 +100,58 @@ pub fn sign(secret: &str, ts: u64, method: &str, path: &str) -> String {
     format!("{SCHEME} {ts}.{hex}")
 }
 
+/// What [`verify`] makes of a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signature {
+    /// Made by whoever holds the secret, within [`SKEW_SECS`]. The only one
+    /// that lets anything in.
+    Good,
+    /// Made with the secret, but this many seconds from the receiver's clock.
+    /// Refused like a bad one; told apart so the refusal can name the clocks
+    /// rather than a token that is right.
+    Skewed(u64),
+    Bad,
+}
+
 /// Whether `header` is a signature of `method` and `path` by whoever holds
 /// `secret`, made within [`SKEW_SECS`] of `now`. An empty secret — a serve not
 /// on the account's tunnel — accepts nothing.
-pub fn verify(secret: &str, header: &str, method: &str, path: &str, now: u64) -> bool {
+pub fn verify(secret: &str, header: &str, method: &str, path: &str, now: u64) -> Signature {
     if secret.is_empty() {
-        return false;
+        return Signature::Bad;
     }
     let Some((ts, mac)) = header
         .strip_prefix(SCHEME)
         .and_then(|rest| rest.strip_prefix(' '))
         .and_then(|rest| rest.trim().split_once('.'))
     else {
-        return false;
+        return Signature::Bad;
     };
     let Ok(ts) = ts.parse::<u64>() else {
-        return false;
+        return Signature::Bad;
     };
-    if now.abs_diff(ts) > SKEW_SECS || mac.len() != 64 {
-        return false;
+    if mac.len() != 64 {
+        return Signature::Bad;
     }
     let Some(mac) = (0..mac.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(mac.get(i..i + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()
     else {
-        return false;
+        return Signature::Bad;
     };
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     // `verify` compares in constant time, so the tag cannot be guessed a byte
     // at a time from how long a refusal took.
-    ring::hmac::verify(&key, format!("{ts}{method}{path}").as_bytes(), &mac).is_ok()
+    if ring::hmac::verify(&key, format!("{ts}{method}{path}").as_bytes(), &mac).is_err() {
+        return Signature::Bad;
+    }
+    // Only once the tag has checked out, so a stranger learns nothing of this
+    // machine's clock.
+    match now.abs_diff(ts) {
+        0..=SKEW_SECS => Signature::Good,
+        off => Signature::Skewed(off),
+    }
 }
 
 /// Seconds since the epoch, the clock a signature is stamped with.
@@ -243,8 +267,10 @@ impl Peer {
 
     /// Send one request, signed, and return what came back — any status.
     ///
-    /// A 401 or 403 with a token that was cached is retried once with a fresh
-    /// one: that is what a rotated tunnel token looks like from here.
+    /// A 403 with a token that was cached is retried once with a fresh one:
+    /// that is what a rotated tunnel token looks like from here. Not a 401,
+    /// which is a sibling saying the token is right and the clocks are not
+    /// ([`Signature::Skewed`]) — a fresh token would be refused the same way.
     pub fn send(
         &self,
         method: &str,
@@ -254,7 +280,7 @@ impl Peer {
     ) -> Result<Answer, String> {
         let cached = self.token.lock().is_ok_and(|t| t.is_some());
         let answer = self.attempt(&self.secret(false)?, method, path, query, body)?;
-        if cached && matches!(answer.status, 401 | 403) && self.can_refetch() {
+        if cached && answer.status == 403 && self.can_refetch() {
             return self.attempt(&self.secret(true)?, method, path, query, body);
         }
         Ok(answer)
@@ -273,13 +299,17 @@ impl Peer {
         body: Option<&[u8]>,
     ) -> Result<Answer, String> {
         static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-            ureq::Agent::config_builder()
+            let config = ureq::Agent::config_builder()
                 .timeout_global(Some(HTTP_TIMEOUT))
                 // Every status is an answer to pass on: the page shows the
                 // sibling's own refusal, not a transport error about it.
                 .http_status_as_error(false)
-                .build()
-                .into()
+                .build();
+            ureq::Agent::with_parts(
+                config,
+                ureq::unversioned::transport::DefaultConnector::default(),
+                Remembering::default(),
+            )
         });
         let url = match query {
             "" => format!("{}{}", self.url, encode_path(path)),
@@ -307,12 +337,20 @@ impl Peer {
             .get(VERSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(fleet::parse_version);
-        let body = response
+        // ureq's own limit counts the bytes before they are unpacked, so a few
+        // compressed megabytes could still fill this machine's memory.
+        let mut body = Vec::new();
+        response
             .body_mut()
             .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_vec()
+            .limit(ANSWER_LIMIT)
+            .reader()
+            .take(ANSWER_LIMIT + 1)
+            .read_to_end(&mut body)
             .map_err(|e| format!("{} stopped answering midway ({e})", self.url))?;
+        if body.len() as u64 > ANSWER_LIMIT {
+            return Err(format!("{} answered with too much to read", self.url));
+        }
         Ok(Answer {
             status,
             content_type,
@@ -563,8 +601,6 @@ fn connect_tcp(address: &str) -> std::io::Result<TcpStream> {
 /// back. There are as many entries as there are siblings, which is a handful.
 fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs;
-    static LAST_GOOD: std::sync::LazyLock<Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>>> =
-        std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
     resolve_with(
         address,
         address.to_socket_addrs().map(Iterator::collect),
@@ -572,13 +608,54 @@ fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     )
 }
 
+/// The last good answer for each `host:port`, shared by [`resolve`] and
+/// [`Remembering`].
+static LAST_GOOD: Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>> = Mutex::new(BTreeMap::new());
+
+/// [`resolve`] for the polls and the forwarded requests, which go through ureq:
+/// its own lookup, under its own timeout, with the same fallback.
+///
+/// ureq keeps this trait under `unversioned`, outside its semver promise, so a
+/// ureq update may ask for a change here.
+#[derive(Debug, Default)]
+struct Remembering(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for Remembering {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let looked_up = self.0.resolve(uri, config, timeout);
+        let Some(address) = uri
+            .scheme()
+            .zip(uri.authority())
+            .and_then(|(scheme, authority)| DefaultResolver::host_and_port(scheme, authority))
+        else {
+            return looked_up;
+        };
+        let mut out = self.empty();
+        // What an answer holds; pushing past it panics, and [`resolve`] remembers
+        // a lookup whole.
+        for addr in resolve_with(&address, looked_up.map(|a| a.to_vec()), &LAST_GOOD)?
+            .into_iter()
+            .take(16)
+        {
+            out.push(addr);
+        }
+        Ok(out)
+    }
+}
+
 /// The cache decision behind [`resolve`], with the lookup and the store handed
 /// in so it can be exercised without the system resolver.
-fn resolve_with(
+fn resolve_with<E>(
     address: &str,
-    looked_up: std::io::Result<Vec<std::net::SocketAddr>>,
+    looked_up: Result<Vec<std::net::SocketAddr>, E>,
     cache: &Mutex<BTreeMap<String, Vec<std::net::SocketAddr>>>,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
+) -> Result<Vec<std::net::SocketAddr>, E> {
     match looked_up {
         Ok(addrs) => {
             // An empty answer is not worth remembering, and must not shadow a
@@ -955,7 +1032,8 @@ pub mod fake {
                     if let Some((name, value)) = header.split_once(':')
                         && name.eq_ignore_ascii_case("authorization")
                     {
-                        signed = super::verify(SECRET, value.trim(), "GET", &path, super::now());
+                        signed = super::verify(SECRET, value.trim(), "GET", &path, super::now())
+                            == super::Signature::Good;
                     }
                 }
                 log.lock().unwrap().push(target);
@@ -1031,8 +1109,18 @@ fn discover(
             });
             continue;
         }
+        let known = held.iter().find(
+            |p| matches!(&p.source, Source::Api { tunnel_id, .. } if *tunnel_id == tunnel.id),
+        );
         let hosts = match api.ingress_hostnames(account_id, &tunnel.id) {
             Ok(hosts) => hosts,
+            // One failed call is not a machine leaving: the hostname it had
+            // two minutes ago is all but certainly the one it still has, and
+            // its own poll says so if not.
+            Err(_) if let Some(known) = known => {
+                found.push(Arc::clone(known));
+                continue;
+            }
             Err(why) => {
                 skipped.push(Skipped {
                     name: tunnel.name.clone(),
@@ -1056,10 +1144,11 @@ fn discover(
         // A token already fetched for this tunnel is kept across listings:
         // fetching it again every listing would be a call per sibling per
         // listing for an answer that only changes when someone rotates it.
-        let token = held
-            .iter()
-            .find(|p| matches!(&p.source, Source::Api { tunnel_id, .. } if *tunnel_id == tunnel.id))
-            .and_then(|p| p.token.lock().ok().and_then(|t| t.clone()));
+        // What its last poll said is kept too, or an offline machine would
+        // look well from here until it is polled again.
+        let kept = |slot: fn(&Peer) -> &Mutex<Option<String>>| {
+            Mutex::new(known.and_then(|p| slot(p).lock().ok()?.clone()))
+        };
         found.push(Arc::new(Peer {
             machine: machine.to_string(),
             url: format!("https://{host}"),
@@ -1069,9 +1158,9 @@ fn discover(
                 account_id: account_id.to_string(),
                 tunnel_id: tunnel.id.clone(),
             },
-            token: Mutex::new(token),
-            last_error: Mutex::new(None),
-            version: Mutex::new(None),
+            token: kept(|p| &p.token),
+            last_error: kept(|p| &p.last_error),
+            version: kept(|p| &p.version),
         }));
     }
     Ok((found, skipped))
@@ -1260,7 +1349,7 @@ mod tests {
 
         // A good lookup is remembered.
         assert_eq!(
-            resolve_with("peer:443", Ok(vec![addr]), &cache).unwrap(),
+            resolve_with::<std::io::Error>("peer:443", Ok(vec![addr]), &cache).unwrap(),
             vec![addr]
         );
         // A later failure for the same host reuses it rather than failing.
@@ -1272,7 +1361,7 @@ mod tests {
         assert!(resolve_with("other:443", Err(fail()), &cache).is_err());
         // An empty answer is not cached, so it cannot shadow the good one.
         assert!(
-            resolve_with("peer:443", Ok(vec![]), &cache)
+            resolve_with::<std::io::Error>("peer:443", Ok(vec![]), &cache)
                 .unwrap()
                 .is_empty()
         );
@@ -1282,8 +1371,76 @@ mod tests {
         );
     }
 
+    /// The table is megabytes a poll, so it is asked for compressed: ureq asks
+    /// only when its `gzip` feature is on.
+    #[test]
+    fn a_poll_asks_for_a_compressed_table() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        let _ = Peer::fixed("packed", &url, SECRET).poll();
+        let head = asked.join().unwrap();
+        assert!(head.contains("accept-encoding: gzip"), "{head}");
+    }
+
+    /// A small compressed body that unpacks past the limit is refused rather
+    /// than held.
+    #[test]
+    fn an_answer_is_bounded_once_unpacked() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::copy(&mut std::io::repeat(b' ').take(ANSWER_LIMIT + 1), &mut gz).unwrap();
+        let packed = gz.finish().unwrap();
+        assert!((packed.len() as u64) < ANSWER_LIMIT / 8);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                packed.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            // The reader may hang up once it has seen enough.
+            let _ = stream.write_all(&packed);
+        });
+        let answer = Peer::fixed("bomb", &url, SECRET).send("GET", "/api/sessions", "", None);
+        served.join().unwrap();
+        let why = answer.expect_err("refused");
+        assert!(why.contains("too much"), "{why}");
+    }
+
+    /// The poll goes through ureq, not [`connect_tcp`], and has to survive the
+    /// same hiccup. `.invalid` never resolves, so only the remembered address
+    /// can answer.
+    #[test]
+    fn a_poll_survives_a_failed_lookup() {
+        let (url, _) = fake::sibling(200, "[]");
+        let addr: std::net::SocketAddr = url["http://".len()..].parse().unwrap();
+        let host = format!("cctop-hiccup.invalid:{}", addr.port());
+        let peer = Peer::fixed("hiccup", &format!("http://{host}"), fake::SECRET);
+        assert!(matches!(peer.poll(), Snapshot::Failed(_)));
+        LAST_GOOD.lock().unwrap().insert(host, vec![addr]);
+        assert!(matches!(peer.poll(), Snapshot::Rows(_)));
+    }
+
     #[test]
     fn a_signature_checks_out_only_for_what_it_signed() {
+        let verify = |secret: &str, header: &str, method: &str, path: &str, now| {
+            super::verify(secret, header, method, path, now) == Signature::Good
+        };
         let header = sign(SECRET, 1_000, "GET", "/api/sessions");
         assert!(header.starts_with("cctop-peer 1000."));
         assert!(verify(SECRET, &header, "GET", "/api/sessions", 1_000));
@@ -1363,10 +1520,54 @@ mod tests {
     #[test]
     fn a_signature_is_good_for_a_minute_either_way() {
         let header = sign(SECRET, 1_000, "GET", "/api/sessions");
-        assert!(verify(SECRET, &header, "GET", "/api/sessions", 1_060));
-        assert!(verify(SECRET, &header, "GET", "/api/sessions", 940));
-        assert!(!verify(SECRET, &header, "GET", "/api/sessions", 1_061));
-        assert!(!verify(SECRET, &header, "GET", "/api/sessions", 939));
+        let at = |secret, now| verify(secret, &header, "GET", "/api/sessions", now);
+        assert_eq!(at(SECRET, 1_060), Signature::Good);
+        assert_eq!(at(SECRET, 940), Signature::Good);
+        assert_eq!(at(SECRET, 1_061), Signature::Skewed(61));
+        assert_eq!(at(SECRET, 939), Signature::Skewed(61));
+        // Whoever does not hold the secret is not told about the clock.
+        assert_eq!(at("eyJhIjoi-another", 1_061), Signature::Bad);
+    }
+
+    /// A listing in which Cloudflare fails to say one tunnel's hostname keeps
+    /// the machine as it was, and one that succeeds does not forget what the
+    /// last poll said of it.
+    #[test]
+    fn a_failed_ingress_read_keeps_a_sibling_already_known() {
+        use crate::cloudflare::fake::{api as fake_api, ok};
+        use serde_json::json;
+        let listed = || ok(json!([{"id": "t-box", "name": "cctop-box", "status": "healthy"}]));
+        let (good, _seen) = fake_api(move |_method, path, _body| match path {
+            p if p.ends_with("/configurations") => {
+                ok(json!({"config": {"ingress": [{"hostname": "cctop-box.example.test"}]}}))
+            }
+            _ => listed(),
+        });
+        let (flaky, _seen) = fake_api(move |_method, path, _body| match path {
+            p if p.ends_with("/configurations") => (
+                502,
+                json!({"success": false, "errors": [{"code": 1, "message": "try again"}]}),
+            ),
+            _ => listed(),
+        });
+        let list = |base: &str, held: &[Arc<Peer>]| {
+            let api = Arc::new(Api::fake(base, "made-up-api-token"));
+            discover(&api, "acct1", None, held).expect("lists")
+        };
+        let (first, _) = list(&good, &[]);
+        *first[0].last_error.lock().unwrap() = Some("asleep".into());
+        *first[0].version.lock().unwrap() = Some("0.42.0".into());
+
+        let (kept, skipped) = list(&flaky, &first);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(kept[0].url, "https://cctop-box.example.test");
+
+        let (again, _) = list(&good, &kept);
+        assert_eq!(
+            again[0].last_error.lock().unwrap().as_deref(),
+            Some("asleep")
+        );
+        assert_eq!(again[0].version().as_deref(), Some("0.42.0"));
     }
 
     #[test]

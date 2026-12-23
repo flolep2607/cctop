@@ -3,7 +3,7 @@ import { SendHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { act } from "@/lib/api";
-import { CAN_ACT } from "@/lib/config";
+import { CAN_ACT, canAct } from "@/lib/config";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PromptBar } from "@/components/prompt-bar";
@@ -19,6 +19,12 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
     return (
       <div className="text-muted-foreground shrink-0 border-t px-4 py-2.5 text-xs">
         View-only link — replies, Allow/Deny and resume need the “serving on” link <code>cctop serve</code> printed first.
+      </div>
+    );
+  if (!canAct(live))
+    return (
+      <div className="text-muted-foreground shrink-0 border-t px-4 py-2.5 text-xs">
+        This session is on {live?.host}, which cctop only reads over ssh — reply to it or resume it there.
       </div>
     );
   const running = !!live?.running;
