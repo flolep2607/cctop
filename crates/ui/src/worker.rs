@@ -654,26 +654,22 @@ pub(super) fn spawn_worker(
                     // refresh, forever.
                     let first_load = !sent_initial_discovery;
                     sent_initial_discovery = true;
-                    let walked = survive(|| {
-                        loader.load_progressive(
-                            plan,
-                            // Only the first table has someone waiting for it.
-                            first_load,
-                            |sessions| {
-                                if first_load {
-                                    let _ = tx.send(Response::Discovered(sessions.to_vec()));
-                                }
-                            },
-                            |session| {
-                                if first_load {
-                                    let _ = tx.send(Response::Annotated(Box::new(session.clone())));
-                                }
-                            },
-                        )
-                    });
-                    let Some(sessions) = walked else {
-                        let _ = tx.send(nothing_moved(&live_rows));
-                        continue;
+                    let walked = if first_load {
+                        // Only the first table has someone waiting for it.
+                        first_walk(&tx, |discovered, annotated| {
+                            loader.load_progressive(plan, true, discovered, annotated)
+                        })
+                    } else {
+                        survive(|| loader.load_progressive(plan, false, |_| {}, |_| {}))
+                            .ok_or_else(|| std::mem::take(&mut live_rows))
+                    };
+                    let sessions = match walked {
+                        Ok(sessions) => sessions,
+                        Err(shown) => {
+                            live_rows = shown;
+                            let _ = tx.send(nothing_moved(&live_rows));
+                            continue;
+                        }
                     };
                     let stats = cctop_core::loader::compute_stats(&sessions);
                     // The light path needs its own copy to carry forward; one clone
@@ -1247,6 +1243,41 @@ fn survive<T>(job: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
 }
 
+/// Run the first `walk`, publishing its rows as they come. If it panics, the
+/// rows already published are the error.
+///
+/// They are on screen by then, so the refreshes after it have to start from
+/// them: from nothing, every running agent would match no transcript and be
+/// added a second time as a bare process.
+fn first_walk(
+    tx: &Sender<Response>,
+    walk: impl FnOnce(&dyn Fn(&[Session]), &(dyn Fn(&Session) + Sync)) -> Vec<Session>,
+) -> Result<Vec<Session>, Vec<Session>> {
+    let shown = std::sync::Mutex::new(Vec::new());
+    let rows = || {
+        shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let walked = survive(|| {
+        walk(
+            &|sessions| {
+                *rows() = sessions.to_vec();
+                let _ = tx.send(Response::Discovered(sessions.to_vec()));
+            },
+            &|session| {
+                if let Some(row) = rows().iter_mut().find(|row: &&mut Session| {
+                    row.provider == session.provider && row.session_id == session.session_id
+                }) {
+                    *row = session.clone();
+                }
+                let _ = tx.send(Response::Annotated(Box::new(session.clone())));
+            },
+        )
+    });
+    walked.ok_or_else(|| std::mem::take(&mut *rows()))
+}
+
 /// The answer to a refresh that failed: the rows are as they were.
 fn nothing_moved(rows: &[Session]) -> Response {
     let stats = cctop_core::loader::compute_stats(rows);
@@ -1329,6 +1360,25 @@ mod tests {
             survive(|| -> u8 { panic!("a parser bug, on purpose") }),
             None
         );
+    }
+
+    /// Regression: the rows a panicking first walk had already shown were
+    /// forgotten here, and the next refresh added each running agent again.
+    #[test]
+    fn a_first_walk_that_panics_keeps_the_rows_it_showed() {
+        let (tx, _rx) = channel();
+        let row = |id: &str| Session::new(Provider::Claude, id.into());
+        let walked = first_walk(&tx, |discovered, annotated| {
+            discovered(&[row("a"), row("b")]);
+            let mut read = row("b");
+            read.label_source = "read".into();
+            annotated(&read);
+            panic!("a parser bug, on purpose")
+        });
+        let kept = walked.unwrap_err();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].session_id, "a");
+        assert_eq!(kept[1].label_source, "read");
     }
 
     /// A send that names an owner never reaches the injector: the pid here is
