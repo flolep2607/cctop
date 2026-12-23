@@ -1126,10 +1126,12 @@ fn event_loop(
             (false, true) => idle_wait.min(effects::frame_for(app.tab)),
             (false, false) => idle_wait,
         };
-        let wait = refresh_every
-            .checked_sub(last_refresh.elapsed())
-            .unwrap_or(Duration::ZERO)
-            .min(idle_wait);
+        let wait = next_wait(
+            refresh_every,
+            last_refresh.elapsed(),
+            refresh_in_flight,
+            idle_wait,
+        );
         // crossterm reads standard input when it is a terminal; anything else
         // and it opened /dev/tty, which there is no descriptor here to watch.
         match stdin_is_tty {
@@ -1213,10 +1215,37 @@ fn event_loop(
     Ok(0)
 }
 
+/// How long the loop may sleep: until the next refresh is due, or `idle`.
+///
+/// A refresh still out is not due however late it is, since no second one is
+/// sent behind it. Counting it as due made this zero, and the drawing thread
+/// spun a whole core against the walk it was waiting for.
+fn next_wait(every: Duration, since: Duration, in_flight: bool, idle: Duration) -> Duration {
+    match in_flight {
+        true => idle,
+        false => every.saturating_sub(since).min(idle),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::terminal_waits;
+    use super::{next_wait, terminal_waits};
     use std::time::{Duration, Instant};
+
+    /// A refresh that outlasts the interval leaves the loop asleep, not
+    /// spinning until it lands.
+    #[test]
+    fn an_overdue_refresh_still_running_is_not_spun_on() {
+        let (every, idle) = (Duration::from_secs(2), Duration::from_millis(200));
+        let late = Duration::from_secs(5);
+        assert_eq!(next_wait(every, late, true, idle), idle);
+        assert_eq!(next_wait(every, late, false, idle), Duration::ZERO);
+        let nearly = Duration::from_millis(1950);
+        assert_eq!(
+            next_wait(every, nearly, false, idle),
+            Duration::from_millis(50)
+        );
+    }
 
     /// A pty whose other end closes reads as gone, at once and with no signal
     /// sent — the closed pane — and one still open is waited on.
