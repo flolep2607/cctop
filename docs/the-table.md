@@ -140,9 +140,10 @@ by a model first), `deny` (Claude Code's `dontAsk`: refuses instead of asking), 
 a red `BYPASS` for one started with
 `--dangerously-skip-permissions`. Read from the transcript, and kept current by
 the session's own hooks when it has them. `─` means the harness does not record
-it — today Claude Code and Devin do. Devin's is its `--permission-mode`, read out
-of the session row in its database, and its `smart` mode reports nothing rather
-than picking the nearest bucket.
+it — today Claude Code, Devin and Mistral Vibe do. Devin's is its
+`--permission-mode`, read out of the session row in its database, and its `smart`
+mode reports nothing rather than picking the nearest bucket. Vibe's is read from
+the last finished turn, with `smart-approve` left blank the same way.
 
 ## `ERR%` and compaction cadence — sessions that are not getting anywhere
 

@@ -21,7 +21,9 @@ const END: &str = "# <<< cctop <<<";
 /// Also the list the new-tab launcher and the handoff picker offer, filtered to
 /// what is on `PATH`. `agy` is the Antigravity CLI's command; an agent cctop
 /// knows no flags for is started bare, local only, which is all it needs.
-pub const AGENTS: &str = "claude codex devin opencode pi agy";
+/// `cursor-agent` is Cursor's own CLI; its successor `grok` is left out until
+/// cctop can read its sessions, since a tab of one would never get a row.
+pub const AGENTS: &str = "claude codex devin opencode pi agy cursor-agent";
 
 /// The managed block, in the bash/zsh syntax both shells share.
 fn block() -> String {

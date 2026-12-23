@@ -537,6 +537,12 @@ fn read_main(session: &Session, before: Option<usize>, limits: Limits) -> Conver
     let read = match session.provider {
         Provider::Claude => claude_line::for_each(path, |item| sink.claude(item)),
         Provider::Codex => codex_line::for_each(path, |item| sink.codex(item)),
+        Provider::Devin if !path.exists() => {
+            return unsupported(
+                "Devin wrote no transcript for this session — its tool calls come from \
+                 Devin's database, which cctop does not read as a conversation",
+            );
+        }
         Provider::Devin => read_devin(path, &mut sink),
         Provider::OpenCode => read_opencode(path, &session.session_id, &mut sink),
         Provider::Cursor => extract::for_each_jsonl(path, |item| sink.cursor(item)),

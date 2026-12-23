@@ -297,9 +297,9 @@ fn mode(provider: Provider) -> RecursiveMode {
 ///
 /// Devin is half the same case. Its `sessions.db` sits in the CLI directory
 /// and churns exactly as Windsurf's does, so that directory is not watched; but
-/// each session also gets its own `transcripts/<id>.json`, and a session is only
-/// listed once that file exists, so its creation is the event that matters and
-/// `transcripts/` alone is watched for it.
+/// a session normally gets its own `transcripts/<id>.json`, whose creation is an
+/// event worth having, so `transcripts/` alone is watched for it. A session with
+/// no transcript is found by the fingerprint, which reads the database's writes.
 fn provider_roots(provider: Provider) -> Vec<PathBuf> {
     use crate::config;
     match provider {

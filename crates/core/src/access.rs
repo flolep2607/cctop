@@ -25,8 +25,8 @@
 //! the harness rejected. So this is deliberately phrased as "these are the files
 //! that apply to a session in this directory", which is checkable, rather than
 //! "this is what the agent has loaded", which is not. Where a harness keeps a
-//! setting somewhere cctop cannot read — Windsurf's global rules live in the
-//! editor's own settings UI — the entry says so instead of reporting nothing.
+//! setting somewhere cctop cannot read — Cursor's User Rules live in the app's
+//! own settings — the entry says so instead of reporting nothing.
 
 use crate::hook::{self, Health, Scope};
 use crate::pricing::Provider;
@@ -44,6 +44,9 @@ const MAX_FILE_CHARS: usize = 8 * 1024;
 
 /// The most skills listed.
 const MAX_SKILLS: usize = 60;
+
+/// The most rule files listed out of a directory that nests them.
+const MAX_RULES: usize = 60;
 
 /// The most distinct tools reported as used.
 const MAX_TOOLS: usize = 30;
@@ -318,7 +321,7 @@ fn layout(session: &Session, root: &Path) -> Layout {
         // ponytail: the project's own `.agents/` only. `agy` also walks the
         // parent folders and reads `skills.json`/`rules.json` manifests.
         Provider::Antigravity => {
-            let gemini = &*crate::config::GEMINI_HOME;
+            let gemini = &*crate::config::ANTIGRAVITY_GEMINI_DIR;
             instructions.push((gemini.join("GEMINI.md"), "user"));
             instructions.push((gemini.join("AGENTS.md"), "user"));
             rules_in(
@@ -363,18 +366,15 @@ fn layout(session: &Session, root: &Path) -> Layout {
             skills = vec![crate::config::VIBE_HOME.join("skills")];
         }
         Provider::Cursor => {
-            instructions.extend(project(".cursorrules"));
-            note = Some(
-                "Cursor keeps its rules and its model settings in the editor, \
-                 so only a project's own rules file is readable here",
-            );
+            let files = cursor_layout(&session.label_source);
+            instructions = files.instructions;
+            skills = files.skills_dirs;
+            note = Some(CURSOR_NOTE);
         }
         Provider::Windsurf => {
-            instructions.extend(project(".windsurfrules"));
-            note = Some(
-                "Windsurf's global rules live in the editor's settings UI \
-                 rather than in a file, so only the workspace rules are listed",
-            );
+            let files = windsurf_layout(&session.label_source);
+            instructions = files.instructions;
+            skills = files.skills_dirs;
         }
     }
     (instructions, configs, skills, note)
@@ -475,14 +475,19 @@ fn pi_mcp_from(user: &Path, project: Option<&Path>) -> Vec<McpServer> {
         .collect()
 }
 
-/// Devin CLI's documented file layout for a session running in `label_source`.
+/// What of Cursor's configuration is in no file cctop can read.
+pub const CURSOR_NOTE: &str = "Cursor keeps User Rules, Team Rules and its model settings in the app, \
+     so they are not listed here";
+
+/// One harness's documented file layout, for a session in some directory.
 ///
 /// Shared by [`layout`] and the terminal panel — the two surfaces drifted
 /// once already, both pointing at Devin's session-*data* directory
 /// (`~/.local/share/devin/cli`) rather than its config directory
 /// (`~/.config/devin`), which is how the panel came to look for a
 /// `config.toml` that has never existed. One map is how they stay honest.
-pub struct DevinLayout {
+#[derive(Default)]
+pub struct AgentFiles {
     pub instructions: Vec<(PathBuf, &'static str)>,
     pub configs: Vec<(PathBuf, &'static str)>,
     pub skills_dirs: Vec<PathBuf>,
@@ -495,8 +500,71 @@ pub struct DevinLayout {
     pub legacy_mcp_files: Vec<(PathBuf, &'static str)>,
 }
 
-/// The map itself: user scope first, then the project's.
-pub fn devin_layout(label_source: &str) -> DevinLayout {
+/// Cursor's files: user scope first, then the project's.
+///
+/// ponytail: an `AGENTS.md` in a subdirectory also applies while the agent
+/// works in there, and is not listed.
+pub fn cursor_layout(label_source: &str) -> AgentFiles {
+    let home = &*crate::config::CURSOR_HOME;
+    let mut files = AgentFiles {
+        skills_dirs: vec![
+            crate::config::HOME.join(".agents").join("skills"),
+            home.join("skills"),
+        ],
+        mcp_files: vec![(home.join("mcp.json"), "user")],
+        ..AgentFiles::default()
+    };
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        let cursor = cwd.join(".cursor");
+        files.instructions = vec![
+            (cwd.join("AGENTS.md"), "project"),
+            // Deprecated, but still loaded.
+            (cwd.join(".cursorrules"), "project"),
+        ];
+        let mut rules = crate::config::rglob(&cursor.join("rules"), ".mdc");
+        rules.sort();
+        rules.truncate(MAX_RULES);
+        files
+            .instructions
+            .extend(rules.into_iter().map(|path| (path, "project")));
+        files
+            .skills_dirs
+            .extend([cwd.join(".agents").join("skills"), cursor.join("skills")]);
+        files.mcp_files.push((cursor.join("mcp.json"), "project"));
+    }
+    files
+}
+
+/// Windsurf's files: user scope first, then the workspace's.
+pub fn windsurf_layout(label_source: &str) -> AgentFiles {
+    let home = crate::config::HOME.join(".codeium").join("windsurf");
+    let mut files = AgentFiles {
+        instructions: vec![(home.join("memories").join("global_rules.md"), "user")],
+        skills_dirs: vec![
+            home.join("skills"),
+            crate::config::HOME.join(".agents").join("skills"),
+        ],
+        mcp_files: vec![(home.join("mcp_config.json"), "user")],
+        ..AgentFiles::default()
+    };
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        let windsurf = cwd.join(".windsurf");
+        files.instructions.extend([
+            (cwd.join("AGENTS.md"), "project"),
+            (cwd.join(".windsurfrules"), "project"),
+        ]);
+        rules_in(&windsurf.join("rules"), "project", &mut files.instructions);
+        files
+            .skills_dirs
+            .extend([windsurf.join("skills"), cwd.join(".agents").join("skills")]);
+    }
+    files
+}
+
+/// Devin CLI's: user scope first, then the project's.
+pub fn devin_layout(label_source: &str) -> AgentFiles {
     let cfg = &*crate::config::DEVIN_CONFIG_DIR;
     let home_devin = crate::config::HOME.join(".devin");
     let cwd = Path::new(label_source);
@@ -555,7 +623,7 @@ pub fn devin_layout(label_source: &str) -> DevinLayout {
         ]);
     }
 
-    DevinLayout {
+    AgentFiles {
         instructions,
         configs,
         skills_dirs,
@@ -668,7 +736,7 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
         }
         Provider::Antigravity => {
             out.extend(mcp_from_json(
-                &crate::config::GEMINI_HOME
+                &crate::config::ANTIGRAVITY_GEMINI_DIR
                     .join("config")
                     .join("mcp_config.json"),
                 "user",
@@ -698,7 +766,17 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
         // ponytail: Vibe lists its servers as an array of tables
         // (`[[mcp_servers]]`, each with a `name`), which `mcp_from_toml`'s
         // Codex-shaped reader does not take; none are listed until one does.
-        Provider::Cursor | Provider::Vibe | Provider::Windsurf => {}
+        Provider::Vibe => {}
+        Provider::Cursor => {
+            for (path, scope) in &cursor_layout(&session.label_source).mcp_files {
+                out.extend(mcp_from_json(path, scope));
+            }
+        }
+        Provider::Windsurf => {
+            for (path, scope) in &windsurf_layout(&session.label_source).mcp_files {
+                out.extend(mcp_from_json(path, scope));
+            }
+        }
     }
     out
 }
@@ -1318,13 +1396,58 @@ mod tests {
         assert_eq!(access.tools[1].name, "Read");
     }
 
-    /// Cursor and Windsurf keep most of this where cctop cannot read it, and
-    /// saying so is better than an empty panel that looks like a bug.
+    fn write(path: PathBuf, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn present(access: &Access, name: &str) -> bool {
+        access
+            .instructions
+            .iter()
+            .any(|f| f.present && f.path.ends_with(name))
+    }
+
+    /// Cursor's rules, skills and MCP servers are files, and the panel used to
+    /// say they were not. What really is only in the app it still says.
     #[test]
-    fn a_harness_that_hides_its_rules_says_where_they_are() {
+    fn cursor_rules_skills_and_servers_are_read_from_their_files() {
         let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write(at("AGENTS.md"), "be brief");
+        write(at(".cursor/rules/web/react.mdc"), "use hooks");
+        write(at(".cursor/skills/cursor-one/SKILL.md"), "");
+        write(at(".agents/skills/shared-one/SKILL.md"), "");
+        write(
+            at(".cursor/mcp.json"),
+            r#"{"mcpServers":{"cursor-test-server":{"command":"npx x"}}}"#,
+        );
+        let access = build(&session_in(dir.path(), Provider::Cursor), None);
+        assert!(present(&access, "/AGENTS.md"));
+        assert!(present(&access, "/.cursor/rules/web/react.mdc"));
+        for skill in ["cursor-one", "shared-one"] {
+            assert!(access.skills.iter().any(|s| s.name == skill), "{skill}");
+        }
+        assert!(access.mcp.iter().any(|s| s.name == "cursor-test-server"));
+        assert!(access.note.is_some_and(|n| n.contains("User Rules")));
+    }
+
+    #[test]
+    fn windsurf_rules_and_skills_are_read_from_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write(at(".windsurf/rules/style.md"), "tabs");
+        write(at(".windsurf/skills/surf-one/SKILL.md"), "");
         let access = build(&session_in(dir.path(), Provider::Windsurf), None);
-        assert!(access.note.is_some_and(|n| n.contains("settings UI")));
+        assert!(present(&access, "/.windsurf/rules/style.md"));
+        assert!(
+            access
+                .instructions
+                .iter()
+                .any(|f| f.scope == "user" && f.path.ends_with("memories/global_rules.md"))
+        );
+        assert!(access.skills.iter().any(|s| s.name == "surf-one"));
+        assert!(access.note.is_none());
         // And no hook lines, since cctop does not install into Windsurf at all.
         assert!(access.hooks.is_empty());
     }

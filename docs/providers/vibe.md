@@ -35,7 +35,7 @@ Configuration sits in the same tree: `~/.vibe/config.toml` (with a project's
 | `CURRENT` | which generation is the snapshot |
 | `generations/<n>/manifest.json` | the chunk ids that make up the snapshot's `checkpoint` and `projection_state` |
 | `chunks/<sha256>.json` | arrays of items. The checkpoint's are the model's context (`message.role`, typed `content` parts, a tool message's `outcome`); the projection's are the UI's history, where a `model_change` entry names the model |
-| `generations/<n>/runtime-state.json` | `session_metadata.active_model`, when one was chosen for the session |
+| `generations/<n>/runtime-state.json` | `session_metadata.active_model`, when one was chosen for the session, and the permission mode: `subagents.policy_ceiling.approval_bypass`, else `session_metadata.agent_name` |
 | `generations/<n>/projection-state.json` | the snapshot's envelope: `session.status`, `tokenUsage`, `contextUsage` |
 | `journal/<seq>.jsonl` | every record since the snapshot, one per line |
 
@@ -100,8 +100,11 @@ inside a session directory except its `meta.json` is noise to it
 
 ## What is not read
 
-- **Permission mode.** Vibe's is the agent a session started with (`--agent
-  auto-approve`, `--yolo`), which the store does not record.
+- **The Python layout's permission mode**, and `smart-approve` in either: it
+  asks about some commands and not others, which is none of cctop's buckets. The
+  unified store's mode is read from the snapshot, so a switch made during a turn
+  shows when the turn ends. The field was seen on Vibe 3.0 sessions, all of them
+  bypassing approvals.
 - **Hooks.** `cctop hook` does not speak Vibe's hook dialect, so nothing is
   installed.
 - **MCP servers.** `config.toml` lists them as an array of tables

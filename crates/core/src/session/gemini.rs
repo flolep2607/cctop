@@ -81,6 +81,22 @@ fn turn_tokens(usage: &TokenCounts) -> Tokens {
     }
 }
 
+/// The id `gemini --resume` takes: the `sessionId` in the chat's header, which
+/// the file name carries only the first few digits of.
+///
+/// Cut out of the head of the file rather than parsed: the older chats are one
+/// JSON object holding the whole conversation, so there is no header to stop at.
+pub fn chat_id(chat: &Path) -> Option<String> {
+    let head = util::read_head(chat, 4096)?;
+    let (_, rest) = head.split_once("\"sessionId\"")?;
+    let id = rest.trim_start().strip_prefix(':')?.trim_start();
+    let (id, _) = id.strip_prefix('"')?.split_once('"')?;
+    // The command is also copied for pasting into a shell, so an id is only what
+    // Gemini's own look like.
+    let plain = id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (plain && !id.is_empty() && !id.starts_with('-')).then(|| id.to_string())
+}
+
 /// What one turn cost at the model's published rates.
 ///
 /// Thinking tokens bill as output, so they join `output` here instead of being
