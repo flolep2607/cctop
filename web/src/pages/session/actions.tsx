@@ -55,6 +55,7 @@ export function Actions({
       <DropdownMenuItem
         key={t.label}
         className={className}
+        disabled={busy}
         onSelect={() => run("handoff", { agent: t.agent, account: t.account ?? "" }, "Handoff")}
       >
         <span>{t.agent}</span>
