@@ -49,14 +49,14 @@ export function Tabs({ tabs }: { tabs: Tab[] | null }) {
       {open && (
         <div className="bg-card overflow-hidden rounded-xl border shadow-xs">
           <div className="touch-targets text-muted-foreground flex items-center gap-2 border-b px-3 py-1.5 text-xs pointer-coarse:py-0">
-            <SquareTerminal className="size-3.5" />
-            {open.tab.label}
-            {open.tab.cwd && <span>· {shortPath(open.tab.cwd)}</span>}
+            <SquareTerminal className="size-3.5 shrink-0" />
+            <span className="truncate">{open.tab.label}</span>
+            {open.tab.cwd && <span className="truncate">· {shortPath(open.tab.cwd)}</span>}
             <span className="flex-1" />
             {open.term && (
               <button
                 type="button"
-                className="hover:text-foreground inline-flex items-center gap-1"
+                className="hover:text-foreground inline-flex shrink-0 items-center gap-1"
                 title="Open in a window of its own — the drawer closes, since a share admits one browser"
                 onClick={() => {
                   const tab = open.tab;
