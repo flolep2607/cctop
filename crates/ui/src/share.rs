@@ -9,6 +9,7 @@
 
 use super::*;
 use cctop_core::tunnel::Links;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// A tunnel registration in flight, and when it started.
@@ -348,6 +349,9 @@ impl App {
         if tunnel && self.share_opening.is_some() {
             return;
         }
+        // Asked for this machine only: a tunnel still being dialled must not
+        // land on top of that and publish the page.
+        self.share_opening = None;
         // The serve being replaced goes first, not when its successor lands.
         // It holds what the new one needs: the account tunnel's lock, which
         // this process taking twice reads as another cctop holding it — so
@@ -357,7 +361,13 @@ impl App {
         if tunnel {
             let (tx, rx) = channel();
             std::thread::spawn(move || {
-                // The receiver is gone if cctop quit while this was dialling,
+                // ponytail: a dial called off runs to its end, and holds the
+                // account's lock until then: the next waits here rather than
+                // take a quick tunnel instead. A flag down to
+                // `tunnel::start_while` would cut the wait short.
+                static DIALLING: Mutex<()> = Mutex::new(());
+                let _alone = DIALLING.lock().unwrap_or_else(|e| e.into_inner());
+                // The receiver is gone if this was called off while dialling,
                 // and the tunnel then drops here — which unregisters it, which
                 // is the right ending for a link nobody is holding.
                 let _ = tx.send(start(options).map_err(|e| format!("{e}")));
@@ -463,16 +473,20 @@ impl App {
     /// `r` is what revokes them.
     pub(super) fn stop_serving(&mut self) {
         let kept = self.serving_on_account();
-        if self.serving.take().is_some() {
+        let opening = self.share_opening.take().is_some();
+        if self.serving.take().is_some() || opening {
             // Stopping is a decision about the next launch too: a link that
             // came back by itself after this would be one the user did not ask
             // for. The choice is forgotten, and the corner goes back to
             // `⧉ share`.
             self.prefs.serve = None;
             self.save_prefs();
-            self.set_status(match kept {
-                true => "Stopped serving — the links work again when you serve; r revokes them",
-                false => "Stopped serving — the links no longer answer",
+            self.set_status(match (opening, kept) {
+                (true, _) => "Stopped opening the tunnel",
+                (_, true) => {
+                    "Stopped serving — the links work again when you serve; r revokes them"
+                }
+                _ => "Stopped serving — the links no longer answer",
             });
         }
     }
@@ -677,6 +691,39 @@ mod tests {
         assert!(app.serving.is_none());
         assert_eq!(app.prefs.serve, None);
     }
+
+    /// `l` or `x` while a tunnel is being dialled is the later word: the
+    /// tunnel must not land afterwards and publish the page.
+    #[test]
+    fn a_tunnel_called_off_does_not_land() {
+        fn opening(app: &mut App) -> Sender<Result<Served, String>> {
+            let (tx, rx) = channel();
+            app.share_opening = Some(Opening {
+                rx,
+                since: Instant::now(),
+            });
+            app.prefs.serve = Some("worldwide".into());
+            tx
+        }
+        let mut app = test_app();
+        app.start_server = Some(|_| Ok(served().0));
+
+        let tx = opening(&mut app);
+        app.start_serving(false);
+        assert!(tx.send(Ok(served().0)).is_err(), "someone still wants it");
+        app.tick_share();
+        assert!(app.serving.is_some());
+        assert_eq!(app.prefs.serve.as_deref(), Some("local"));
+
+        app.serving = None;
+        let tx = opening(&mut app);
+        app.stop_serving();
+        assert!(tx.send(Ok(served().0)).is_err(), "someone still wants it");
+        app.tick_share();
+        assert!(app.serving.is_none());
+        assert_eq!(app.prefs.serve, None);
+    }
+
     /// Both halves matter. A panel that cannot say where the page is has not
     /// answered the question it was opened to answer; a panel that prints the
     /// token puts a credential into every screenshot of it. The link is drawn
