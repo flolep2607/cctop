@@ -47,6 +47,8 @@ Commands:
   cctop recall <query>    What past sessions, from any agent, said about
                           something — the passages, ranked. Agents get it
                           through --mcp; --install-mcp sets that up.
+  cctop archive           Compress the transcripts of finished subagents. Says
+                          what it would do; --yes does it. restore undoes it.
   cctop burn              What your subscription windows were paid for and
                           did not use.
   cctop log               Print the event stream CCTOP_LOG writes; -f follows
@@ -81,6 +83,7 @@ Each command takes --help for the details.";
                       cctop yolo off | status\n       \
                       cctop yolo log [--session ID] [--since WHEN] [-n N] [--json] [-f]\n       \
                       cctop recall <query> [--read SESSION PASSAGE]\n       \
+                      cctop archive [--yes] [--older-than AGE] | restore [ID] | delete ID\n       \
                       cctop wait <session> [--until …] [--timeout …]\n       \
                       cctop schedule [list | sync | run NAME [--now] | log [--json]]\n       \
                       cctop why [session]\n       \

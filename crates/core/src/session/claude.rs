@@ -12,6 +12,7 @@ use crate::config::{self, CLAUDE_1M_CTX, CLAUDE_DEFAULT_CTX};
 use crate::pricing;
 use crate::util;
 // Finding the transcripts is cctop-discovery's; reading them is here.
+use cctop_discovery::archive;
 use cctop_discovery::session::claude as found;
 use rayon::prelude::*;
 use regex::Regex;
@@ -55,6 +56,17 @@ pub fn list_sessions() -> Vec<Session> {
         .filter_map(|path| summarize(path))
         .collect();
     sessions.extend(list_mac_sessions());
+    // What is left in the archive of conversations that are gone: still spent,
+    // still searchable, never resumed.
+    let gone: Vec<_> = config::claude_projects_roots()
+        .iter()
+        .flat_map(|root| archive::leftovers(root))
+        .collect();
+    sessions.par_extend(gone.par_iter().filter_map(|main| {
+        let mut s = Session::from_found(found::summarize_leftover(main)?);
+        s.leftover = true;
+        Some(s)
+    }));
     sessions
 }
 
@@ -965,6 +977,9 @@ pub fn extract(transcript: &Path) -> SessionData {
         if let Err(err) = claude_line::for_each(file, |item| {
             ext.visit(item, file, is_main, &mut last_by_key);
         }) {
+            if is_main && err.kind() == std::io::ErrorKind::NotFound && files.len() > 1 {
+                continue; // Deleted, and its subagents are in the archive.
+            }
             // Never fall through to a fabricated $0: the cache only refuses to
             // persist a session when it carries an error.
             return SessionData {
@@ -1221,7 +1236,7 @@ fn build_subagents(files: &[PathBuf], ext: &Extractor) -> Vec<Subagent> {
             .unwrap_or_default();
 
         // Sidecar metadata written alongside the transcript.
-        let meta: Value = std::fs::read_to_string(file.with_extension("meta.json"))
+        let meta: Value = archive::read_to_string(&file.with_extension("meta.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
@@ -1577,13 +1592,18 @@ pub fn extract_last_tool(session: &Session) -> String {
     String::new()
 }
 
-/// Remove a session's transcript, its subagent directory, and any desktop metadata.
+/// Remove a session's transcript, its subagent directory and their archives, and
+/// any desktop metadata.
 pub fn delete(session: &Session) -> std::io::Result<()> {
     let Some(file) = session.data_file.as_ref() else {
         return Ok(());
     };
-    std::fs::remove_file(file)?;
+    match session.leftover {
+        true => remove_file_if_present(file)?,
+        false => std::fs::remove_file(file)?,
+    }
     remove_dir_if_present(&file.with_extension(""))?;
+    crate::archive::forget(&file.with_extension(""))?;
     if let Some(meta) = &session.mac_meta {
         remove_file_if_present(&meta.meta_path)?;
         remove_dir_if_present(&meta.session_dir)?;

@@ -2,6 +2,7 @@
 
 use crate::config;
 use crate::session::{Session, SessionData};
+use cctop_discovery::archive;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -147,20 +148,28 @@ fn disk_id(session: &Session, file: &Path) -> Option<DiskId> {
 /// For Claude and Cursor sessions it also folds in the newest subagent mtime.
 /// The parent's own mtime doesn't move while a subagent streams into its own
 /// file, and neither does the `subagents/` directory mtime, which only changes
-/// when files are added or removed.
+/// when files are added or removed. An archived subagent answers with the mtime
+/// it had, so archiving one is not a reason to parse its session again.
 fn cache_key(path: &Path) -> Option<DiskId> {
-    let meta = std::fs::metadata(path).ok()?;
+    let size = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        // Only its subagents are left, in the archive: they are all there is to
+        // stamp, and without a stamp the pack would be read on every run.
+        Err(_) if archive::is_leftover(path) => 0,
+        Err(_) => return None,
+    };
     let mut stamp = format!(
         "|{}|{}|p{}",
-        meta.len(),
+        size,
         config::file_mtime_ms(path),
         crate::pricing::pricing_epoch()
     );
     let sub_dir = crate::session::subagents_dir(path);
-    if sub_dir.is_dir() {
+    let files = crate::session::transcript_files(path);
+    if files.len() > 1 || sub_dir.is_dir() {
         // Every transcript a session has, workflow agents included, and every
         // directory one could be removed from — a run's as well as the top's.
-        let newest = crate::session::transcript_files(path)[1..]
+        let newest = files[1..]
             .iter()
             .map(|f| config::file_mtime_ms(f))
             .chain(std::iter::once(config::file_mtime_ms(&sub_dir)))
@@ -247,7 +256,7 @@ impl CostCache {
         // Deleted transcripts are the only entries worth a `stat`, and once per
         // process start is enough: an entry whose file merely *changed* is
         // superseded by key on the next `put`, at no IO cost at all.
-        entries.retain(|_, e| e.path.exists());
+        entries.retain(|_, e| e.path.exists() || archive::is_leftover(&e.path));
         crate::trace::fact(
             "cache entries",
             format!("{} usable, {} gone", entries.len(), stored - entries.len()),
@@ -420,7 +429,7 @@ struct MemEntry {
 fn file_size(path: &Path) -> u64 {
     crate::session::transcript_files(path)
         .iter()
-        .map(|f| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+        .map(|f| archive::stat(f).map_or(0, |(_, size)| size))
         .sum()
 }
 

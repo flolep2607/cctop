@@ -505,7 +505,7 @@ pub fn find_query(session: &Target, query: &Query) -> Option<Hit> {
 /// Scan a text transcript line by line, returning whether the query is
 /// satisfied.
 fn scan_file(path: &Path, progress: &mut Progress) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = cctop_discovery::archive::open(path) else {
         return false;
     };
     let mut reader = BufReader::new(file);

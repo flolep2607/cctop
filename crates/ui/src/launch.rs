@@ -407,6 +407,10 @@ impl App {
             self.set_status("Nothing to resume — no transcript claims this process");
             return;
         }
+        if session.leftover {
+            self.set_status(cctop_core::archive::LEFTOVER);
+            return;
+        }
         let Some(argv) = session.resume_argv() else {
             self.set_status(format!(
                 "{} sessions cannot be resumed from a shell",
@@ -483,6 +487,10 @@ impl App {
             tabs::Own::Mux(name) if cctop_core::rmux::exists(name) => "Reattached to",
             _ => "Resumed",
         };
+        let warning = match verb {
+            "Resumed" => cctop_core::archive::restore_for_resume(session),
+            _ => None,
+        };
         self.open_tab(
             &argv,
             NewTab {
@@ -496,6 +504,9 @@ impl App {
                 transport: None,
             },
         );
+        if let Some(warning) = warning {
+            self.set_status(warning);
+        }
     }
 
     /// Stop the focused pane's agent and resume its session in the same place.
@@ -787,6 +798,9 @@ impl App {
             }
         }
 
+        // A failure here loses nothing: the archive keeps what it could not put
+        // back, and the restart is still the one that was asked for.
+        let _ = cctop_core::archive::restore_for_resume(&session);
         let resumed =
             cctop_core::rmux::name_for_session(session.provider.as_str(), &session.session_id);
         let cwd = session.work_dir();

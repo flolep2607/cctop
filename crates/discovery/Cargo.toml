@@ -38,7 +38,9 @@ serde.workspace = true
 serde_json.workspace = true
 # The process table: which agent runs where, and as whom.
 sysinfo.workspace = true
+tar.workspace = true
 ts-rs = { workspace = true, optional = true }
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

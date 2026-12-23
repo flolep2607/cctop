@@ -170,14 +170,12 @@ pub struct Since {
 /// one database, so its stamp moves when *any* OpenCode session writes — a
 /// poll that reads for nothing, never one that misses a change.
 pub fn stamp_of(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta
-        .modified()
-        .ok()?
+    let (modified, size) = cctop_discovery::archive::stat(path)?;
+    let modified = modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some(format!("{}-{modified}", meta.len()))
+    Some(format!("{size}-{modified}"))
 }
 
 impl Conversation {
@@ -532,9 +530,14 @@ fn read_main(session: &Session, before: Option<usize>, limits: Limits) -> Conver
     let mut sink = Sink {
         before,
         limits,
+        // What is left of a deleted conversation is its subagents' own.
+        sidechains: session.leftover,
         ..Sink::default()
     };
     let read = match session.provider {
+        Provider::Claude if session.leftover => crate::session::conversation_files(path)
+            .iter()
+            .try_for_each(|file| claude_line::for_each(file, |item| sink.claude(item))),
         Provider::Claude => claude_line::for_each(path, |item| sink.claude(item)),
         Provider::Codex => codex_line::for_each(path, |item| sink.codex(item)),
         Provider::Devin => read_devin(path, &mut sink),

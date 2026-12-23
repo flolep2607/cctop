@@ -18,6 +18,7 @@ pub mod actions;
 pub mod advise;
 pub mod alert;
 pub mod alias;
+pub mod archive;
 pub mod attach;
 pub mod branch;
 pub mod burn;

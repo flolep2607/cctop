@@ -209,6 +209,13 @@ fn provider_roots(provider: Provider) -> Vec<PathBuf> {
     match provider {
         Provider::Claude => {
             let mut roots = config::claude_projects_roots();
+            // A session's subagents may be read from here instead.
+            let archives: Vec<_> = roots
+                .iter()
+                .map(|root| cctop_discovery::archive::root_for(root))
+                .collect();
+            roots.extend(archives);
+            roots.dedup();
             roots.extend(config::claude_mac_roots(
                 &config::CLAUDE_MAC_COWORK_ROOT,
                 "local-agent-mode-sessions",

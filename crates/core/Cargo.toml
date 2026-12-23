@@ -75,6 +75,7 @@ ureq.workspace = true
 uuid.workspace = true
 vt100.workspace = true
 webpki-roots.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 # The export tests read the markdown back as markdown.

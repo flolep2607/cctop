@@ -186,6 +186,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    // `cctop archive` alongside `checkpoint`: a bare word with words of its own
+    // after it — see `cctop_core::archive`.
+    {
+        let argv: Vec<String> = std::env::args().collect();
+        if argv.get(1).map(String::as_str) == Some("archive") {
+            std::process::exit(cctop_core::archive::run(&argv[2..]));
+        }
+    }
+
     // `cctop schedule` alongside `checkpoint`: what a systemd timer runs
     // (`schedule run NAME`), with nothing set up first and no flags of
     // cctop's to read — see `cctop_core::schedule`.

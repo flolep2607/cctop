@@ -61,7 +61,7 @@ pub const MAX_JSONL_LINE_BYTES: usize = 512 * 1024;
 /// reader should take only what it cannot do without from such a line, as
 /// cctop-core's `for_each_jsonl` does, rather than all of it.
 pub fn for_each_line<F: FnMut(&[u8], bool)>(path: &Path, mut f: F) -> std::io::Result<()> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::archive::open(path)?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut buf = Vec::with_capacity(8 * 1024);
 
@@ -314,7 +314,7 @@ pub fn readonly(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
 /// Hand lines from the head of a file to `f`, which says whether it could
 /// read each one, until `max_lines` of them have been read.
 pub fn scan_first_lines<F: FnMut(&[u8]) -> bool>(path: &Path, max_lines: usize, mut f: F) {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::archive::open(path) else {
         return;
     };
     let reader = BufReader::with_capacity(64 * 1024, file);
@@ -463,6 +463,9 @@ pub fn effort_switch(text: &str) -> Option<bool> {
 /// every `.jsonl` still does, as it always has. A workflow can run hundreds of
 /// agents, and before this every one of them was missing from the session's
 /// spend, its subagent list, and the mtime that says it is still working.
+///
+/// Archived ones are in it by the path they had, in the order they had: which
+/// file is read last decides a row's model, and archiving must not.
 pub fn transcript_files(main: &Path) -> Vec<PathBuf> {
     let mut files = vec![main.to_path_buf()];
     let subagents_dir = subagents_dir(main);
@@ -478,7 +481,25 @@ pub fn transcript_files(main: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    let archived = subagents_dir
+        .parent()
+        .map(crate::archive::transcripts)
+        .unwrap_or_default();
+    if !archived.is_empty() {
+        files.extend(archived);
+        files[1..].sort_by_cached_key(|f| (f.parent() != Some(&subagents_dir), f.clone()));
+        files.dedup();
+    }
     files
+}
+
+/// The files a session's conversation is read from: its transcript, or what
+/// its subagents said when that is all the archive has left of it.
+pub fn conversation_files(main: &Path) -> Vec<PathBuf> {
+    match crate::archive::is_leftover(main) {
+        true => transcript_files(main).split_off(1),
+        false => vec![main.to_path_buf()],
+    }
 }
 
 /// Where a session's subagents keep their transcripts.
