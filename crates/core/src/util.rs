@@ -359,9 +359,27 @@ pub fn untildify(path: &str) -> String {
 ///
 /// A failed write removes its temporary, so a full disk does not also fill up
 /// with half-written siblings.
+///
+/// A symlink is written through, not replaced: a config linked in from a
+/// dotfiles repository is common, and renaming over the link would leave a
+/// plain file there, after which the user's next change to the repository
+/// silently stops reaching the program. A dangling link is replaced, since
+/// there is nothing behind it to keep in step.
+///
+/// A file already there keeps its mode unless `private` says otherwise, since
+/// the rename puts a new file in its place.
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let target = path
+        .is_symlink()
+        .then(|| std::fs::canonicalize(path).ok())
+        .flatten();
+    let path = target.as_deref().unwrap_or(path);
+    let kept = match private {
+        true => None,
+        false => std::fs::metadata(path).ok().map(|m| m.permissions()),
+    };
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -375,13 +393,49 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result
         if private {
             options.mode(0o600);
         }
-        options.open(&tmp)?.write_all(bytes)?;
+        if let Some(kept) = &kept {
+            options.mode(kept.mode());
+        }
+        let mut file = options.open(&tmp)?;
+        // Again, because the umask took its cut of the mode above.
+        if let Some(kept) = kept {
+            file.set_permissions(kept)?;
+        }
+        file.write_all(bytes)?;
         std::fs::rename(&tmp, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// [`Command::output`](std::process::Command::output), given up on and killed
+/// after `limit`, which is a `TimedOut` error.
+///
+/// Waited for on a thread, so that neither a command that hangs nor a child of
+/// its own that keeps the pipes open after it can hold the caller.
+pub fn output_within(
+    command: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        // SAFETY: a signal to our own child. The thread above reaps it only as
+        // it answers, so until then the pid is still this command's.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        Err(std::io::ErrorKind::TimedOut.into())
+    })
 }
 
 /// A temporary name beside `path` that no other writer can already be holding.
@@ -609,6 +663,45 @@ mod shared_tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["config.toml"], "a temporary was left behind");
+    }
+
+    /// Regression: the rename replaced a config linked in from a dotfiles
+    /// repository with a plain file, and gave a 0600 file the umask's mode.
+    #[test]
+    fn an_atomic_write_goes_through_a_link_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("dot"), dir.path().join("rc"));
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"new", false).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "mode was {mode:o}");
+
+        std::fs::remove_file(&real).unwrap();
+        write_atomic(&link, b"x", false).unwrap();
+        assert!(!link.is_symlink(), "a dangling link is replaced");
+        assert_eq!(std::fs::read(&link).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_given_up_on() {
+        let sh = |script: &str, secs| {
+            let mut command = std::process::Command::new("sh");
+            output_within(
+                command.args(["-c", script]),
+                std::time::Duration::from_secs(secs),
+            )
+        };
+        let said = sh("echo out; echo err >&2; exit 3", 30).unwrap();
+        assert_eq!(said.stdout, b"out\n");
+        assert_eq!(said.stderr, b"err\n");
+        assert_eq!(said.status.code(), Some(3));
+        let hung = sh("exec sleep 60", 0).unwrap_err();
+        assert_eq!(hung.kind(), std::io::ErrorKind::TimedOut);
     }
 
     /// Two temporaries for one target never share a name, which is the whole

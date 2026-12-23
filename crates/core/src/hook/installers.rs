@@ -883,21 +883,6 @@ pub(super) fn read_settings(
     }
 }
 
-/// The file a write to `path` should land in: the link's target when `path` is
-/// a symlink, `path` itself otherwise.
-///
-/// A config symlinked in from a dotfiles repository is common, and the
-/// write-and-rename below would replace the link with a plain file — after
-/// which the user's next change to the repository silently stops reaching the
-/// agent. A dangling link is left to be replaced, since there is nothing behind
-/// it to keep in step.
-fn through_link(path: &Path) -> PathBuf {
-    match std::fs::canonicalize(path) {
-        Ok(target) if path.is_symlink() => target,
-        _ => path.to_path_buf(),
-    }
-}
-
 fn write_settings(
     path: &Path,
     root: &serde_json::Map<String, serde_json::Value>,
@@ -906,7 +891,7 @@ fn write_settings(
     // leave the user with no settings at all, which breaks their agent far more
     // thoroughly than a missing hook.
     let text = format!("{}\n", serde_json::to_string_pretty(root)?);
-    crate::util::write_atomic(&through_link(path), text.as_bytes(), false)?;
+    crate::util::write_atomic(path, text.as_bytes(), false)?;
     Ok(())
 }
 
@@ -999,7 +984,7 @@ pub(super) fn read_codex(path: &Path) -> anyhow::Result<toml_edit::DocumentMut> 
 fn write_codex(path: &Path, doc: &toml_edit::DocumentMut) -> anyhow::Result<()> {
     // Owner-only from the moment it exists, like every other writer of a file
     // cctop rewrites: this one can hold an auth token.
-    crate::util::write_atomic(&through_link(path), doc.to_string().as_bytes(), true)?;
+    crate::util::write_atomic(path, doc.to_string().as_bytes(), true)?;
     Ok(())
 }
 
