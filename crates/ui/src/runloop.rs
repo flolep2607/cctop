@@ -1050,6 +1050,7 @@ fn event_loop(
         // a channel nothing polls but this, and until it does the corner has a
         // spinner to turn.
         app.needs_redraw |= app.tick_share();
+        app.tick_minting();
         app.needs_redraw |= app.tick_address();
         app.needs_redraw |= app.tick_tunnel();
         // A remote tab's link is written by its bridge, another process, so

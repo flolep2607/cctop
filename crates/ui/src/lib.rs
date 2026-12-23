@@ -1026,6 +1026,9 @@ pub struct App {
     /// keyboard, and nothing on screen saying why. It runs beside the loop
     /// instead, and the corner spins while it does.
     pub share_opening: Option<Opening>,
+    /// An agent's share being minted for `W`, on a thread for the same reason:
+    /// the first one registers a tunnel.
+    share_minting: Option<share::Minting>,
     /// The focused remote tab's link, as its bridge last wrote it. See
     /// [`link`].
     pub link: Option<link::Seen>,
@@ -1412,6 +1415,7 @@ impl App {
             connected: None,
             serve_error: None,
             share_opening: None,
+            share_minting: None,
             link: None,
             down: link::Down::default(),
             share_arm: false,
