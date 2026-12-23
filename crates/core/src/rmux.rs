@@ -21,7 +21,7 @@
 //! Every question here goes to that one daemon, over its protocol. Nothing in
 //! this module runs an `rmux` binary, and nothing reaches the user's own rmux.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Prefix on every rmux session cctop creates.
@@ -196,9 +196,9 @@ fn web_share(name: &str, frontend: Option<&str>, public: Option<&str>) -> Result
     share_with(name, false, frontend, public)
 }
 
-/// cctop's quick tunnel to the daemon's share listener, and the port it
+/// cctop's quick tunnel to each daemon's share listener, by the port it
 /// carries — a daemon that restarted listens somewhere else, and the tunnel to
-/// the old port is replaced rather than handed out.
+/// the old port is dropped rather than handed out.
 ///
 /// Not the tunnel `cctop serve --tunnel` holds, though both come from the same
 /// client. That one lands on cctop's own server, where every route — the
@@ -212,10 +212,11 @@ fn web_share(name: &str, frontend: Option<&str>, public: Option<&str>) -> Result
 /// app and its socket relays it, and this quick tunnel otherwise, straight to
 /// the listener.
 ///
-/// One for the process, however many sessions are shared: the listener is one
+/// One for each daemon, however many sessions are shared: the listener is one
 /// per daemon and tells shares apart by the token in the fragment. Held until
 /// cctop exits, which is when the shares it handed out stop answering.
-static PUBLIC: std::sync::Mutex<Option<(u16, crate::tunnel::Tunnel)>> = std::sync::Mutex::new(None);
+static PUBLIC: std::sync::Mutex<BTreeMap<u16, crate::tunnel::Tunnel>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// The way a share minted for the world reaches the daemon.
 struct Road {
@@ -259,11 +260,11 @@ fn public_origin(name: &str, address: Option<&str>) -> Result<Road, String> {
         frontend: None,
     };
     let mut held = PUBLIC.lock().map_err(|_| "the share tunnel is poisoned")?;
-    if let Some((at, tunnel)) = held.as_ref()
-        && *at == port
-    {
+    if let Some(tunnel) = held.get(&port) {
         return Ok(quick(&tunnel.url));
     }
+    // Another daemon's links stay up; those of one that has gone cannot.
+    held.retain(|at, _| crate::tunnel::answers(*at));
     // A quick one even when an account is connected: the account's hostname
     // is the page's, and this listener is not the page. The first line of the
     // error only: the rest is advice about `--tunnel`, a flag this caller
@@ -276,7 +277,7 @@ fn public_origin(name: &str, address: Option<&str>) -> Result<Road, String> {
             .to_string()
     })?;
     let road = quick(&tunnel.url);
-    *held = Some((port, tunnel));
+    held.insert(port, tunnel);
     Ok(road)
 }
 
