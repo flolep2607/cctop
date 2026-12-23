@@ -55,6 +55,8 @@ pub const POLL: Duration = Duration::from_secs(15);
 /// ponytail: neither bounds a remote cctop that *is* answering but is slow —
 /// a first run over a corpus of thousands of transcripts can take a while, and
 /// killing it would mean that machine never produced a first snapshot at all.
+/// That is the poll's reasoning only: a browser's request is bounded, by
+/// [`Host::run_within`].
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const ALIVE_INTERVAL_SECS: u64 = 5;
 const ALIVE_RETRIES: u64 = 2;
@@ -221,12 +223,30 @@ impl Host {
     /// has it. Both are the same `ssh target -- command …` with the same
     /// options — the flag differs, the transport does not.
     pub fn run(&self, args: &[&str]) -> Result<String, String> {
-        let argv = self.ssh_argv(args);
-        let out = Command::new(&argv[0])
-            .args(&argv[1..])
+        let out = self
+            .ssh(args)
             .output()
             .map_err(|e| format!("could not run ssh: {e}"))?;
+        self.answer(out)
+    }
 
+    /// [`Host::run`], given up on after `timeout` — for an answer somebody is
+    /// waiting on. A server's request holds one of its few connections until
+    /// this returns, and a far cctop that hangs behind a live ssh would hold
+    /// it for good.
+    pub fn run_within(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        self.answer(crate::ssh_master::output_within(self.ssh(args), timeout)?)
+    }
+
+    fn ssh(&self, args: &[&str]) -> Command {
+        let argv = self.ssh_argv(args);
+        let mut ssh = Command::new(&argv[0]);
+        ssh.args(&argv[1..]);
+        ssh
+    }
+
+    /// What a finished run says: its stdout, or why there is none.
+    fn answer(&self, out: std::process::Output) -> Result<String, String> {
         if !out.status.success() {
             // ssh's own diagnostics are on stderr and are almost always the
             // actual answer ("Permission denied", "command not found"), so they
