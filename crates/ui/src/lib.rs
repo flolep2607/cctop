@@ -78,6 +78,7 @@ mod toast;
 mod torn;
 mod tree;
 mod worker;
+mod worktrees;
 mod wrapped;
 
 pub use runloop::{choose_palette, run};
@@ -171,6 +172,9 @@ pub enum Mode {
     /// What the scheduled agents did, newest first, the runs since the last
     /// look on top. See [`away`].
     Away,
+    /// Every worktree, what is left in it, and what to do about it. See
+    /// [`worktrees`].
+    Worktrees,
     /// The selected session's conversation, read-only — what the report page
     /// shows in a browser, over the table. `i` on a row, or Enter's menu.
     Conversation,
@@ -669,6 +673,8 @@ pub struct App {
     pub schedules: Vec<schedules::ScheduleRow>,
     /// The scheduled runs view, and how many runs it has not shown yet.
     pub away: away::Away,
+    /// The worktrees view, and which sessions left work behind.
+    pub worktrees: worktrees::Worktrees,
     /// Whether the settings page is the body on screen.
     ///
     /// Its own field rather than an index, which is the correction this needed:
@@ -1285,6 +1291,7 @@ impl App {
             settings_stamp: 0,
             schedules: Vec::new(),
             away: away::Away::default(),
+            worktrees: worktrees::Worktrees::default(),
             settings_scroll: 0,
             settings_max_scroll: 0,
             settings_open: false,

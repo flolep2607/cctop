@@ -498,6 +498,30 @@ fn read_schemas() -> Vec<Value> {
             },
         }),
         json!({
+            "name": "list_worktrees",
+            "description": "List the git worktrees agents have used on this machine and what \
+                            is left in each: files not committed, commits not pushed or not \
+                            merged, a broken link to git, or nothing, which is safe to \
+                            remove. Worst first, with the session that last worked there. \
+                            Use it before you finish, to see what you are leaving behind. \
+                            Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "directory": {
+                        "type": "string",
+                        "description": "Only worktrees of the repository containing this \
+                                        directory. Pass your working directory.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum worktrees to return. Defaults to 25, and is \
+                                        capped at 200 however large a number is passed.",
+                    },
+                },
+            },
+        }),
+        json!({
             "name": "wait_for_session",
             "description": "Block until another agent's session stops working, then say what \
                             it is doing. Use it to wait for an agent you handed work to, or \
@@ -638,10 +662,11 @@ fn read_schemas() -> Vec<Value> {
 const DRIVE_TOOLS: [&str; 2] = ["spawn_agent", "send_prompt"];
 
 /// The tools [`call_tool`] answers to, which [`tool_schemas`] must list.
-const TOOLS: [&str; 8] = [
+const TOOLS: [&str; 9] = [
     "list_sessions",
     "get_session_context",
     "check_conflicts",
+    "list_worktrees",
     "wait_for_session",
     "recall",
     "read_passage",
@@ -710,6 +735,7 @@ fn run_tool(name: &str, args: Value) -> Result<String, String> {
         "list_sessions" => list_sessions(&sessions, parse(name, args)?),
         "get_session_context" => get_session_context(&sessions, &loader, parse(name, args)?)?,
         "check_conflicts" => check_conflicts(&sessions, parse(name, args)?),
+        "list_worktrees" => list_worktrees(&sessions, parse(name, args)?),
         "search_sessions" => search_sessions(&sessions, parse(name, args)?)?,
         "recall" => recall(&sessions, parse(name, args)?)?,
         "read_passage" => read_passage(&sessions, parse(name, args)?)?,
@@ -759,6 +785,13 @@ struct ConflictArgs {
     directory: String,
     #[serde(default)]
     files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct WorktreeArgs {
+    directory: Option<String>,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    limit: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -988,6 +1021,46 @@ fn list_sessions(sessions: &[Session], args: ListArgs) -> String {
         "truncated": total > rows.len(),
         "cost_note": "Costs are estimates from published per-token rates. Flat-rate plans \
                       bill differently.",
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_default()
+}
+
+/// Every worktree and what is left in it: the dashboard's `C` view, without
+/// the sizes, which take a walk of each, and without its three actions.
+fn list_worktrees(sessions: &[Session], args: WorktreeArgs) -> String {
+    use cctop_core::worktree_state::{State, survey, worked};
+    let only = args.directory.as_deref().map(std::path::Path::new);
+    let mut all = survey(&worked(sessions), only);
+    let total = all.len();
+    all.truncate(limit_of(args.limit));
+    let rows: Vec<Value> = all
+        .iter()
+        .map(|r| {
+            let agent = r.agent.as_ref();
+            let agent = agent.and_then(|key| sessions.iter().find(|s| s.key() == *key));
+            json!({
+                "path": r.path,
+                "repository": r.repo(),
+                "branch": r.branch,
+                "state": r.state.label(),
+                "why": r.why,
+                "files_not_committed": r.changed,
+                "commits_not_pushed": r.unpushed,
+                "commits_not_merged": r.unmerged,
+                "safe_to_remove": r.state == State::Safe,
+                "last_session": agent.map(|s| &s.session_id),
+                "session_running": r.agent_running,
+                "last_touched": r.touched
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .map(|t| t.to_rfc3339()),
+            })
+        })
+        .collect();
+    let payload = json!({
+        "worktrees": rows,
+        "returned": rows.len(),
+        "total_matching": total,
+        "truncated": total > rows.len(),
     });
     serde_json::to_string_pretty(&payload).unwrap_or_default()
 }
@@ -1304,6 +1377,39 @@ mod tests {
         assert_eq!(unknown["error"]["code"], INVALID_PARAMS);
         let nameless = call(json!({}));
         assert_eq!(nameless["error"]["code"], INVALID_PARAMS);
+    }
+
+    /// What an agent reads before it finishes: its own worktree, with what it
+    /// has not committed, and only the repository it asked about.
+    #[test]
+    fn list_worktrees_says_what_is_left_in_each() {
+        let tmp = std::env::temp_dir().join(format!("cctop-mcp-trees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("dir");
+        let git = |args: &[&str]| {
+            let mut cmd = cctop_core::worktree::git_in(&tmp);
+            cmd.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            assert!(cmd.args(args).status().expect("git").success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        let wt = cctop_core::worktree::add_worktree(&tmp, &tmp, "mine").expect("wt");
+        std::fs::write(wt.join("new.txt"), "x").expect("write");
+        let mut s = Session::new(cctop_core::pricing::Provider::Claude, "me".into());
+        s.label_source = wt.to_string_lossy().into_owned();
+        let ask = |dir: &str| -> Value {
+            let args = parse("list_worktrees", json!({"directory": dir})).expect("arguments");
+            serde_json::from_str(&list_worktrees(std::slice::from_ref(&s), args)).expect("json")
+        };
+        let answer = ask(&s.label_source);
+        assert_eq!(answer["total_matching"], 2, "{answer}");
+        let mine = &answer["worktrees"][0];
+        assert_eq!(mine["state"], "not committed", "{answer}");
+        assert_eq!(mine["files_not_committed"], 1);
+        assert_eq!(mine["safe_to_remove"], false);
+        assert_eq!(mine["last_session"], "me");
+        assert_eq!(ask("/")["total_matching"], 0);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Every name the dispatcher accepts is a tool the schema lists, and the

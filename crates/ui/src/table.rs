@@ -311,6 +311,7 @@ pub(super) fn draw_table(frame: &mut Frame, area: Rect, app: &mut App, layout: &
                         rang: app.notify.rang_recently(key),
                         alert: app.alerts.marker(key),
                         done: app.seen.is_done(key),
+                        left: app.worktrees.left.contains(key),
                         query: &query,
                         // Only sessions that have subagents get a marker, so the
                         // glyph is an offer rather than decoration on every row
@@ -398,6 +399,9 @@ struct RowState<'a> {
     alert: Option<cctop_core::alert::Kind>,
     /// Its turn ended while you were not looking — see [`seen`](super::seen).
     done: bool,
+    /// It finished and left work uncommitted or unpushed — see
+    /// [`worktrees`](super::worktrees).
+    left: bool,
     /// Its deletion has been accepted but not yet confirmed.
     deleting: bool,
     /// The active filter, lowercased, for marking the cells that matched.
@@ -459,6 +463,7 @@ fn session_row(
         rang,
         alert,
         done,
+        left,
         deleting,
         query,
         expand,
@@ -507,6 +512,11 @@ fn session_row(
             // rows that have children. The tab mark rides the same way, after
             // the expansion marker so the tree's glyphs stay in one column.
             let tab = tab.map(|t| format!("{} ", t.glyph())).unwrap_or_default();
+            // And what a finished session left uncommitted or unpushed.
+            let tab = match left {
+                true => format!("{tab}± "),
+                false => tab,
+            };
             Cow::Owned(match expand {
                 Some(glyph) => {
                     format!(
@@ -971,6 +981,7 @@ mod tests {
             rang,
             alert: None,
             done: false,
+            left: false,
             deleting: false,
             query: "",
             expand: None,
@@ -1002,6 +1013,7 @@ mod tests {
             rang: false,
             alert,
             done,
+            left: false,
             deleting: false,
             query: "",
             expand: None,
@@ -1033,6 +1045,7 @@ mod tests {
             rang,
             alert,
             done: false,
+            left: false,
             deleting: false,
             query: "",
             expand: None,
@@ -1101,6 +1114,7 @@ mod tests {
                 rang: false,
                 alert: None,
                 done: false,
+                left: false,
                 deleting: false,
                 query: "",
                 expand: Some('▾'),
@@ -1212,6 +1226,7 @@ mod tests {
                 rang: false,
                 alert: None,
                 done: false,
+                left: false,
                 deleting: false,
                 query: "",
                 expand: None,
@@ -1293,6 +1308,7 @@ mod tests {
             rang: false,
             alert: None,
             done: false,
+            left: false,
             deleting: false,
             query: "",
             expand: None,

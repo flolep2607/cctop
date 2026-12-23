@@ -43,7 +43,10 @@ impl ToWorker {
     pub fn send(&self, request: Request) -> Result<(), ()> {
         let acts = matches!(
             request,
-            Request::Delete(_) | Request::Terminate { .. } | Request::SendKeys { .. }
+            Request::Delete(_)
+                | Request::Terminate { .. }
+                | Request::SendKeys { .. }
+                | Request::WorktreeAct { .. }
         );
         self.tx.send(request).map_err(drop)?;
         self.unanswered
@@ -55,7 +58,10 @@ impl ToWorker {
     pub fn answered(&self, answer: &Response) {
         if matches!(
             answer,
-            Response::Deleted { .. } | Response::Terminated { .. } | Response::KeysSent { .. }
+            Response::Deleted { .. }
+                | Response::Terminated { .. }
+                | Response::KeysSent { .. }
+                | Response::WorktreeDone(_)
         ) {
             self.unanswered.set(self.unanswered.get().saturating_sub(1));
         }
@@ -115,6 +121,18 @@ pub(super) enum Request {
     /// files it edited and what it last said.
     AwayDetails {
         sessions: Vec<Session>,
+    },
+    /// The state of every worktree of the repositories sessions have used.
+    Worktrees,
+    /// How much disk each of these takes, answered one at a time.
+    WorktreeSizes {
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// Remove, repair or clear one, which the person has confirmed.
+    WorktreeAct {
+        act: super::worktrees::Act,
+        path: std::path::PathBuf,
+        common: std::path::PathBuf,
     },
     /// Check a checkout's branch for `p`. `title` is the session's own, for
     /// the title box to start from.
@@ -278,6 +296,15 @@ pub(super) enum Response {
     },
     /// [`Request::AwayDetails`]: by session key, files edited and last words.
     AwayDetails(Vec<(String, Option<usize>, Option<String>)>),
+    /// [`Request::Worktrees`]: worst first.
+    Worktrees(Vec<cctop_core::worktree_state::Row>),
+    /// One of [`Request::WorktreeSizes`].
+    WorktreeSize {
+        path: std::path::PathBuf,
+        bytes: u64,
+    },
+    /// What a [`Request::WorktreeAct`] did, or why it did not.
+    WorktreeDone(Result<String, String>),
     /// A step of `p`, or how it ended.
     PullRequest(super::pull_request::Event),
     /// A step of `X`, or how it ended.
@@ -950,6 +977,46 @@ pub(super) fn spawn_worker(
                             })
                             .collect();
                         let _ = tx.send(Response::AwayDetails(details));
+                    });
+                }
+                // A thread each, started here to keep this one's low priority,
+                // and not the gentle pool: a repository on a disk that hangs
+                // holds its thread until git is given up on.
+                Request::Worktrees => {
+                    let worked = cctop_core::worktree_state::worked(&live_rows);
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let rows = survive(|| cctop_core::worktree_state::survey(&worked, None));
+                        let _ = tx.send(Response::Worktrees(rows.unwrap_or_default()));
+                    });
+                }
+                Request::WorktreeSizes { paths } => {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for path in &paths {
+                            // Not the worktrees inside it, which have a row of
+                            // their own.
+                            let bytes = cctop_core::worktree_state::size(path, &paths);
+                            let path = path.clone();
+                            if tx.send(Response::WorktreeSize { path, bytes }).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Request::WorktreeAct { act, path, common } => {
+                    use super::worktrees::Act;
+                    use cctop_core::worktree_state as state;
+                    let live = state::worked(&live_rows);
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let done = survive(|| match act {
+                            Act::Remove => state::remove(&path, &common, &live),
+                            Act::Repair => state::repair(&path, &common),
+                            Act::DeleteBuild => state::delete_build(&path, &common, &live),
+                        });
+                        let done = done.unwrap_or_else(|| Err("cctop failed at it".into()));
+                        let _ = tx.send(Response::WorktreeDone(done));
                     });
                 }
                 // A thread each, not the gentle pool: a push can take its whole

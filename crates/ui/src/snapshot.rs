@@ -1340,6 +1340,70 @@ fn away_view_and_hint() {
     snap("away_view", &mut app);
 }
 
+/// The worktrees view with one of each state, the mark its finished session
+/// wears in the table behind it, and the question before a removal.
+#[test]
+fn worktrees_view() {
+    use crate::worktrees::tests::tree;
+    use cctop_core::worktree_state::{Repair, Row, State};
+    let mut app = fixture();
+    let ended = app.sessions.iter().find(|s| !s.is_running());
+    let ended = ended.expect("a finished session").key();
+    let ago = |age: Age| Some((Utc::now() - age).timestamp());
+    let rows = vec![
+        Row {
+            agent: Some(app.sessions[0].key()),
+            agent_running: true,
+            why: "an agent is running in it; 2 files not committed".into(),
+            changed: 2,
+            touched: ago(Age::seconds(20)),
+            ..tree("checkout-fix", State::InUse)
+        },
+        Row {
+            why: "its link to git broke; its branch old-parser is still there".into(),
+            repair: Some(Repair::Record {
+                branch: "old-parser".into(),
+            }),
+            touched: ago(Age::days(61)),
+            ..tree("old-parser", State::Broken)
+        },
+        Row {
+            agent: Some(ended),
+            why: "4 files not committed".into(),
+            changed: 4,
+            unpushed: 2,
+            unmerged: 2,
+            build: vec!["target".into()],
+            touched: ago(Age::minutes(150)),
+            ..tree("docs-pass", State::Uncommitted)
+        },
+        Row {
+            why: "3 commits the default branch does not have".into(),
+            unmerged: 3,
+            touched: ago(Age::days(3)),
+            ..tree("spike", State::Unmerged)
+        },
+        Row {
+            why: "clean, and its work is in the default branch".into(),
+            touched: ago(Age::days(9)),
+            ..tree("merged", State::Safe)
+        },
+    ];
+    app.got_worktrees(rows);
+    snap("worktrees_mark", &mut app);
+    app.open_worktrees();
+    for (row, mb) in [("checkout-fix", 3100), ("docs-pass", 1800), ("merged", 41)] {
+        let path = format!("/nonexistent/repo/.claude/worktrees/{row}");
+        app.got_worktree_size(path.into(), mb * 1024 * 1024);
+    }
+    app.worktrees.selected = 2;
+    snap("worktrees_view", &mut app);
+    app.worktrees.selected = 4;
+    let x = ratatui::crossterm::event::KeyCode::Char('x');
+    app.on_key(crate::tests::key(x));
+    snap("worktrees_remove", &mut app);
+}
+
 /// `P` over three marked rows: `web` and `api` are live and named on the
 /// title with their count, `docs` has ended and is named inside with why.
 #[test]

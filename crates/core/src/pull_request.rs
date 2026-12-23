@@ -384,7 +384,7 @@ fn ask(root: &Path, args: &[&str]) -> Option<String> {
 /// Run `cmd` to completion or `deadline`, whichever is first, and answer its
 /// stdout — or the last thing it said on stderr, which is where git and gh
 /// both put their reason.
-fn run(cmd: &mut Command, deadline: Duration) -> Result<String, String> {
+pub(crate) fn run(cmd: &mut Command, deadline: Duration) -> Result<String, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -419,7 +419,9 @@ fn run(cmd: &mut Command, deadline: Duration) -> Result<String, String> {
                 let _ = child.wait();
                 return Err(format!("{name} took longer than {}s", deadline.as_secs()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            // Short, because most of what runs here is a git that answers in a
+            // few milliseconds, and a list of worktrees asks two hundred.
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => return Err(format!("{name}: {e}")),
         }
     };
