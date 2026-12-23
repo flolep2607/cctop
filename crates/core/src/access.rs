@@ -299,10 +299,7 @@ fn layout(session: &Session, root: &Path) -> Layout {
         }
         Provider::OpenCode => {
             instructions.extend(project("AGENTS.md"));
-            configs.push((
-                crate::config::OPENCODE_CONFIG_DIR.join("opencode.json"),
-                "user",
-            ));
+            configs = opencode_configs(&session.label_source);
         }
         Provider::Pi => {
             instructions.push((crate::config::PI_AGENT_DIR.join("AGENTS.md"), "user"));
@@ -580,11 +577,9 @@ fn mcp_servers(session: &Session, root: &Path) -> Vec<McpServer> {
             ));
         }
         Provider::OpenCode => {
-            out.extend(mcp_from_config(
-                &crate::config::OPENCODE_CONFIG_DIR.join("opencode.json"),
-                "mcp",
-                "user",
-            ));
+            for (path, scope) in opencode_configs(&session.label_source) {
+                out.extend(mcp_from_opencode(&path, scope));
+            }
         }
         Provider::Devin => {
             let files = devin_layout(&session.label_source);
@@ -617,8 +612,85 @@ pub fn mcp_from_json(path: &Path, scope: &'static str) -> Vec<McpServer> {
     servers_from(value.get("mcpServers").unwrap_or(&value), scope)
 }
 
+/// The config files OpenCode merges for a session running in `label_source`:
+/// the user's `opencode.json`, there or not, then whichever others exist.
+pub fn opencode_configs(label_source: &str) -> Vec<(PathBuf, &'static str)> {
+    let mut dirs = vec![(crate::config::OPENCODE_CONFIG_DIR.to_path_buf(), "user")];
+    if !label_source.is_empty() {
+        let cwd = Path::new(label_source);
+        dirs.push((cwd.to_path_buf(), "project"));
+        dirs.push((cwd.join(".opencode"), "project"));
+    }
+    dirs.into_iter()
+        .flat_map(|(dir, scope)| {
+            ["opencode.json", "opencode.jsonc"].map(|name| (dir.join(name), scope))
+        })
+        .enumerate()
+        .filter(|(i, (path, _))| *i == 0 || path.is_file())
+        .map(|(_, config)| config)
+        .collect()
+}
+
+/// Servers out of an OpenCode config, which may hold comments whatever its
+/// extension. Version 1 lists them under `mcp` itself, each with a `type`;
+/// version 2 under `mcp.servers`, with settings such as `timeout` beside it, and
+/// still reads the old ones there.
+pub fn mcp_from_opencode(path: &Path, scope: &'static str) -> Vec<McpServer> {
+    let Some(value) = util::read_head(path, 64 * 1024)
+        .and_then(|text| serde_json::from_str::<Value>(&without_comments(&text)).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(mcp) = value.get("mcp").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let old: Value = mcp
+        .iter()
+        .filter(|(_, cfg)| cfg.get("type").is_some_and(Value::is_string))
+        .map(|(name, cfg)| (name.clone(), cfg.clone()))
+        .collect();
+    let mut out = servers_from(&old, scope);
+    out.extend(servers_from(
+        mcp.get("servers").unwrap_or(&Value::Null),
+        scope,
+    ));
+    out
+}
+
+/// JSONC as JSON: comments and trailing commas taken out, strings — a URL holds
+/// a `//` — left alone.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let taken = if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|c| {
+                let closes = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                closes
+            });
+            let len = end.map_or(rest.len(), |end| end + 2);
+            out.push_str(&rest[..len]);
+            len
+        } else if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if rest.starts_with("/*") {
+            rest.find("*/").map_or(rest.len(), |end| end + 2)
+        } else {
+            if matches!(c, '}' | ']') && out.trim_end().ends_with(',') {
+                out.truncate(out.trim_end().len() - 1);
+            }
+            out.push(c);
+            c.len_utf8()
+        };
+        rest = &rest[taken..];
+    }
+    out
+}
+
 /// Servers out of one key of a general config file — `mcpServers` for Claude,
-/// Gemini and Pi settings, `mcp` for OpenCode's `opencode.json`.
+/// Gemini and Pi settings.
 pub fn mcp_from_config(path: &Path, key: &str, scope: &'static str) -> Vec<McpServer> {
     let Some(text) = util::read_head(path, 64 * 1024) else {
         return Vec::new();
@@ -915,12 +987,51 @@ mod tests {
             r#"{"agent":{},"mcp":{"docs":{"type":"local","command":["docker","run","docs-mcp"]},"web":{"type":"remote","url":"https://mcp.example.dev"}}}"#,
         )
         .unwrap();
-        let servers = mcp_from_config(&config, "mcp", "user");
+        let servers = mcp_from_opencode(&config, "user");
         assert_eq!(servers.len(), 2);
         let docs = servers.iter().find(|s| s.name == "docs").unwrap();
         assert_eq!(docs.command.as_deref(), Some("docker run docs-mcp"));
         let web = servers.iter().find(|s| s.name == "web").unwrap();
         assert_eq!(web.command.as_deref(), Some("https://mcp.example.dev"));
+    }
+
+    /// OpenCode 2 nests its servers one level down with settings beside them,
+    /// reads the old spelling next to the new, and takes a commented file from
+    /// the project as well as the user.
+    #[test]
+    fn opencode_two_servers_are_read_from_a_commented_project_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".opencode")).unwrap();
+        fs::write(
+            dir.path().join(".opencode").join("opencode.jsonc"),
+            r#"{
+              // the "new" spelling
+              "mcp": {
+                "timeout": { "startup": 1000 },
+                "old": { "type": "local", "command": ["a", "say \"//hi\""], },
+                /* and the servers */
+                "servers": { "web": { "type": "remote", "url": "https://mcp.example.dev" } },
+              },
+            }"#,
+        )
+        .unwrap();
+        let mut servers: Vec<McpServer> = opencode_configs(&dir.path().to_string_lossy())
+            .iter()
+            .filter(|(_, scope)| *scope == "project")
+            .flat_map(|(path, scope)| mcp_from_opencode(path, scope))
+            .collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+        let read: Vec<_> = servers
+            .iter()
+            .map(|s| (s.name.as_str(), s.command.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("old", "a say \"//hi\""),
+                ("web", "https://mcp.example.dev")
+            ]
+        );
     }
 
     /// Devin's files live under `~/.config/devin` and `.devin/` — for a while
