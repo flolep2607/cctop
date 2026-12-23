@@ -655,7 +655,7 @@ pub fn antigravity_api_model(model: &str) -> String {
         "gemini-flash-worker-agy" => "gemini-3.8-flash",
         _ => {
             // `-xhigh` before `-high`, which it ends with.
-            let bare = ["-xhigh", "-high", "-medium", "-low"]
+            let bare = ["-xhigh", "-high", "-max", "-medium", "-low"]
                 .iter()
                 .find_map(|level| model.strip_suffix(level))
                 .unwrap_or(model);
@@ -1039,6 +1039,7 @@ mod tests {
         for (agy, api) in [
             ("gemini-4-neon-medium", "gemini/gemini-4-neon"),
             ("gemini-4-neon-xhigh", "gemini/gemini-4-neon"),
+            ("claude-opus-5-5-max", "claude-opus-5-5"),
             ("gemini-4-hydrogen-tiered-xhigh", "gemini/gemini-4-hydrogen"),
             ("gemini-3.8-flash-low", "gemini/gemini-3.8-flash"),
             ("gemini-pro-orchestrator-g1-pro", "gemini/gemini-4-argon"),

@@ -62,6 +62,9 @@ One line per step. Each step has `type` (`USER_INPUT`, `PLANNER_RESPONSE`,
   zero: a command that fails is still `DONE`. A failed edit's diff is kept
   as what the agent attempted, but its lines are not counted as added or
   removed.
+- **A `CHECKPOINT` is a compaction.** It is a model call over the whole
+  context, with its own token counts but no `model`, so it is billed as the
+  model used by the turn before it.
 - **Arguments are named in PascalCase, and double-encoded in
   `transcript.jsonl`.** For example, `"CommandLine": "\"git status\""`. The
   full log holds plain values. They are decoded where needed and renamed
@@ -79,7 +82,8 @@ choice is marked `ponytail:` in the code.
 ## Context
 
 The newest turn's whole prompt, measured against the window LiteLLM gives for
-the API model. When LiteLLM doesn't know that model, Gemini's default window
+the API model. Neon and Helium are the exception: `agy` gives them 512K tokens,
+half of what the API does. When LiteLLM doesn't know that model, Gemini's default window
 is used.
 
 ## What cctop will not do

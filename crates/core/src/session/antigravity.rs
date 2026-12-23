@@ -8,7 +8,8 @@
 //! carries `model`, `input_tokens`, `cache_read_tokens`, `output_tokens` and the
 //! `tool_calls` it made; each call is answered, in order, by a `GENERIC` step
 //! whose `status` is `ERROR` or `INVALID` when the call failed, or whose
-//! `exit_code` is non-zero when a command did.
+//! `exit_code` is non-zero when a command did. A `CHECKPOINT` is the context
+//! being compacted: a model call with tokens of its own and no `model`.
 //!
 //! The transcript holds no working directory and no title. Both come from
 //! `conversation_summaries.db` beside `brain/`, which also says which
@@ -220,6 +221,13 @@ fn read_into(
                 data.metrics.lines_removed += delta.removed as u64;
             }
         }
+        // Summarising the context is a call over all of it, billed to the model
+        // that was running: the step names none.
+        "CHECKPOINT" if !model.is_empty() => {
+            let api = pricing::antigravity_api_model(&model);
+            let ts = str_of(step, "created_at");
+            gemini::account_turn(data, breakdown, &model, &api, ts, &turn_tokens(step));
+        }
         _ => {}
     })?;
     Ok(model)
@@ -296,29 +304,49 @@ pub fn extract(path: &Path) -> SessionData {
     data
 }
 
-/// The newest model turn in the transcript's tail that `f` answers for.
-fn last_turn<T>(path: &Path, mut f: impl FnMut(&Value) -> Option<T>) -> Option<T> {
+/// The newest step in the transcript's tail that `f` answers for.
+fn last_step<T>(path: &Path, mut f: impl FnMut(&Value) -> Option<T>) -> Option<T> {
     util::scan_tail_escalating(path, |text| {
         text.lines().rev().find_map(|line| {
             let step: Value = serde_json::from_str(line.trim()).ok()?;
-            (str_of(&step, "type") == "PLANNER_RESPONSE").then_some(())?;
             f(&step)
         })
     })
 }
 
-/// Context-window use: the whole prompt the newest turn was sent.
+/// The window `agy` gives a model, where its docs put it below the API's: "up
+/// to 512K tokens" for Neon and Helium (docs/harnesses/antigravity/models.md),
+/// which LiteLLM lists at 1M. A prompt can run slightly past it before `agy`
+/// compacts.
+fn context_window(model: &str) -> u64 {
+    let api = pricing::antigravity_api_model(model);
+    let window = pricing::litellm_max_input_tokens(&api).unwrap_or(gemini::GEMINI_DEFAULT_CTX);
+    match api.as_str() {
+        "gemini/gemini-4-neon" | "gemini/gemini-helium" => window.min(524_288),
+        _ => window,
+    }
+}
+
+/// Context-window use: the whole prompt the newest turn was sent, and whether
+/// the context has been compacted since.
 pub fn extract_context(session: &Session) -> Option<ContextUsage> {
     let path = session.data_file.as_deref()?;
-    let (used, model) = last_turn(path, |step| {
-        let used = turn_tokens(step).input_total;
-        (used > 0).then(|| (used, str_of(step, "model").to_string()))
+    let mut compacted = false;
+    let (used, model) = last_step(path, |step| match str_of(step, "type") {
+        "CHECKPOINT" => {
+            compacted = true;
+            None
+        }
+        "PLANNER_RESPONSE" => {
+            let used = turn_tokens(step).input_total;
+            (used > 0).then(|| (used, str_of(step, "model").to_string()))
+        }
+        _ => None,
     })?;
     Some(ContextUsage {
         used,
-        max: pricing::litellm_max_input_tokens(&pricing::antigravity_api_model(&model))
-            .unwrap_or(gemini::GEMINI_DEFAULT_CTX),
-        compacted: false,
+        max: context_window(&model),
+        compacted,
     })
 }
 
@@ -328,7 +356,7 @@ pub fn extract_last_tool(session: &Session) -> String {
         .data_file
         .as_deref()
         .and_then(|path| {
-            last_turn(path, |step| {
+            last_step(path, |step| {
                 step.get("tool_calls")?
                     .as_array()?
                     .iter()
@@ -493,6 +521,33 @@ mod tests {
         assert!(!data.metrics.tool_details["edit_file"][0].failed);
     }
 
+    /// A compaction is a billed call over the whole context, and marks the
+    /// context compacted until the next turn.
+    #[test]
+    fn a_checkpoint_is_billed_and_marks_the_context_compacted() {
+        let body = format!(
+            "{PARENT}{}\n",
+            r#"{"type":"CHECKPOINT","created_at":"2026-11-21T17:39:04Z","input_tokens":500000,"cache_read_tokens":7,"output_tokens":40}"#
+        );
+        let dir = app("checkpoint", &[(P, "", &body)]);
+        let mut session = Session::new(Provider::Antigravity, P.into());
+        session.data_file = Some(transcript_in(&dir, P));
+        let data = extract(&transcript_in(&dir, P));
+        let context = extract_context(&session).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(data.tokens.input_total, 502_207);
+        assert_eq!(data.tokens.output, 55);
+        assert_eq!(data.models, vec!["gemini-test"]);
+        assert_eq!((context.used, context.compacted), (1200, true));
+    }
+
+    #[test]
+    fn neon_and_helium_have_the_window_agy_gives_them() {
+        assert_eq!(context_window("gemini-4-neon-xhigh"), 524_288);
+        assert_eq!(context_window("gemini-pro-orchestrator-neon"), 524_288);
+        assert_eq!(context_window("gemini-helium-high"), 524_288);
+    }
+
     #[test]
     fn subagents_fold_into_their_parent_and_are_not_rows() {
         let dir = app("swarm", &[(P, "", PARENT), (C, P, CHILD)]);
@@ -540,6 +595,7 @@ mod tests {
 
         let context = context.expect("a context figure");
         assert_eq!(context.used, 1200);
+        assert!(!context.compacted);
         assert_eq!(context.max, gemini::GEMINI_DEFAULT_CTX);
         assert_eq!(last_tool, "edit_file");
     }
