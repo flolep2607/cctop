@@ -695,6 +695,10 @@ fn run_tool(name: &str, args: Value) -> Result<String, String> {
         return spawn_agent(parse(name, args)?);
     }
 
+    // Again on every call: another cctop may have fetched new rates since, and
+    // a server still on the old ones would reparse, and overwrite, a cache
+    // that is right.
+    cctop_core::pricing::load_cached_pricing();
     let mut loader = Loader::new();
     let sessions = loader.load(Plan::Retail);
 
