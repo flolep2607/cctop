@@ -396,7 +396,10 @@ pub fn info(
         Provider::Codex => format!("codex resume {}", session.session_id),
         Provider::Cursor => "Open from Cursor history".to_string(),
         Provider::Devin => "Open from Devin history".to_string(),
-        Provider::Gemini => "gemini, then /chat resume".to_string(),
+        Provider::Gemini => session.resume_argv().map_or_else(
+            || "gemini, then /chat resume".to_string(),
+            |argv| argv.join(" "),
+        ),
         Provider::OpenCode => format!("opencode --session {}", session.session_id),
         Provider::Pi => format!("pi --session {}", session.session_id),
         Provider::Vibe => format!("vibe --resume {}", session.session_id),

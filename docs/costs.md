@@ -99,8 +99,8 @@ of the database it points at, because the transcript has to sit beside it.
 Caches live in `~/.cache/cctop/`.
 
 Gemini and Windsurf sessions are read from disk but not matched to a running
-process: neither takes a session id on its command line, so there is nothing to
-tie a PID to a transcript. Their rows always read as stopped, and the CPU and
+process: neither normally has a session id on its command line, so there is
+nothing to tie a PID to a transcript. Their rows always read as stopped, and the CPU and
 memory columns stay blank rather than showing another session's figures.
 
 The left status dot is green while an agent is working, amber after its latest

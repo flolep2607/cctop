@@ -686,10 +686,13 @@ impl Session {
     /// The command that reopens this session in a terminal, if its provider
     /// has one.
     ///
-    /// `None` is a real answer, not a gap to be filled in later: Cursor, Gemini
-    /// and Windsurf keep their conversations inside an editor or a UI of their
-    /// own, and there is no CLI invocation that picks one back up. Callers show
-    /// the transcript's path for those instead of guessing at a flag.
+    /// `None` is a real answer: Windsurf keeps its conversations inside an
+    /// editor, with no CLI invocation that picks one back up. Callers show the
+    /// transcript's path instead of guessing at a flag.
+    ///
+    /// Cursor's older `cursor-agent` does take `--resume <chat id>`. It is not
+    /// offered because nobody has checked that a transcript's id is that chat
+    /// id, or that the command opens a chat started in the editor.
     pub fn resume_argv(&self) -> Option<Vec<String>> {
         // A `_pid_` id names a process, not a conversation — proc::collect
         // mints it precisely because no transcript claimed the agent — so
@@ -697,6 +700,8 @@ impl Session {
         if self.process_only() {
             return None;
         }
+        // Gemini resumes by the id inside the chat, not by the row's.
+        let gemini_id;
         let argv = match self.provider {
             Provider::Claude => vec!["claude", "--resume", &self.session_id],
             Provider::Codex => vec!["codex", "resume", &self.session_id],
@@ -705,7 +710,11 @@ impl Session {
             Provider::Pi => vec!["pi", "--session", &self.session_id],
             Provider::Vibe => vec!["vibe", "--resume", &self.session_id],
             Provider::Antigravity => vec!["agy", "--conversation", &self.session_id],
-            Provider::Cursor | Provider::Gemini | Provider::Windsurf => {
+            Provider::Gemini => {
+                gemini_id = gemini::chat_id(self.data_file.as_deref()?)?;
+                vec!["gemini", "--resume", &gemini_id]
+            }
+            Provider::Cursor | Provider::Windsurf => {
                 return None;
             }
         };
@@ -1077,7 +1086,7 @@ mod tests {
         assert_eq!(theirs[0].last_active, "2026-09-02T12:00:00Z");
     }
 
-    /// Each harness spells resuming differently, and the three that cannot be
+    /// Each harness spells resuming differently, and the ones that cannot be
     /// resumed from a shell must say so rather than producing a command that
     /// looks plausible and does nothing.
     #[test]
@@ -1107,8 +1116,28 @@ mod tests {
             argv(Provider::Antigravity),
             Some(vec!["agy".into(), "--conversation".into(), "sid".into()])
         );
-        for provider in [Provider::Cursor, Provider::Gemini, Provider::Windsurf] {
+        for provider in [Provider::Cursor, Provider::Windsurf] {
             assert_eq!(argv(provider), None, "{provider:?} has no resume command");
+        }
+        // Gemini's id is in the chat, whose file name is what the row goes by.
+        assert_eq!(argv(Provider::Gemini), None);
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            r#"{"sessionId":"79709c93-aaaa","projectHash":"x"}"#,
+            "{\n  \"sessionId\": \"79709c93-aaaa\",\n  \"messages\": []\n}",
+        ] {
+            let chat = dir.path().join("session-2026-05-14T17-34-79709c93.jsonl");
+            std::fs::write(&chat, body).unwrap();
+            let mut gemini = Session::new(Provider::Gemini, "session-x".into());
+            gemini.data_file = Some(chat);
+            assert_eq!(
+                gemini.resume_argv(),
+                Some(vec![
+                    "gemini".into(),
+                    "--resume".into(),
+                    "79709c93-aaaa".into()
+                ])
+            );
         }
     }
 

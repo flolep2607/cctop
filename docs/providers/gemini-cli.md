@@ -81,11 +81,15 @@ transcript says which tier it ran on. See
 consumed but not how full the window was afterwards, and the two are not the
 same number.
 
-**No live process.** Gemini takes no session id on its command line, so there is
-nothing to tie a PID to a chat file; Gemini is not among the providers
+**No live process.** A `gemini` started plainly has no session id on its command
+line, so there is nothing to tie a PID to a chat file; Gemini is not among the providers
 `proc::could_be_agent` recognises at all. Rows always read as stopped and the
 CPU and memory columns stay blank rather than borrowing another session's
-figures. `Session::resume_argv` is `None` for the same reason.
+figures.
+
+A chat can be resumed: `Session::resume_argv` is `gemini --resume <sessionId>`,
+with the id read from the chat's header, because the filename the row goes by
+holds only the start of it.
 
 Tool outcomes *are* recorded — a call's `status == "error"` — so `ERR%` is real
 here, unlike Pi's.
