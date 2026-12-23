@@ -111,6 +111,7 @@ pub mod util;
 pub mod watch;
 pub mod webpush;
 pub mod worktree;
+pub mod worktree_state;
 pub mod ws;
 pub mod yolo;
 pub mod yolo_log;

@@ -405,7 +405,7 @@ fn reverts_named(body: &str) -> Vec<String> {
 ///
 /// `HEAD` only when neither exists, for a repository whose one branch has
 /// some other name.
-fn default_refs(root: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn default_refs(root: &Path) -> Result<Vec<String>, String> {
     let listed = git(
         root,
         &[
