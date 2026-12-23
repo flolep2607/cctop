@@ -64,6 +64,14 @@ harness here answers "what is it doing" by reading the last 64 KB; a single
 pretty-printed JSON file has no records to walk, and a seek into its middle
 lands in the middle of a string. So `live_state`, `extract_last_tool` and
 `extract_context` all read the database instead, and `session::live_state` hands
+**Not every session has a transcript.** On one real machine four of eight had
+none, with hundreds of messages in the database. Such a session is listed as long
+as `message_nodes` has a row for it, and `extract_from_db` counts its tools,
+failures and changed lines from `tool_call_state`. Its token columns stay empty:
+the messages carry per-request counts, but on sessions with both stores they do
+not add up to the transcript's totals. The conversation view says there is no
+transcript to show.
+
 Devin over before the tail walk starts. The conversation reader reads the whole
 document for the same reason, through its own `read_devin` rather than
 `extract::for_each_jsonl`.

@@ -2432,9 +2432,8 @@ pub fn effective_mtime_ms(session: &Session) -> u64 {
             .map(|p| crate::config::file_mtime_ms(p))
             .max()
             .unwrap_or(0),
-        Provider::Codex | Provider::Devin | Provider::Gemini | Provider::Pi => {
-            crate::config::file_mtime_ms(f)
-        }
+        Provider::Codex | Provider::Gemini | Provider::Pi => crate::config::file_mtime_ms(f),
+        Provider::Devin => devin::mtime_ms(f),
         // A Vibe session is a directory written in three places.
         Provider::Vibe => vibe::mtime_ms(f),
         // Every OpenCode session shares one WAL-backed database, as every

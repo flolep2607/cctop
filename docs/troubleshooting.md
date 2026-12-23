@@ -27,12 +27,6 @@ pricing, whether the parsers are reading what they found (below), the cache and
 whether it is writable, the hooks report, and which of the three backends
 behind `s` this machine actually has.
 
-One harness is missing from that list: Devin has no row in the Session sources
-section, so a Devin install that is not being read says nothing here. Its
-directory is `~/.local/share/devin/cli` (or the parent of `$CHISEL_SESSION_DB`),
-and the count is the sessions that have both a database row and a transcript
-beside it.
-
 `cctop doctor --host devbox` adds a section that makes the ssh round trip for
 real, which is the only honest test of it — and reports ssh's own words back
 with the fix that matches them, since a key that needs a passphrase and a
