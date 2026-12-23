@@ -1022,6 +1022,65 @@ fn new_tab_peer() {
     snap("new_tab_peer", &mut app);
 }
 
+/// The launcher with launches to start again: each row in full, on as many
+/// lines as that takes — YOLO in the colour of a warning, the account, the
+/// machine and how it is reached — and one that cannot be, with why.
+#[test]
+fn new_tab_recent() {
+    use super::recent::Recent;
+    use cctop_core::recent::{Place, RecentLaunch};
+    let mut app = fixture();
+    let here = RecentLaunch {
+        place: Place::Here,
+        host: None,
+        dir: "/srv/web".into(),
+        agent: "claude".into(),
+        account: Some("work".into()),
+        model: Some("opus".into()),
+        permissions: "bypass".into(),
+        count: 3,
+        last: 0,
+    };
+    let there = RecentLaunch {
+        place: Place::Peer,
+        host: Some("computer36".into()),
+        dir: "/srv/a-long-way-down/to/the/one/folder/where/the/api/lives".into(),
+        agent: "codex".into(),
+        account: None,
+        model: None,
+        permissions: "ask".into(),
+        ..here.clone()
+    };
+    let left = RecentLaunch {
+        dir: "/srv/old".into(),
+        agent: "shell".into(),
+        ..there.clone()
+    };
+    app.launch_offer = vec![
+        tabs::Choice::Start(vec!["codex".into()]),
+        tabs::Choice::Start(vec!["/bin/sh".into()]),
+    ];
+    for (n, (launch, gone)) in [
+        (here, None),
+        (there, None),
+        (left, Some("computer36 is offline".to_string())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.launch_offer
+            .push(tabs::Choice::Recent(Box::new(Recent { n, launch, gone })));
+    }
+    app.launch_into = LaunchInto::Tab;
+    app.launch_cursor = 2;
+    app.mode = Mode::Launch;
+    snap("new_tab_recent", &mut app);
+
+    // Too short for all of it: the last is not whole, so its key is not live.
+    draw(&mut app, (80, 14));
+    assert_eq!(*app.recent_drawn.borrow(), [0]);
+}
+
 /// The directory field with a sibling on the Cloudflare account offered
 /// beside the ssh hosts, then that sibling in the field, offering the
 /// projects its rows report.

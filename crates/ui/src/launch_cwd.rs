@@ -11,7 +11,7 @@ use super::*;
 
 /// The hosts in `~/.ssh/config`. Not read under test, where the person
 /// running the tests has a config of their own that no test should depend on.
-fn ssh_hosts() -> Vec<cctop_core::ssh_config::Host> {
+pub(super) fn ssh_hosts() -> Vec<cctop_core::ssh_config::Host> {
     match cfg!(test) {
         true => Vec::new(),
         false => cctop_core::ssh_config::hosts(),

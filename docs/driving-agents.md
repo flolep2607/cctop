@@ -309,6 +309,35 @@ repaints constantly (a spinner's elapsed counter alone ticks every second), so
 two seconds of a still screen means the agent is waiting on you. That needs no
 per-harness parsing and works for anything you open in a tab, shells included.
 
+### Another machine's own agents
+
+On a machine linked through your Cloudflare account, the launcher asks that
+machine's cctop what it has and lists those agents and its shell, not the ones
+installed here. Until it answers, or when it cannot (a cctop too old to say),
+the list is this machine's, with a line under it saying so. One served with
+actions off starts nothing, and says that instead.
+
+### Starting one again
+
+The launcher keeps the last launches that worked under `Start again`, the ones
+used often and lately first, up to five. `1` to `5` starts one, and so does
+`Enter` on it. Each is written out in full: the agent, its permissions (YOLO in
+red), its model, the account, the machine and how it is reached, and the folder.
+That is what starts, whatever the launcher's own options are set to, and those
+are left as they were.
+
+A row whose folder, agent, account or machine is gone says so and does not
+start. Nor does one that would now run differently: a host that has since got
+its own `claude` no longer runs this machine's in a sandbox. On an ssh host the
+folder and the agent are checked when you press the key, which connects to it;
+any other key calls that off. A row only partly on screen is scrolled into view
+by its key, and started by the next press.
+
+A launch is remembered once it has run for ten seconds (on another machine,
+counted from when that was reached), so one that failed never gets on the list. Only
+what the row shows is kept, never a prompt, a token or an environment, in
+`~/.cache/cctop/recent-launches.json`; delete the file to forget them.
+
 ### Recording a pane
 
 `Alt+Shift+C` records the focused pane to an [asciinema](https://asciinema.org)

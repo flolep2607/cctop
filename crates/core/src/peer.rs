@@ -404,6 +404,24 @@ impl Peer {
         }
     }
 
+    /// Ask this sibling which agents it has, on the route its own page and the
+    /// web launcher ask, `/api/agents` — or why it did not say.
+    ///
+    /// Blocks for up to [`HTTP_TIMEOUT`], so never on the thread that draws.
+    pub fn ask_agents(&self) -> Result<Agents, String> {
+        let answer = self.send("GET", "/api/agents", "", None)?;
+        match answer.status {
+            200 => serde_json::from_slice::<serde_json::Value>(&answer.body)
+                .ok()
+                .as_ref()
+                .and_then(sane_agents)
+                .ok_or_else(|| "its answer does not read".to_string()),
+            404 => Err("its cctop is too old to say".to_string()),
+            // It goes on screen, and is another machine's text.
+            _ => Err(refusal(&answer).replace(char::is_control, " ")),
+        }
+    }
+
     /// Asked even when the account's listing says the tunnel is down: that
     /// listing is refreshed only every [`REDISCOVER`], and Cloudflare's own
     /// status trails a connector coming back. Trusting it kept a machine that
@@ -868,6 +886,30 @@ fn sane_accounts(named: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<S
             (agent, kept)
         })
         .collect()
+}
+
+/// What a sibling said it can start: see [`Peer::ask_agents`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agents {
+    pub names: Vec<String>,
+    /// Whether it starts anything at all: a `cctop serve` with actions off
+    /// lists its agents and refuses every launch.
+    pub actions: bool,
+}
+
+/// The agents in another machine's `/api/agents` answer: the ones this cctop
+/// knows by name, each once and in its own order, whatever else was said.
+/// `None` when there is no list in it.
+fn sane_agents(said: &serde_json::Value) -> Option<Agents> {
+    let there = said["agents"].as_array()?;
+    Some(Agents {
+        names: crate::alias::AGENTS
+            .split_whitespace()
+            .filter(|known| there.iter().any(|a| a.as_str() == Some(known)))
+            .map(str::to_string)
+            .collect(),
+        actions: said["actions"].as_bool() != Some(false),
+    })
 }
 
 fn accounts_stale(machine: &str) -> bool {
@@ -1529,6 +1571,33 @@ mod tests {
         flaky.ask_accounts();
         assert_eq!(accounts("acct-flaky", "claude"), ["default", "work"]);
         assert!(accounts("acct-never", "claude").is_empty());
+    }
+
+    /// A sibling's agents are read off its `/api/agents`, cut to the names
+    /// this cctop knows; one that did not say is never one that has none.
+    #[test]
+    fn a_siblings_agents_are_cut_to_the_known_ones() {
+        let ask = |status, body| {
+            let (url, seen) = fake::sibling(status, body);
+            let said = Peer::fixed("agents", &url, fake::SECRET).ask_agents();
+            assert_eq!(seen.lock().unwrap().as_slice(), ["/api/agents"]);
+            said
+        };
+        let said = ask(
+            200,
+            r#"{"actions":true,"agents":["opencode","rm -rf","codex",7,"codex","\u001b[2J"]}"#,
+        )
+        .unwrap();
+        assert!(said.actions);
+        let mut names = said.names;
+        names.sort();
+        assert_eq!(names, ["codex", "opencode"]);
+        let off = ask(200, r#"{"actions":false,"agents":[]}"#).unwrap();
+        assert!(!off.actions && off.names.is_empty());
+        let old = ask(404, "404 Not Found: no such page").unwrap_err();
+        assert!(old.contains("too old"), "{old}");
+        assert!(ask(500, "busy").is_err());
+        assert!(ask(200, r#"{"agents":"claude"}"#).is_err());
     }
 
     /// A sibling's version is read off its poll's answer, and one too old to

@@ -198,6 +198,7 @@ pub(crate) fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
             "{new_tab} or Alt+n",
             "New tab: an agent or a shell, here or on another machine, or one still running",
         ),
+        item("  1-5", "In it: start one of the last launches again"),
         item(
             "  →",
             "In it: the agent's model, account, permissions, worktree",

@@ -54,6 +54,7 @@ mod qr;
 mod rave;
 mod reader;
 mod recall;
+mod recent;
 mod remote;
 pub mod render;
 mod runloop;
@@ -999,6 +1000,21 @@ pub struct App {
     /// reshuffles under a cursor means Enter starts something other than the row
     /// highlighted. It also keeps a `rmux` subprocess out of the draw loop.
     pub launch_offer: Vec<tabs::Choice>,
+    /// The launches the launcher offers to make again, as they were on file
+    /// when it opened. See [`recent`].
+    pub launch_recent: Vec<cctop_core::recent::RecentLaunch>,
+    /// Why one of them, by its place there, was refused since.
+    pub recent_refused: HashMap<usize, String>,
+    /// The one that starts once its host has answered.
+    pub recent_wait: Option<usize>,
+    /// The ones wholly on screen in the last frame, which are the only ones a
+    /// key may start: what a launch may do is read before it is made.
+    /// Written by the draw, which has the app only to read.
+    pub recent_drawn: std::cell::RefCell<Vec<usize>>,
+    /// Launches not yet known to have worked.
+    pub launch_unproven: Vec<recent::Unproven>,
+    /// What each sibling asked said it can start: `None` until it answers.
+    pub peer_agents: HashMap<String, Option<Result<cctop_core::peer::Agents, String>>>,
     /// Where the launcher's pick will go.
     pub launch_into: LaunchInto,
     /// Directory cctop was started in. Fresh tabs start here, rather than in
@@ -1402,6 +1418,12 @@ impl App {
             listener: None,
             launch_cursor: 0,
             launch_offer: Vec::new(),
+            launch_recent: Vec::new(),
+            recent_refused: HashMap::new(),
+            recent_wait: None,
+            recent_drawn: Default::default(),
+            launch_unproven: Vec::new(),
+            peer_agents: HashMap::new(),
             launch_into: LaunchInto::Tab,
             launch_root: std::env::current_dir().ok(),
             launch_cwd: None,

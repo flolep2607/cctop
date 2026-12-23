@@ -772,7 +772,12 @@ impl App {
 
     fn on_key_launch(&mut self, key: KeyEvent) {
         let n = self.launch_choices().len().max(1);
+        // Any key is a change of mind about a launch still waiting on its
+        // host, which must not open a tab over whatever comes next.
+        self.recent_wait = None;
         match key.code {
+            // One of the launches listed to be made again, by its number.
+            KeyCode::Char(c @ '1'..='9') => self.start_recent(c as usize - '1' as usize),
             // Backing out of the launcher abandons the handoff with it: a brief
             // left pending would be typed at whatever agent is started next,
             // which by then is an unrelated one.
@@ -789,13 +794,16 @@ impl App {
             // absent rather than inert on the machines that have never had two.
             KeyCode::Char('p') => self.cycle_launch_profile(),
             // `c` for the directory it will start in. Not offered while
-            // reattaching: that agent is already somewhere, and the footer says
-            // so — a path typed there would be quietly ignored.
-            KeyCode::Char('c') if !self.launch_is_reattach() => self.edit_launch_cwd(),
+            // reattaching or starting a launch again: either already has a
+            // place, and a path typed there would be quietly ignored.
+            KeyCode::Char('c') if !self.launch_is_placed() => self.edit_launch_cwd(),
             // The harness's own options — model, account, permissions,
             // worktree. Enter does not go through them: it starts at once,
             // with whatever they say, as it always has.
             KeyCode::Right | KeyCode::Char('l') => self.open_launch_options(),
+            KeyCode::Enter if self.picked_recent().is_some() => {
+                self.start_recent(self.picked_recent().unwrap_or_default())
+            }
             KeyCode::Enter => {
                 // A row that cannot go where the launcher points says why and
                 // leaves the launcher up, to pick another row or another place.
@@ -2399,10 +2407,13 @@ impl App {
             // picked, starts it — so no single stray click starts an agent.
             if let Some(i) = layout.launch_row_at(ev.column, ev.row) {
                 match i == self.launch_cursor {
-                    true => {
-                        self.mode = Mode::List;
-                        self.launch_selected();
-                    }
+                    true => match self.picked_recent() {
+                        Some(n) => self.start_recent(n),
+                        None => {
+                            self.mode = Mode::List;
+                            self.launch_selected();
+                        }
+                    },
                     false => {
                         self.launch_cursor = i;
                         self.needs_redraw = true;

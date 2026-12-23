@@ -637,6 +637,7 @@ Tabs and splits, from anywhere including inside a running agent:
 | Key | Action |
 |---|---|
 | `t` or `Alt+n` | New tab: an agent, a shell, an ssh host, or one still running |
+| `1`–`5` in it | Start one of the [last launches](driving-agents.md#starting-one-again) again |
 | `Alt+v` / `Alt+s` | Split the current tab right / down |
 | `Alt+←` / `Alt+→` | Previous / next tab |
 | `Alt+1`–`9` | Jump to a tab; `Alt+1` is the dashboard |
