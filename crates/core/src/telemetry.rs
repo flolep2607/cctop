@@ -123,7 +123,10 @@ fn off_because(
         return Some("DO_NOT_TRACK is set");
     }
     if setting == Some(false) {
-        return Some("turned off in config.toml (`cctop telemetry on` to undo)");
+        return Some(
+            "turned off in config.toml, or config.toml could not be read \
+             (`cctop telemetry on` to undo)",
+        );
     }
     None
 }
