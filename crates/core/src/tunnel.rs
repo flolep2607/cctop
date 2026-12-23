@@ -234,14 +234,14 @@ pub fn start_while(
                 // Share hostnames only with a front to send them to: one
                 // routed anywhere else would be a road nobody vetted.
                 let share = account.share_hostname.as_deref().zip(share_front);
-                let shares = Some(SHARES.lend(handle.routes().clone(), handle.hostname(), share));
+                let shares = SHARES.lend(handle.routes().clone(), handle.hostname(), share);
                 sync_link();
-                watch_link(SHARES.generation());
+                watch_link(shares.generation);
                 return Ok(Tunnel {
                     url: handle.url().to_string(),
                     kind: Kind::Account,
                     fallback: None,
-                    _shares: shares,
+                    _shares: Some(shares),
                     handle: Some(handle),
                     _lock: Some(lock),
                     runtime,
@@ -534,10 +534,10 @@ fn watch_link(generation: u64) {
                     .map(|m| (m.modified().ok(), m.len()))
             };
             let mut seen = stamp();
-            while SHARES.generation() == generation {
+            while SHARES.holds(generation) {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let now = stamp();
-                if now != seen && SHARES.generation() == generation {
+                if now != seen && SHARES.holds(generation) {
                     seen = now;
                     sync_link();
                 }
@@ -753,6 +753,14 @@ impl Shares {
             lease.routes.remove(old);
         }
         *default = new.to_string();
+    }
+
+    /// Whether the loan made as `generation` still stands. Not the same as
+    /// the counter still being there, which a lost quick tunnel moves too.
+    fn holds(&self, generation: u64) -> bool {
+        self.locked()
+            .as_ref()
+            .is_some_and(|lease| lease.generation == generation)
     }
 
     fn generation(&self) -> u64 {
@@ -1317,6 +1325,19 @@ mod tests {
             "the request itself would hammer it"
         );
         assert!(no_quick_either(&limited, None).transient);
+    }
+
+    /// A quick share tunnel lost beside the account's must not end what
+    /// follows the account's loan.
+    #[test]
+    fn a_loan_outlives_the_shares_lost_beside_it() {
+        static SHARES: Shares = Shares::new();
+        let lent = SHARES.lend(Routes::new(7777), "cctop.example.com", None);
+        let generation = lent.generation;
+        SHARES.bump();
+        assert!(SHARES.holds(generation));
+        drop(lent);
+        assert!(!SHARES.holds(generation));
     }
 
     /// A live end whose goodbye takes the runtime a few turns to say.
