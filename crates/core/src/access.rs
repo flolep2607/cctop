@@ -772,6 +772,8 @@ fn describe_permission(permission: hook::Permission) -> &'static str {
         hook::Permission::Ask => "asks before anything it is not already allowed to do",
         hook::Permission::AcceptEdits => "writes files without asking; everything else still asks",
         hook::Permission::Plan => "reading and planning only — it cannot act yet",
+        hook::Permission::Auto => "runs commands without asking; a model checks each one first",
+        hook::Permission::DontAsk => "never asks; what is not already allowed is refused",
         hook::Permission::Bypass => "asks about nothing at all",
     }
 }

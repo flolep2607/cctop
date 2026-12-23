@@ -135,7 +135,9 @@ the page was unreachable. `footer_hide = "provider"` leaves the line off.
 ## `PERM` — how much a session asks
 
 **PERM** is how much a session asks before it acts: `ask`, `edits` (writes files
-unasked), `plan` (cannot act at all), or a red `BYPASS` for one started with
+unasked), `plan` (cannot act at all), `auto` (runs commands unasked, each checked
+by a model first), `deny` (Claude Code's `dontAsk`: refuses instead of asking), or
+a red `BYPASS` for one started with
 `--dangerously-skip-permissions`. Read from the transcript, and kept current by
 the session's own hooks when it has them. `─` means the harness does not record
 it — today Claude Code and Devin do. Devin's is its `--permission-mode`, read out
