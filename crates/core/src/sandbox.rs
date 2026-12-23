@@ -1407,18 +1407,31 @@ fn remote(
     cmd.args(mux_args(socket))
         .arg(ssh_dest(host))
         .arg("--")
-        .arg(remote_line(&head, &nonce, &cwd.to_string_lossy()));
+        .arg(remote_line(
+            &head,
+            cwd_file.map(|_| nonce.as_str()),
+            &cwd.to_string_lossy(),
+        ));
     let mut stderr = std::io::stderr();
     let (code, cwd_now) = run_remote(cmd, &nonce, &mut stderr)?;
     if let (Some(dir), Some(file)) = (cwd_now, cwd_file) {
         let _ = std::fs::write(file, format!("{}\n", inbound(dir, map)));
     }
     if code == 255 {
-        let _ = writeln!(
-            stderr,
-            "cctop sandbox: ssh to {host} exited 255 — the connection failed, or the command \
-             itself exited 255."
-        );
+        // Without the master each call logs in afresh, which works for a key
+        // and cannot for a password: the terminal to ask on is the agent's.
+        let _ = match is_up(socket, host) {
+            true => writeln!(
+                stderr,
+                "cctop sandbox: ssh to {host} exited 255 — the connection failed, or the \
+                 command itself exited 255."
+            ),
+            false => writeln!(
+                stderr,
+                "cctop sandbox: the connection to {host} was lost. If {host} needs a password \
+                 or a key prompt, quit the agent and start the sandbox again."
+            ),
+        };
     }
     Ok(code)
 }
@@ -1490,8 +1503,16 @@ exit "$rc""#;
 /// `nonce`, which [`Strip`] takes back out — no second round trip to fetch a
 /// file, and nothing left behind on the host. Only after `&&`, as Claude
 /// Code's own was: a failed command leaves the directory where it was.
-fn remote_line(head: &str, nonce: &str, cwd: &str) -> String {
-    let command = format!("{head} && printf '\\n{nonce}%s\\n' \"$(pwd -P)\" >&2");
+///
+/// With no `nonce` nobody asked for the directory, and the command goes as it
+/// is. Only Claude Code's is known to be something `&&` may follow: any other
+/// may end in a heredoc, `&` or a newline, where the addition is a syntax error
+/// or, worse, a line of the file being written.
+fn remote_line(head: &str, nonce: Option<&str>, cwd: &str) -> String {
+    let command = match nonce {
+        Some(nonce) => format!("{head} && printf '\\n{nonce}%s\\n' \"$(pwd -P)\" >&2"),
+        None => head.to_string(),
+    };
     format!(
         "exec bash -c {} cctop-sandbox {} {}",
         sh_quote(WATCHDOG),
@@ -2534,7 +2555,7 @@ mod tests {
         cmd.args(mux_args(Path::new("/nonexistent.sock")))
             .arg("box")
             .arg("--")
-            .arg(remote_line(command, &nonce, &cwd.to_string_lossy()))
+            .arg(remote_line(command, Some(&nonce), &cwd.to_string_lossy()))
             .stdout(Stdio::null());
         let mut err = Vec::new();
         let (code, dir) = run_remote(cmd, &nonce, &mut err).expect("ran");
@@ -2624,7 +2645,7 @@ mod tests {
             .arg("--")
             .arg(remote_line(
                 &format!("eval '{token} 30'"),
-                &nonce(),
+                Some(&nonce()),
                 &tmp.path().to_string_lossy(),
             ))
             .stdin(Stdio::piped())
