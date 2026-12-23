@@ -1012,7 +1012,9 @@ fn line_of(value: Value) -> String {
 /// cctop reads transcripts of running sessions routinely. Stopping rather than
 /// skipping keeps a half-written line from being read as a whole record.
 fn lines(path: &Path) -> impl Iterator<Item = Result<Value, serde_json::Error>> {
-    let reader = std::fs::File::open(path).ok().map(BufReader::new);
+    let reader = cctop_discovery::archive::open(path)
+        .ok()
+        .map(BufReader::new);
     Box::new(reader.into_iter().flat_map(|mut r| {
         std::iter::from_fn(move || {
             let mut line = String::new();

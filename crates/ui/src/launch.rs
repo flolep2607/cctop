@@ -506,7 +506,10 @@ impl App {
             _ => "Resumed",
         };
         let warning = match verb {
-            "Resumed" => cctop_core::archive::restore_for_resume(session),
+            "Resumed" => match cctop_core::archive::restore_for_resume(session) {
+                Ok(warning) => warning,
+                Err(why) => return self.set_status(format!("Not resumed: {why}")),
+            },
             _ => None,
         };
         self.open_tab(
@@ -816,9 +819,11 @@ impl App {
             }
         }
 
-        // A failure here loses nothing: the archive keeps what it could not put
-        // back, and the restart is still the one that was asked for.
-        let _ = cctop_core::archive::restore_for_resume(&session);
+        // Subagents that could not be put back are still in the archive, and
+        // the restart is the one that was asked for without them.
+        if let Err(why) = cctop_core::archive::restore_for_resume(&session) {
+            return Restart::Declined(why);
+        }
         let resumed =
             cctop_core::rmux::name_for_session(session.provider.as_str(), &session.session_id);
         let cwd = session.work_dir();
@@ -1697,6 +1702,51 @@ mod tests {
         // The same row, once its agent is the one in the tab.
         app.sessions[0].process.as_mut().unwrap().process_list[0].pid = in_tab;
         assert!(restart(&app).enabled(), "{:?}", restart(&app).blocked);
+    }
+
+    /// `claude --resume` on a transcript that is not there would open a tab
+    /// that says so and closes, and the archive would never be mentioned.
+    #[test]
+    fn an_archived_conversation_that_cannot_be_restored_opens_no_tab() {
+        use cctop_core::archive;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        archive::add_test_home(&home);
+        let id = "11111111-2222-4333-8444-555555555555";
+        let main = home.join(format!(".claude/projects/-w/{id}.jsonl"));
+        let single = archive::single(&main).unwrap();
+        std::fs::create_dir_all(single.parent().unwrap()).unwrap();
+        std::fs::write(&single, "not an archive").unwrap();
+
+        let mut app = test_app();
+        let mut session = cctop_core::session::Session::new(Provider::Claude, id.into());
+        session.data_file = Some(main);
+        session.archived = true;
+        app.sessions = vec![session];
+        app.visible = vec![Row::Session(0)];
+        app.selected = 0;
+        // What `y` copies works outside cctop too.
+        app.bottom_tab = 0;
+        app.copy_selection();
+        let copied = app.status().expect("copied").to_owned();
+        assert!(copied.contains("cctop archive restore 1111"), "{copied}");
+        assert_eq!(
+            crate::columns::render_cell(
+                crate::columns::ColumnId::Status,
+                &app.sessions[0],
+                &chrono::Utc::now()
+            ),
+            "◌"
+        );
+
+        app.resume_now();
+        assert!(app.tabs.is_empty());
+        let status = app.status().expect("nothing was said");
+        assert!(
+            status.contains("Not resumed: it could not be restored"),
+            "{status}"
+        );
+        assert!(single.exists());
     }
 
     #[test]

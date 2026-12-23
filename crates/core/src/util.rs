@@ -1153,13 +1153,13 @@ pub fn b64_decode(input: &str) -> Option<Vec<u8>> {
     LENIENT.decode(folded).ok()
 }
 
-/// Read at most `max_bytes` from the start of a file.
+/// Read at most `max_bytes` from the start of a file, or of an archived
+/// transcript.
 pub fn read_head(path: &Path, max_bytes: usize) -> Option<String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let f = cctop_discovery::archive::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 

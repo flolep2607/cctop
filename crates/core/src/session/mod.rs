@@ -334,6 +334,10 @@ pub struct Session {
     /// archive (see [`crate::archive`]): what they spent and said still counts,
     /// and there is nothing to resume.
     pub leftover: bool,
+    /// The conversation is only in the archive. It is the same row as before,
+    /// and resuming it from cctop puts it back first; Claude Code by itself
+    /// does not find it.
+    pub archived: bool,
 
     /// Absolute paths this session has written recently, newest first.
     ///
@@ -624,6 +628,7 @@ impl Session {
             yolo: None,
             converted_from: None,
             leftover: false,
+            archived: false,
             recent_writes: Vec::new(),
             stuck: Default::default(),
             recent_minutes: Vec::new(),

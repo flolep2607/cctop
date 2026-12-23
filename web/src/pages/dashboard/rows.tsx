@@ -101,6 +101,7 @@ export const SessionRow = memo(function SessionRow({
               <Badge variant="outline" className="text-destructive border-destructive/40 bg-destructive/5 font-normal">needs permission</Badge>
             ))}
           {s.yolo && <YoloBadge />}
+          {s.archived && <Badge variant="outline" className="font-normal" title="Only in cctop's archive; resuming it here puts it back">archived</Badge>}
           {s.state === "error" && <Badge variant="outline" className="text-destructive border-destructive/40 font-normal">{s.running ? "api error" : "ended on an api error"}</Badge>}
           {errRate >= 0.25 && <Badge variant="outline" className="text-destructive border-destructive/40 font-normal">{Math.round(errRate * 100)}% tool errors</Badge>}
           {s.conflict && (

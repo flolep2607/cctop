@@ -7,10 +7,13 @@
 //! only reads; cctop-core's `archive` is the one that writes.
 //!
 //! Under `<the owner's home>/.local/share/cctop/archive`, at the original's own
-//! resolved path, there are two forms:
+//! resolved path, there are three forms:
 //!
+//! - `<session>.jsonl.zst`, a conversation, with `<session>.row.json` for what
+//!   its row takes from its end. The original may still be there: this one is
+//!   for when Claude Code deletes it.
 //! - `<session>/subagents/agent-x.jsonl.zst`, one transcript, while its
-//!   conversation exists.
+//!   conversation exists, here or in the archive.
 //! - `<session>.tar.zst`, every transcript of a conversation that is gone, in
 //!   one tar so that what they have in common is stored once.
 //!
@@ -103,9 +106,15 @@ fn mirror(dir: &Path) -> PathBuf {
     found
 }
 
+/// The directory of the session whose conversation `path` is, if it is one.
+fn conversation(path: &Path) -> Option<&Path> {
+    let dir = Path::new(path.to_str()?.strip_suffix(".jsonl")?);
+    is_session(dir).then_some(dir)
+}
+
 /// A subagent file's session directory, and its path below that. `None` for
-/// every other file, which is what keeps a missing Codex rollout from being
-/// looked for here.
+/// every other file, which with [`conversation`] is what keeps a missing Codex
+/// rollout from being looked for here.
 fn split(path: &Path) -> Option<(&Path, &Path)> {
     let session = path
         .ancestors()
@@ -134,13 +143,39 @@ fn session_mirror(dir: &Path) -> Option<PathBuf> {
 
 /// Where `path`'s own archive is or would be.
 pub fn single(path: &Path) -> Option<PathBuf> {
+    if let Some(dir) = conversation(path) {
+        return Some(with_suffix(session_mirror(dir)?, ".jsonl.zst"));
+    }
     let (session, member) = split(path)?;
     Some(with_suffix(session_mirror(session)?.join(member), ZST))
 }
 
-/// The directory of the session `path` is a subagent's file of.
+/// The directory of the session `path` is the conversation or a subagent's file
+/// of.
 pub fn session_of(path: &Path) -> Option<&Path> {
-    split(path).map(|(session, _)| session)
+    conversation(path).or_else(|| split(path).map(|(session, _)| session))
+}
+
+/// What a conversation's row takes from the end of its transcript, kept beside
+/// the archive: its end is only reached by decompressing all of it, which every
+/// start of cctop would do for every conversation there ever was.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Row {
+    pub title: Option<String>,
+    pub last_active: String,
+}
+
+/// Where the [`Row`] of the conversation at `main` is or would be.
+pub fn row_of(main: &Path) -> Option<PathBuf> {
+    Some(with_suffix(
+        session_mirror(conversation(main)?)?,
+        ".row.json",
+    ))
+}
+
+/// The [`Row`] kept for `main`. Without one a row has a plainer title.
+pub fn row(main: &Path) -> Option<Row> {
+    serde_json::from_slice(&std::fs::read(row_of(main)?).ok()?).ok()
 }
 
 /// Where the pack of the session in `dir` is or would be.
@@ -447,23 +482,46 @@ pub fn transcripts(dir: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-/// Whether the conversation at `main` is gone and its subagents are archived.
-pub fn is_leftover(main: &Path) -> bool {
-    !main.exists() && !transcripts(&main.with_extension("")).is_empty()
+/// Whether the conversation at `main` is only in the archive.
+pub fn is_archived(main: &Path) -> bool {
+    !main.exists() && conversation(main).is_some() && archived(main)
 }
 
-/// Every conversation under a projects root that [`is_leftover`], by the path
-/// its transcript had.
-pub fn leftovers(root: &Path) -> Vec<PathBuf> {
+/// Whether the conversation at `main` is gone, from the archive too, and its
+/// subagents are archived.
+pub fn is_leftover(main: &Path) -> bool {
+    !main.exists() && !archived(main) && !transcripts(&main.with_extension("")).is_empty()
+}
+
+/// Every conversation under a projects root that the archive has something of,
+/// by the path its transcript had.
+fn known(root: &Path) -> BTreeSet<PathBuf> {
     let archived = mirror(root);
     let mut mains = BTreeSet::new();
     for project in paths::list_dir(&archived) {
         for entry in paths::list_dir(&archived.join(&project)) {
-            let id = entry.strip_suffix(PACK).unwrap_or(&entry);
+            let id = [PACK, ".jsonl.zst"]
+                .iter()
+                .find_map(|end| entry.strip_suffix(end))
+                .unwrap_or(&entry);
             if paths::is_full_uuid(id) {
                 mains.insert(root.join(&project).join(format!("{id}.jsonl")));
             }
         }
     }
-    mains.into_iter().filter(|main| is_leftover(main)).collect()
+    mains
+}
+
+/// Those that are only in the archive.
+pub fn conversations(root: &Path) -> Vec<PathBuf> {
+    let mut mains = known(root);
+    mains.retain(|main| is_archived(main));
+    mains.into_iter().collect()
+}
+
+/// Those of which only subagents are left, in the archive: [`is_leftover`].
+pub fn leftovers(root: &Path) -> Vec<PathBuf> {
+    let mut mains = known(root);
+    mains.retain(|main| is_leftover(main));
+    mains.into_iter().collect()
 }

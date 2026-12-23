@@ -265,6 +265,12 @@ pub fn movable(session: &Session) -> Result<Harness, String> {
             ));
         }
     };
+    if session.archived {
+        return Err(format!(
+            "it is archived — `cctop archive restore {}` puts it back first",
+            session.session_id
+        ));
+    }
     if session.data_file.as_deref().is_none_or(|f| !f.is_file()) {
         return Err("its transcript is not on this machine".into());
     }

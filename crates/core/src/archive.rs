@@ -1,4 +1,5 @@
-//! `cctop archive`: finished subagents' transcripts, compressed.
+//! `cctop archive`: finished subagents' transcripts, and conversations that
+//! Claude Code is about to delete, compressed.
 //!
 //! Subagents are most of what Claude Code leaves on disk, and nothing needs
 //! them once they are done: their conversation resumes without them. So they
@@ -9,6 +10,19 @@
 //! conversation Claude Code has since deleted leaves its subagents behind in
 //! the archive; those are packed together, harder, and still count and are
 //! still found.
+//!
+//! # Conversations
+//!
+//! Claude Code deletes a conversation `cleanupPeriodDays` after its last write,
+//! with everything in its directory. With `--conversations` one that is a week
+//! from that is copied here first and the original left where it is ([`keep`]):
+//! `claude --resume` works for as long as it would have, and what the archive
+//! has is found once Claude Code has deleted its own. A copy is about a sixth
+//! of the size and is a second one for a week, so moving the original instead
+//! saves next to nothing; `--move` does it, for whoever keeps conversations for
+//! years. A conversation's archive stays when it is restored, and only
+//! `cctop archive delete` removes it: Claude Code deletes a restored one again
+//! in time.
 //!
 //! # Why every step is there
 //!
@@ -46,6 +60,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
 
+/// For the tests of what resumes a session.
+#[cfg(any(test, feature = "test-support"))]
+pub use cctop_discovery::archive::{add_test_home, single};
+
 mod images;
 
 /// Why a row whose conversation is gone cannot be resumed.
@@ -53,10 +71,12 @@ pub const LEFTOVER: &str =
     "Nothing to resume — the conversation is gone, and these are its archived subagents";
 
 pub const HELP: &str = "\
-cctop archive — compress the transcripts of finished subagents
+cctop archive — compress the transcripts of finished subagents, and keep
+conversations that Claude Code would delete
 
 USAGE:
-  cctop archive [--yes] [--older-than 30d] [--keep-images]
+  cctop archive [--yes] [--conversations [--move]] [--older-than 30d]
+                [--keep-images]
   cctop archive restore [ID | --all]
   cctop archive delete ID [--yes]
 
@@ -70,6 +90,13 @@ of the size, and is deleted from ~/.claude only once the archive has been read
 back and matches. cctop goes on counting, searching and showing it, and puts it
 back when you resume its session from cctop.
 
+Claude Code deletes a conversation 30 days after its last write, or after
+cleanupPeriodDays in its settings. --conversations copies one into the archive
+in the last 7 of those days, subagents and all, and leaves the original for
+Claude Code to delete: `claude --resume` works until then, and afterwards cctop
+still counts, searches and shows it, and puts it back when you resume it there.
+Run it at least once a week, or give --older-than to copy them sooner.
+
 Images in a transcript are turned into WebP, which loses some of their quality
 for good: restoring brings back everything else exactly, and the WebP.
 --keep-images keeps them as they are, and takes more space.
@@ -80,24 +107,31 @@ Nothing deletes a pack but `cctop archive delete`.
 
 OPTIONS:
   --yes             Do it.
-  --older-than AGE  Use this age instead of one and three days: 30d, 2w. At
-                    least 1d.
+  --conversations   Also copy the conversations Claude Code deletes within 7
+                    days.
+  --move            With --conversations: move them instead, 14 days after
+                    their last write, once nothing has them open. Saves space
+                    if cleanupPeriodDays is long. `claude --resume` does not
+                    find a moved one until it is restored, and
+                    `claude --continue` may start a new conversation.
+  --older-than AGE  Use this age instead of all of those: 30d, 2w. At least 1d.
   --keep-images     Keep images exactly as they are.
 
 COMMANDS:
   restore           With no ID, list what is archived. ID is a session's id, a
                     unique prefix of one, or a subagent's id. Never overwrites
                     a file: one that differs is written beside it, as
-                    NAME.jsonl.archived.
-  delete            Delete a session's archives. They are the only copies.
+                    NAME.jsonl.archived. A conversation's archive stays, so it
+                    is safe when Claude Code deletes it again.
+  delete            Delete a session's archives, for good.
 
 Without cctop: zstd -d FILE.zst, or tar --zstd -xf FILE.tar.zst.
 ";
 
 const README: &str = "\
-These are transcripts of finished Claude Code subagents, moved here by
-`cctop archive`. They are the ONLY copies: do not delete this directory to
-free space. Their images were made smaller, as WebP, unless it was run with
+These are transcripts of Claude Code's conversations and their subagents, put
+here by `cctop archive`. They are or will be the ONLY copies: do not delete this
+directory to free space. Their images were made smaller, as WebP, unless it was run with
 --keep-images; the rest is exactly as it was.
 
   cctop archive restore            lists them
@@ -135,14 +169,31 @@ const BATCH: usize = 64;
 /// What Claude Code keeps a transcript for when its settings do not say.
 const DEFAULT_CLEANUP_DAYS: i64 = 30;
 
+/// How long before Claude Code deletes a conversation it is copied. A week, so
+/// that running this once a week misses none.
+const KEEP_WITHIN_MS: i64 = 7 * DAY_MS;
+
+/// How long after its last write a conversation is moved, if they are to be.
+const MOVE_AFTER_MS: i64 = 14 * DAY_MS;
+
 /// Where the filesystem keeps its promises about rename, fsync and leases.
 /// ext4, xfs, btrfs, f2fs, zfs.
 const FILESYSTEMS: [i64; 5] = [0xEF53, 0x5846_5342, 0x9123_683E, 0xF2F5_2010, 0x2FC1_2FC1];
+
+/// What to do with conversations themselves.
+#[derive(Clone, Copy, PartialEq)]
+enum Conversations {
+    Leave,
+    Copy,
+    Move,
+}
 
 /// How old is old enough, and as of when.
 #[derive(Clone, Copy)]
 struct Rules {
     now_ms: i64,
+    older_than_ms: Option<i64>,
+    conversations: Conversations,
     closed_ms: i64,
     running_ms: i64,
     keep_images: bool,
@@ -154,6 +205,8 @@ impl Rules {
     fn new(older_than_ms: Option<i64>) -> Rules {
         Rules {
             now_ms: crate::util::now_ms(),
+            older_than_ms,
+            conversations: Conversations::Leave,
             closed_ms: older_than_ms.unwrap_or(DAY_MS),
             running_ms: older_than_ms.unwrap_or(3 * DAY_MS),
             keep_images: false,
@@ -196,7 +249,7 @@ fn look(collector: &mut crate::proc::Collector) -> Busy {
     collector.set_hook_claims(crate::hook::load_claims());
     let mut sessions = session::claude::list_sessions();
     // A process in the directory of a deleted conversation is not in that one.
-    sessions.retain(|s| !s.leftover);
+    sessions.retain(|s| !s.leftover && !s.archived);
     collector.collect(&sessions);
     let mut busy = Busy::default();
     let mut unsure = |cwd: &str| match cwd.is_empty() {
@@ -291,16 +344,30 @@ impl Identity {
     }
 }
 
-/// A subagent's transcript, by its resolved path.
+/// A conversation's or a subagent's transcript, by its resolved path.
 #[derive(Debug, Clone)]
 struct Transcript {
     path: PathBuf,
+    /// The projects root it is under.
+    root: PathBuf,
     project: String,
     id: String,
     main: PathBuf,
     identity: Identity,
     /// Whether its session was running when this was decided on.
     running: bool,
+    /// Whether the original is to stay.
+    copy: bool,
+}
+
+impl Transcript {
+    fn is_conversation(&self) -> bool {
+        self.path == self.main
+    }
+
+    fn written_ms(&self) -> i64 {
+        self.identity.mtime.0 * 1000
+    }
 }
 
 /// This user's projects roots. Another user's transcripts are only ever read.
@@ -310,7 +377,9 @@ fn own_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Every subagent's transcript that is a file of its own under `roots`.
+/// Every transcript that is a file of its own under `roots`, a session's
+/// subagents together and then its conversation. Last, so that a run which stops
+/// half-way has only done what it does without `--conversations`.
 fn transcripts(roots: &[PathBuf]) -> Vec<Transcript> {
     // By path, since a project's directory can be a link to another's.
     let mut all = BTreeMap::new();
@@ -319,12 +388,14 @@ fn transcripts(roots: &[PathBuf]) -> Vec<Transcript> {
             let Ok(dir) = std::fs::canonicalize(root.join(&project)) else {
                 continue;
             };
-            for id in crate::config::list_dir(&dir) {
-                if !crate::config::is_full_uuid(&id) {
-                    continue;
-                }
+            let ids: BTreeSet<String> = crate::config::list_dir(&dir)
+                .iter()
+                .map(|name| name.strip_suffix(".jsonl").unwrap_or(name).to_string())
+                .filter(|id| crate::config::is_full_uuid(id))
+                .collect();
+            for id in ids {
                 let main = dir.join(format!("{id}.jsonl"));
-                for path in &session::transcript_files(&main)[1..] {
+                for path in &session::transcript_files(&main) {
                     let Ok(meta) = std::fs::symlink_metadata(path) else {
                         continue; // Archived already.
                     };
@@ -332,11 +403,13 @@ fn transcripts(roots: &[PathBuf]) -> Vec<Transcript> {
                         path.clone(),
                         Transcript {
                             path: path.clone(),
+                            root: root.clone(),
                             project: project.clone(),
                             id: id.clone(),
                             main: main.clone(),
                             identity: Identity::of(&meta),
                             running: false,
+                            copy: false,
                         },
                     );
                 }
@@ -381,12 +454,68 @@ impl Finished {
     }
 }
 
-/// Why `t` is not to be archived now, if there is a reason.
+/// What Claude Code keeps about its background jobs, by projects root. A
+/// conversation one of them mentions may be wanted again with nobody in it.
+#[derive(Default)]
+struct Jobs(HashMap<PathBuf, String>);
+
+impl Jobs {
+    fn mention(&mut self, t: &Transcript) -> bool {
+        let text = self.0.entry(t.root.clone()).or_insert_with(|| {
+            let jobs = t.root.with_file_name("jobs");
+            let files = crate::config::rglob(&jobs, "");
+            let read = |f: &PathBuf| {
+                let named = f.to_string_lossy().into_owned();
+                named + &String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default())
+            };
+            files.iter().map(read).collect()
+        });
+        text.contains(&t.id)
+    }
+}
+
+/// When Claude Code deletes the conversation `t`.
+fn deleted_at_ms(t: &Transcript) -> i64 {
+    t.written_ms()
+        .saturating_add(cleanup_days(&t.root).0.saturating_mul(DAY_MS))
+}
+
+/// Whether the conversation `t` is old enough to be copied. By its mtime alone:
+/// that is what Claude Code goes by.
+fn copy_due(t: &Transcript, rules: &Rules) -> bool {
+    match rules.older_than_ms {
+        Some(age) => rules.now_ms - t.written_ms() >= age,
+        None => deleted_at_ms(t) - rules.now_ms <= KEEP_WITHIN_MS,
+    }
+}
+
+/// Whether the archive already has the file at `path` as it is now. By the
+/// mtime, which the archive keeps.
+fn kept(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| found::modified(path) == Some(at))
+}
+
+/// Why `t`, whose original would stay, is not to be copied. None of the reasons
+/// not to delete a file apply: a session that is running loses its transcript to
+/// Claude Code's cleanup like any other.
+fn not_copied(t: &Transcript) -> Option<&'static str> {
+    if std::fs::canonicalize(&t.path).ok().as_ref() != Some(&t.path) {
+        return Some("behind a symlink");
+    }
+    kept(&t.path).then_some("copied already")
+}
+
+/// Why `t` is not to be archived now, if there is a reason. `whole` if its
+/// conversation is going too, which takes the small files along.
 fn refusal(
     t: &mut Transcript,
     rules: &Rules,
     busy: &Busy,
     finished: &mut Finished,
+    jobs: &mut Jobs,
+    whole: bool,
 ) -> Option<&'static str> {
     let Ok(meta) = std::fs::symlink_metadata(&t.path) else {
         return Some("gone");
@@ -404,7 +533,7 @@ fn refusal(
         return Some("another user's");
     }
     // One block either way.
-    if meta.len() <= 4096 {
+    if meta.len() <= 4096 && !whole {
         return Some("too small to be worth it");
     }
     let running = match busy.running(&t.project, &t.id) {
@@ -412,7 +541,11 @@ fn refusal(
         Err(why) => return Some(why),
     };
     t.running = running;
+    if t.is_conversation() && (running || jobs.mention(t)) {
+        return Some("a conversation in use");
+    }
     let limit = match running {
+        _ if t.is_conversation() => rules.older_than_ms.unwrap_or(MOVE_AFTER_MS),
         true => rules.running_ms,
         false => rules.closed_ms,
     };
@@ -700,6 +833,10 @@ struct Tally {
     after: u64,
     /// Images that are WebP now.
     images: usize,
+    /// Conversations whose original stayed, and what they take in the archive
+    /// with their subagents.
+    copied: usize,
+    copies: u64,
     /// Transcripts left where they were, by why.
     left: BTreeMap<String, usize>,
 }
@@ -735,38 +872,10 @@ fn archive(
 
     let mut placed = Vec::new();
     for ready in compressed {
-        // Step 4, under the lock: what is in the archive now may not be what
-        // was when the run was planned.
-        match conflicts(&ready.t.path) {
-            Ok(false) => {}
-            Ok(true) => {
-                tally.left("in conflict with the archive");
-                continue;
-            }
-            Err(why) => {
-                tally.left(why);
-                continue;
-            }
+        match put_in_place(ready) {
+            Ok(ready) => placed.push(ready),
+            Err(why) => tally.left(why),
         }
-        let Ready {
-            t,
-            source,
-            temporary,
-            place,
-            images,
-        } = ready;
-        if let Err(why) = temporary.persist(&place) {
-            tally.left(why.error);
-            continue;
-        }
-        reached("renamed");
-        if let Err(why) = parent(&place).and_then(sync_dir) {
-            undo(t, &place);
-            tally.left(why);
-            continue;
-        }
-        keep_sidecar(&t.path);
-        placed.push((t, source, place, images));
     }
 
     // Step 5. Whoever has it open is reading or writing it: next time.
@@ -826,11 +935,68 @@ fn archive(
     }
 }
 
+/// Step 4, for a caller that holds the lock: what is in the archive now may not
+/// be what was when the run was planned.
+fn put_in_place(ready: Ready<'_>) -> Result<(&Transcript, File, PathBuf, usize), String> {
+    let Ready {
+        t,
+        source,
+        temporary,
+        place,
+        images,
+    } = ready;
+    match conflicts(&t.path) {
+        Ok(false) => {}
+        Ok(true) => return Err("in conflict with the archive".into()),
+        Err(why) => return Err(why.to_string()),
+    }
+    if t.is_conversation() {
+        keep_row(&t.path);
+    }
+    temporary.persist(&place).map_err(|e| e.error.to_string())?;
+    reached("renamed");
+    if let Err(why) = parent(&place).and_then(sync_dir) {
+        undo(t, &place);
+        return Err(why.to_string());
+    }
+    if !t.is_conversation() {
+        keep_sidecar(&t.path);
+    }
+    Ok((t, source, place, images))
+}
+
+/// Archive one session's `batch` and leave the originals where they are, for
+/// Claude Code to delete.
+///
+/// Steps 1 to 4 and no more: nothing here is ever the only copy, so who has the
+/// file open does not matter. One that was written to after it was read has
+/// another mtime than its archive, which the next run sees.
+fn keep(batch: &[Transcript], keep_images: bool, tally: &mut Tally) {
+    for t in batch {
+        let put = compress(t, keep_images)
+            .map_err(|e| e.to_string())
+            .and_then(|ready| {
+                let _lock = lock(&found::root_for(&t.path))?;
+                put_in_place(ready)
+            });
+        match put {
+            Ok((_, _, place, images)) => {
+                tally.copied += usize::from(t.is_conversation());
+                tally.images += images;
+                tally.copies += std::fs::metadata(place).map_or(0, |m| m.len());
+            }
+            Err(why) => tally.left(why),
+        }
+    }
+}
+
 /// Take a new archive away again, its original being where it always was. If it
 /// is not — somebody deleted it meanwhile — the archive is the last copy, and
-/// deleting that is not this function's to decide.
+/// deleting that is not this function's to decide. Nor is a conversation's
+/// ever: it is a good copy, and may have replaced one that Claude Code's cleanup
+/// was the reason for.
 fn undo(t: &Transcript, place: &Path) {
-    if std::fs::symlink_metadata(&t.path).is_ok() {
+    if !t.is_conversation() && std::fs::symlink_metadata(&t.path).is_ok() {
         let _ = remove(place);
         if let Some(sidecar) = found::single(&t.path.with_extension("meta.json")) {
             let _ = remove(&sidecar);
@@ -854,6 +1020,20 @@ fn keep_sidecar(transcript: &Path) {
         temporary.persist(&place)?;
         io::Result::Ok(())
     })();
+}
+
+/// Write down what the row of the conversation at `main` takes from its end:
+/// see [`found::Row`]. Doing without costs a title.
+fn keep_row(main: &Path) {
+    let summary = cctop_discovery::session::claude::summarize(main);
+    if let (Some(place), Some(row)) = (found::row_of(main), summary) {
+        let row = found::Row {
+            title: row.title,
+            last_active: row.last_active,
+        };
+        let text = serde_json::to_vec(&row).unwrap_or_default();
+        let _ = crate::util::write_atomic(&place, &text, true);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,6 +1328,13 @@ fn put_back(path: &Path, orphan: bool) -> io::Result<Option<PathBuf>> {
         let mut name = path.as_os_str().to_owned();
         name.push(".archived");
         let beside = PathBuf::from(name);
+        // A conversation's archive stays, so this may have been done before.
+        if File::open(&beside)
+            .and_then(|there| images::same(found::open_archived(path)?, there, false))
+            .unwrap_or(false)
+        {
+            return Ok(Some(beside));
+        }
         write_back(path, &beside, found::modified(path))?;
         return Ok(Some(beside));
     }
@@ -1159,6 +1346,11 @@ fn put_back(path: &Path, orphan: bool) -> io::Result<Option<PathBuf>> {
 
 /// Restore the session in `dir`, or only its subagent `agent`.
 fn restore(dir: &Path, agent: Option<&str>) -> Restored {
+    restore_with(dir, agent, agent.is_none())
+}
+
+/// The same, with its `conversation` or without.
+fn restore_with(dir: &Path, agent: Option<&str>, conversation: bool) -> Restored {
     let mut done = Restored::default();
     let _lock = match lock(&found::root_for(dir)) {
         Ok(lock) => lock,
@@ -1168,12 +1360,35 @@ fn restore(dir: &Path, agent: Option<&str>) -> Restored {
         }
     };
     clear_unfinished(dir);
+    let main = dir.with_extension("jsonl");
+    let orphan = !main.exists();
     let pack = found::pack_of(dir).filter(|p| p.is_file());
-    if let Some(Err(why)) = pack.as_ref().map(|pack| agrees(dir, pack)) {
-        done.failed.push(why.to_string());
-        return done;
+    match pack.as_ref().map(|pack| agrees(dir, pack)) {
+        // The conversation does without its subagents, below.
+        Some(Err(why)) => done.failed.push(why.to_string()),
+        _ => restore_subagents(dir, agent, orphan, pack, &mut done),
     }
-    let orphan = !dir.with_extension("jsonl").exists();
+    // Last, so one that is there has what could be put back of its subagents.
+    // Its archive stays: Claude Code will delete it again in time.
+    if conversation && found::archived(&main) {
+        match put_back(&main, true) {
+            Ok(beside) => {
+                done.back += usize::from(orphan);
+                done.beside.extend(beside);
+            }
+            Err(why) => done.failed.push(format!("the conversation: {why}")),
+        }
+    }
+    done
+}
+
+fn restore_subagents(
+    dir: &Path,
+    agent: Option<&str>,
+    orphan: bool,
+    pack: Option<PathBuf>,
+    done: &mut Restored,
+) {
     for path in archived_files(dir) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let stem = name.split('.').next().unwrap_or_default();
@@ -1207,30 +1422,50 @@ fn restore(dir: &Path, agent: Option<&str>) -> Restored {
     {
         done.failed.push(format!("{}: {why}", pack.display()));
     }
-    done
 }
 
-/// Put a session's archived subagents back before it is resumed, so the agent
-/// can go on with one. `Some` is what to tell the person, who gets their
-/// session either way: it does not need them to open.
-pub fn restore_for_resume(session: &Session) -> Option<String> {
+/// Put a session back before it is resumed: its conversation, without which
+/// there is nothing to resume, and its subagents, so the agent can go on with
+/// one.
+///
+/// `Err` is why it must not be resumed. `Some` is what to tell the person, who
+/// gets their session either way: it does not need its subagents to open.
+pub fn restore_for_resume(session: &Session) -> Result<Option<String>, String> {
     let theirs = session.remote.is_some() || session.owner.is_some();
-    if session.provider != crate::pricing::Provider::Claude || theirs {
-        return None;
+    let Some(main) = session.data_file.as_ref().filter(|_| !theirs) else {
+        return Ok(None);
+    };
+    if session.provider != crate::pricing::Provider::Claude {
+        return Ok(None);
     }
-    let dir = session.data_file.as_ref()?.with_extension("");
-    if found::transcripts(&dir).is_empty() {
-        return None;
+    let id = &session.session_id;
+    // The copy says otherwise than the file, and which of them is the
+    // conversation is not cctop's to pick. An unreadable one says nothing.
+    if main.exists() && found::archived(main) && !kept(main) && conflicts(main).unwrap_or(false) {
+        return Err(format!(
+            "its archived copy holds something else than its transcript. `cctop archive restore \
+             {id}` puts that beside it, and `cctop archive delete {id}` drops it"
+        ));
     }
-    let done = restore(&dir, None);
+    let dir = main.with_extension("");
+    if main.exists() && found::transcripts(&dir).is_empty() {
+        return Ok(None);
+    }
+    let done = restore_with(&dir, None, !main.exists());
+    if !main.exists() {
+        let why = match done.failed.last() {
+            Some(why) => why.as_str(),
+            None => "its transcript is gone",
+        };
+        return Err(format!("it could not be restored from the archive: {why}"));
+    }
     let n = done.failed.len() + done.beside.len();
-    (n > 0).then(|| {
+    Ok((n > 0).then(|| {
         format!(
-            "{} not restored — `cctop archive restore {}` says why",
+            "{} not restored — `cctop archive restore {id}` says why",
             plural(n, "archived subagent"),
-            session.session_id
         )
-    })
+    }))
 }
 
 /// Delete whatever the archive holds of the session in `dir`.
@@ -1252,6 +1487,10 @@ pub fn forget(dir: &Path) -> io::Result<()> {
         if let Some(single) = found::single(&file) {
             gone(remove(&single))?;
         }
+    }
+    let main = dir.with_extension("jsonl");
+    for file in [found::row_of(&main), found::single(&main)] {
+        gone(file.map_or(Ok(()), |file| remove(&file)))?;
     }
     Ok(())
 }
@@ -1301,11 +1540,14 @@ pub fn run(argv: &[String]) -> i32 {
 
 fn options(words: &[&str]) -> Result<(bool, Rules), String> {
     let (mut yes, mut keep_images, mut older_than) = (false, false, None);
+    let (mut conversations, mut moved) = (false, false);
     let mut words = words.iter();
     while let Some(word) = words.next() {
         match *word {
             "--yes" => yes = true,
             "--keep-images" => keep_images = true,
+            "--conversations" => conversations = true,
+            "--move" => moved = true,
             "--older-than" => {
                 older_than = Some(age(words.next().copied().unwrap_or_default())?);
             }
@@ -1314,6 +1556,12 @@ fn options(words: &[&str]) -> Result<(bool, Rules), String> {
     }
     let mut rules = Rules::new(older_than);
     rules.keep_images = keep_images;
+    rules.conversations = match (conversations, moved) {
+        (true, false) => Conversations::Copy,
+        (true, true) => Conversations::Move,
+        (false, true) => return Err("--move is for --conversations; see --help".into()),
+        (false, false) => Conversations::Leave,
+    };
     Ok((yes, rules))
 }
 
@@ -1335,8 +1583,15 @@ fn age(text: &str) -> Result<i64, String> {
 #[derive(Default)]
 struct Held {
     transcripts: BTreeSet<String>,
+    conversation: bool,
     bytes: u64,
     packed: bool,
+}
+
+impl Held {
+    fn count(&self) -> usize {
+        self.transcripts.len() + usize::from(self.conversation)
+    }
 }
 
 /// Everything in the archive, by the directory each session had. Read off the
@@ -1352,13 +1607,14 @@ fn held(root: &Path) -> BTreeMap<PathBuf, Held> {
         let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
         let dir = match original.strip_suffix(found::PACK) {
             Some(dir) => PathBuf::from(dir),
-            None => match found::session_of(Path::new(&original)) {
+            None => match found::session_of(Path::new(original.trim_end_matches(found::ZST))) {
                 Some(dir) => dir.to_path_buf(),
                 None => continue,
             },
         };
         let entry = all.entry(dir.clone()).or_default();
         entry.bytes += bytes;
+        entry.conversation |= found::single(&dir.with_extension("jsonl")).as_ref() == Some(&file);
         entry.packed |= original.ends_with(found::PACK);
         if entry.transcripts.is_empty() {
             entry.transcripts = found::transcripts(&dir)
@@ -1376,14 +1632,16 @@ fn list(root: &Path) {
         println!("Nothing is archived.");
     }
     for (dir, held) in &all {
-        let gone = match dir.with_extension("jsonl").exists() {
-            true => "",
-            false => "  conversation gone",
+        let gone = match (dir.with_extension("jsonl").exists(), held.conversation) {
+            (true, false) => "",
+            (true, true) => "  conversation copied",
+            (false, true) => "  conversation archived",
+            (false, false) => "  conversation gone",
         };
         println!(
             "{}  {:>4} {:>9}  {}{gone}",
             dir.file_name().unwrap_or_default().to_string_lossy(),
-            held.transcripts.len(),
+            held.count(),
             compact_bytes(held.bytes),
             tildify(&dir.parent().unwrap_or(dir).to_string_lossy()),
         );
@@ -1466,12 +1724,17 @@ fn delete(root: &Path, id: &str, yes: bool) -> Result<(), String> {
     }
     let what = format!(
         "{} of session {} ({})",
-        plural(held.transcripts.len(), "transcript"),
+        plural(held.count(), "transcript"),
         dir.file_name().unwrap_or_default().to_string_lossy(),
         compact_bytes(held.bytes)
     );
     if !yes {
-        println!("Would delete {what}. They are the only copies. Add --yes to do it.");
+        // Subagents may still be there too, but nobody checked which.
+        let only = match held.conversation && dir.with_extension("jsonl").exists() {
+            true => "The conversation is still in ~/.claude; its subagents may not be",
+            false => "They are the only copies",
+        };
+        println!("Would delete {what}. {only}. Add --yes to do it.");
         return Ok(());
     }
     forget(&dir).map_err(|e| e.to_string())?;
@@ -1485,17 +1748,82 @@ fn plan(
     rules: &Rules,
     busy: &Busy,
 ) -> (Vec<Transcript>, BTreeMap<&'static str, usize>) {
-    let mut finished = Finished::default();
+    let (mut finished, mut jobs) = (Finished::default(), Jobs::default());
     let mut left = BTreeMap::new();
-    let mut ready = transcripts(roots);
-    ready.retain_mut(|t| match refusal(t, rules, busy, &mut finished) {
-        None => true,
-        Some(why) => {
-            *left.entry(why).or_default() += 1;
-            false
+    let mut ready = Vec::new();
+    for session in transcripts(roots).chunk_by(|a, b| a.main == b.main) {
+        let conversation = session.last().filter(|t| t.is_conversation());
+        let conversation = conversation.filter(|_| rules.conversations != Conversations::Leave);
+        let stays = conversation.map(|t| match rules.conversations {
+            Conversations::Move => {
+                refusal(&mut t.clone(), rules, busy, &mut finished, &mut jobs, true)
+            }
+            _ => Some("a conversation that is not due yet"),
+        });
+        let moved = stays == Some(None);
+        // Also one that was to be moved and cannot be: Claude Code's cleanup
+        // does not wait for it.
+        let copied = !moved && conversation.is_some_and(|t| copy_due(t, rules));
+        for mut t in session.iter().cloned() {
+            let why = match t.is_conversation() {
+                true if stays.is_none() => continue,
+                true => stays.flatten(),
+                false => refusal(&mut t, rules, busy, &mut finished, &mut jobs, moved),
+            };
+            // What cannot go with its conversation, or need not, is copied: it
+            // is deleted with it.
+            t.copy = why.is_some() && (moved || copied);
+            match why.filter(|_| !t.copy).or(match t.copy {
+                true => not_copied(&t),
+                false => None,
+            }) {
+                None => ready.push(t),
+                Some(why) => *left.entry(why).or_default() += 1,
+            }
         }
-    });
+    }
     (ready, left)
+}
+
+/// The conversations Claude Code deletes within a week that the archive does not
+/// have as they are now, the next one first.
+fn endangered(roots: &[PathBuf], rules: &Rules) -> Vec<Transcript> {
+    let soon = Rules {
+        older_than_ms: None,
+        ..*rules
+    };
+    let mut all = transcripts(roots);
+    all.retain(|t| t.is_conversation() && copy_due(t, &soon) && !kept(&t.path));
+    all.sort_by_key(deleted_at_ms);
+    all
+}
+
+/// Say which conversations will be gone in a week.
+fn warn_endangered(roots: &[PathBuf], rules: &Rules) {
+    const SHOWN: usize = 10;
+    let all = endangered(roots, rules);
+    if all.is_empty() {
+        return;
+    }
+    println!(
+        "\nClaude Code deletes {} within 7 days, and the archive does not have {}:",
+        plural(all.len(), "conversation"),
+        match all.len() {
+            1 => "it",
+            _ => "them",
+        }
+    );
+    for t in all.iter().take(SHOWN) {
+        let when = match (deleted_at_ms(t) - rules.now_ms) / DAY_MS {
+            ..1 => "within a day".to_string(),
+            days => format!("in {}", plural(days as usize, "day")),
+        };
+        println!("  {}  {when:>12}  {}", t.id, t.project);
+    }
+    if all.len() > SHOWN {
+        println!("  and {} more", all.len() - SHOWN);
+    }
+    println!("`cctop archive --yes --conversations` copies them.");
 }
 
 fn print_left<T: std::fmt::Display>(left: &BTreeMap<T, usize>) {
@@ -1506,13 +1834,36 @@ fn print_left<T: std::fmt::Display>(left: &BTreeMap<T, usize>) {
 
 fn dry_run(roots: &[PathBuf], root: &Path, rules: &Rules, busy: &Busy) -> Result<(), String> {
     let (ready, left) = plan(roots, rules, busy);
-    let bytes: u64 = ready.iter().map(|t| t.identity.size).sum();
+    let sum = |of: &dyn Fn(&&Transcript) -> bool| {
+        let sizes: Vec<u64> = ready.iter().filter(of).map(|t| t.identity.size).collect();
+        (sizes.len(), sizes.iter().sum::<u64>())
+    };
+    let (n, bytes) = sum(&|t| !t.copy && !t.is_conversation());
     println!(
         "{} of finished subagents to archive, {}: about {} saved.",
-        plural(ready.len(), "transcript"),
+        plural(n, "transcript"),
         compact_bytes(bytes),
         compact_bytes(bytes / 100 * 83),
     );
+    let (n, bytes) = sum(&|t| !t.copy && t.is_conversation());
+    if n > 0 {
+        println!(
+            "{} to move, {}: about {} saved.",
+            plural(n, "conversation"),
+            compact_bytes(bytes),
+            compact_bytes(bytes / 100 * 83),
+        );
+    }
+    let (n, _) = sum(&|t| t.copy && t.is_conversation());
+    let (_, bytes) = sum(&|t| t.copy);
+    if bytes > 0 {
+        println!(
+            "{} to copy, with subagents {}: about {} for the copies. The originals stay.",
+            plural(n, "conversation"),
+            compact_bytes(bytes),
+            compact_bytes(bytes / 100 * 17),
+        );
+    }
     if !rules.keep_images {
         println!(
             "Their images become WebP, which loses some quality for good. --keep-images keeps\n\
@@ -1520,11 +1871,12 @@ fn dry_run(roots: &[PathBuf], root: &Path, rules: &Rules, busy: &Busy) -> Result
         );
     }
     print_left(&left);
+    warn_endangered(roots, rules);
 
     let both: Vec<PathBuf> = transcripts(roots)
         .into_iter()
         .map(|t| t.path)
-        .filter(|path| conflicts(path).unwrap_or(true))
+        .filter(|path| !kept(path) && conflicts(path).unwrap_or(true))
         .collect();
     if !both.is_empty() {
         println!("\nThe archive holds something else than the file for these. Both are kept:");
@@ -1534,7 +1886,7 @@ fn dry_run(roots: &[PathBuf], root: &Path, rules: &Rules, busy: &Busy) -> Result
     let held = held(root);
     let (packs, singles): (Vec<_>, Vec<_>) = held.values().partition(|h| h.packed);
     let sum = |held: &[&Held]| {
-        let n = held.iter().map(|h| h.transcripts.len()).sum();
+        let n = held.iter().map(|h| h.count()).sum();
         let bytes = held.iter().map(|h| h.bytes).sum();
         (plural(n, "transcript"), compact_bytes(bytes))
     };
@@ -1596,7 +1948,12 @@ fn dry_run(roots: &[PathBuf], root: &Path, rules: &Rules, busy: &Busy) -> Result
         .filter_map(|s| s.found.data_file)
         .collect());
     println!("\nOver 30 days old: {cli} ({cli_bytes}), and in Claude Desktop {app} ({app_bytes}).");
-    println!("\nNothing was changed. `cctop archive --yes` archives them.");
+    let flags = match rules.conversations {
+        Conversations::Leave => "",
+        Conversations::Copy => " --conversations",
+        Conversations::Move => " --conversations --move",
+    };
+    println!("\nNothing was changed. `cctop archive --yes{flags}` does it.");
     Ok(())
 }
 
@@ -1640,6 +1997,14 @@ fn archive_all(
             plural(tally.images, "image")
         );
     }
+    if tally.copied > 0 {
+        println!(
+            "Copied {}, taking {} with subagents. The originals stay until Claude Code\n\
+             deletes them.",
+            plural(tally.copied, "conversation"),
+            compact_bytes(tally.copies)
+        );
+    }
     print_left(&tally.left);
     for (dir, outcome) in &packed {
         let id = dir.file_name().unwrap_or_default().to_string_lossy();
@@ -1652,6 +2017,7 @@ fn archive_all(
             Err(why) => println!("Not packed: {id}: {why}"),
         }
     }
+    warn_endangered(roots, rules);
     Ok(())
 }
 
@@ -1694,7 +2060,10 @@ fn run_all(
     // A session at a time, so what one look at the processes answers for is
     // little and recent.
     for session in ready.chunk_by(|a, b| a.main == b.main) {
-        for batch in session.chunks(BATCH) {
+        let (copied, moved): (Vec<_>, Vec<_>) = session.iter().cloned().partition(|t| t.copy);
+        // The copies first: they are what a run that is stopped must have done.
+        keep(&copied, rules.keep_images, &mut tally);
+        for batch in moved.chunks(BATCH) {
             archive(batch, rules.keep_images, look, &mut tally);
         }
     }
@@ -1930,7 +2299,7 @@ mod tests {
         assert!(chat.turns.iter().any(|t| t.text.contains("needle-a")));
         assert!(!home.row().leftover);
 
-        assert_eq!(restore_for_resume(&home.row()), None);
+        assert_eq!(restore_for_resume(&home.row()), Ok(None));
         for ((path, bytes), n) in home.agents.iter().zip(&bytes).zip(0..) {
             assert_eq!(&std::fs::read(path).expect("back"), bytes);
             let at = SystemTime::UNIX_EPOCH + Duration::new(1_780_000_000 + n, 123_456_789);
@@ -2557,5 +2926,444 @@ mod tests {
         for bad in ["0d", "", "12h", "-3d", "9999999999999999d"] {
             assert!(age(bad).is_err(), "{bad}");
         }
+    }
+
+    /// [`home`] with the one conversation.
+    fn lone() -> Home {
+        let home = home();
+        std::fs::remove_file(home.main.with_file_name(format!("{OTHER}.jsonl"))).unwrap();
+        home
+    }
+
+    fn with(conversations: Conversations, days: i64) -> Rules {
+        let mut rules = rules(days);
+        rules.conversations = conversations;
+        rules
+    }
+
+    impl Home {
+        fn go(&self, rules: &Rules, look: &mut dyn FnMut() -> Busy) -> Tally {
+            run_all(&self.roots, &self.root(), rules, look)
+                .expect("a run")
+                .0
+        }
+
+        fn copy(&self, days: i64) -> Tally {
+            self.go(&with(Conversations::Copy, days), &mut Busy::default)
+        }
+
+        fn move_all(&self, days: i64) -> Tally {
+            self.go(&with(Conversations::Move, days), &mut Busy::default)
+        }
+
+        /// What Claude Code's cleanup does to a conversation: see the docs.
+        fn claude_deletes(&self) {
+            std::fs::remove_file(&self.main).unwrap();
+            let _ = std::fs::remove_dir_all(self.session());
+        }
+
+        fn main_bytes(&self) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            found::open(&self.main)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .expect("the conversation");
+            bytes
+        }
+
+        /// The row the list has for the conversation, and that there is one.
+        fn listed(&self) -> serde_json::Value {
+            let rows = session::claude::rows_under(&self.roots);
+            let mut rows: Vec<_> = rows.iter().filter(|r| r.session_id == ID).collect();
+            assert_eq!(rows.len(), 1);
+            let row = rows.remove(0);
+            assert_eq!(row.archived, !self.main.exists());
+            assert!(!row.leftover);
+            serde_json::json!([
+                row.title,
+                row.model,
+                row.started_at,
+                row.last_active,
+                row.label_source,
+                row.data_file
+            ])
+        }
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn written(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn a_conversation_outlives_claudes_cleanup_as_the_same_row_and_the_same_cost() {
+        let home = lone();
+        append(&home.main, &turn("q", "needle-main"));
+        append(
+            &home.main,
+            "{\"type\":\"custom-title\",\"customTitle\":\"Marmalade\",\"sessionId\":\"x\"}\n",
+        );
+        // Deleted with its conversation like the others, and not worth moving.
+        std::fs::write(&home.agents[1], turn("b", "needle-b")).unwrap();
+        let (bytes, main, data) = (home.bytes(), home.main_bytes(), home.data());
+        let row = home.listed();
+        assert_eq!(row[0], "Marmalade");
+        let at = written(&home.main);
+
+        // Not before the last week, and then without touching the original.
+        assert_eq!(home.copy(22).copied, 0);
+        assert!(!found::archived(&home.main));
+        let tally = home.copy(23);
+        assert_eq!((tally.copied, tally.files), (1, 0), "{tally:?}");
+        assert!(home.main.exists() && written(&home.main) == at);
+        assert!(home.agents[1].exists() && found::archived(&home.agents[1]));
+        assert_eq!((home.listed(), home.data()), (row.clone(), data.clone()));
+        // Once is enough.
+        assert_eq!(home.copy(24).copied, 0);
+
+        home.claude_deletes();
+        assert_eq!((home.listed(), home.data()), (row.clone(), data.clone()));
+        assert_eq!(
+            (home.bytes(), home.main_bytes()),
+            (bytes.clone(), main.clone())
+        );
+        assert!(home.finds("needle-main") && home.finds("needle-c"));
+        let session = home.row();
+        assert!(!session.leftover && session.resume_argv().is_some());
+        let chat = crate::chat::build(&session, None);
+        assert!(chat.turns.iter().any(|t| t.text.contains("needle-main")));
+        assert!(crate::chat::stamp_of(&home.main).is_some());
+        let recalled =
+            crate::recall::recall(std::slice::from_ref(&session), "needle-main", 8, None);
+        assert_eq!(recalled.passages.len(), 1);
+        // It is a conversation and not what one left behind.
+        assert!(found::leftovers(&home.roots[0]).is_empty());
+        assert!(home.run(400).1.is_empty());
+
+        assert_eq!(restore_for_resume(&session), Ok(None));
+        assert_eq!(std::fs::read(&home.main).unwrap(), main);
+        assert_eq!(home.bytes(), bytes);
+        assert!(home.agents.iter().all(|a| a.exists()));
+        for path in home.agents.iter().chain([&home.main]) {
+            let age = written(path).elapsed().unwrap();
+            assert!(
+                age < Duration::from_secs(600),
+                "Claude Code deletes old ones"
+            );
+        }
+        assert_eq!(home.listed(), row);
+        // It will be deleted again, so what the archive has of it stays.
+        assert!(found::archived(&home.main));
+        let mut session = home.row();
+        session.archived = false;
+        session::claude::delete(&session).unwrap();
+        assert_eq!(home.archived(), Vec::<PathBuf>::new());
+        assert!(found::conversations(&home.roots[0]).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_that_went_on_is_copied_again() {
+        let home = lone();
+        home.copy(23);
+        append(&home.main, &turn("later", "more"));
+        assert!(!kept(&home.main));
+        // The prefix is no conflict, and resuming takes no copy away.
+        assert_eq!(restore_for_resume(&home.row()), Ok(None));
+        assert!(found::archived(&home.main));
+        assert_eq!(endangered(&home.roots, &rules(24)).len(), 1);
+        let bytes = home.main_bytes();
+        assert_eq!(home.copy(24).copied, 1);
+        assert!(endangered(&home.roots, &rules(24)).is_empty());
+        home.claude_deletes();
+        assert_eq!(home.main_bytes(), bytes);
+    }
+
+    /// Whatever stops a file from being deleted does not stop Claude Code.
+    #[test]
+    fn a_conversation_in_use_is_copied_all_the_same_but_never_moved() {
+        for mode in [Conversations::Copy, Conversations::Move] {
+            let home = lone();
+            let open = File::open(&home.main).unwrap();
+            let tally = home.go(&with(mode, 23), &mut running);
+            assert_eq!(tally.copied, 1, "{tally:?}");
+            assert!(home.main.exists() && found::archived(&home.main));
+            drop(open);
+        }
+        // Its own settings say when. And a file only just put there, with the
+        // date it had, is deleted by its date.
+        let home = home();
+        let settings = home.dir.path().join(".claude/settings.json");
+        std::fs::write(&settings, r#"{"cleanupPeriodDays":365}"#).unwrap();
+        assert_eq!(home.copy(300).copied, 0);
+        File::open(&home.main)
+            .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_secs(360 * 86_400)))
+            .unwrap();
+        assert_eq!(endangered(&home.roots, &rules(0))[0].id, ID);
+        assert_eq!(home.copy(0).copied, 1);
+        // Or the person does.
+        let mut soon = with(Conversations::Copy, 2);
+        soon.older_than_ms = Some(DAY_MS);
+        assert_eq!(
+            home.go(&soon, &mut Busy::default).copied,
+            1,
+            "the other one"
+        );
+    }
+
+    #[test]
+    fn moving_takes_only_what_nobody_can_want_and_puts_it_back_to_resume() {
+        let home = lone();
+        let (row, data, main) = (home.listed(), home.data(), home.main_bytes());
+        assert!(main.len() < 4096, "small ones go too");
+        assert_eq!(home.move_all(13).files, 3, "the subagents");
+        assert_eq!(
+            home.go(&with(Conversations::Move, 15), &mut running).files,
+            0
+        );
+        let jobs = home.dir.path().join(".claude/jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(jobs.join("state.json"), format!("{{\"session\":\"{ID}\"}}")).unwrap();
+        home.move_all(15);
+        assert!(home.main.exists());
+        std::fs::remove_dir_all(&jobs).unwrap();
+        // Open somewhere, or resumed since it was looked at: nothing is lost,
+        // and what was copied is a copy.
+        let mut reader = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(File::open(&home.main).unwrap())
+            .spawn()
+            .unwrap();
+        home.move_all(15);
+        let _ = reader.kill();
+        let _ = reader.wait();
+        assert!(home.main.exists());
+        let mut looks = 0;
+        home.go(&with(Conversations::Move, 15), &mut || {
+            looks += 1;
+            match looks {
+                1 => Busy::default(),
+                _ => running(),
+            }
+        });
+        assert!(home.main.exists());
+
+        for at in ["renamed", "leased", "deleted"] {
+            cut(at, || home.move_all(15));
+            assert_eq!(
+                (home.listed(), home.data()),
+                (row.clone(), data.clone()),
+                "{at}"
+            );
+            assert_eq!(home.main_bytes(), main);
+            restore(&home.session(), None);
+        }
+        home.move_all(15);
+        assert!(!home.main.exists());
+        assert_eq!((home.listed(), home.data()), (row, data));
+        assert_eq!(restore_for_resume(&home.row()), Ok(None));
+        assert_eq!(std::fs::read(&home.main).unwrap(), main);
+        // Not moved again at once.
+        home.move_all(1);
+        assert!(home.main.exists());
+    }
+
+    #[test]
+    fn a_conversation_that_cannot_be_put_back_is_not_resumed() {
+        let home = lone();
+        home.copy(23);
+        home.claude_deletes();
+        let single = found::single(&home.main).unwrap();
+        let good = std::fs::read(&single).unwrap();
+        let mut bad = good.clone();
+        let last = bad.len() - 6;
+        bad[last] ^= 0xff;
+        std::fs::write(&single, bad).unwrap();
+        let mut row = home.row();
+        row.archived = true;
+        let why = restore_for_resume(&row).unwrap_err();
+        assert!(why.contains("could not be restored"), "{why}");
+        assert!(!home.main.exists() && single.exists());
+        if crate::shim::is_command("claude") {
+            let (code, said) = crate::actions::resume(&row).unwrap_err();
+            assert_eq!((code, said), (409, why));
+        }
+        // Another cctop holding the archive is a reason too.
+        std::fs::write(&single, &good).unwrap();
+        let held = lock(&home.root()).unwrap();
+        assert!(
+            restore_for_resume(&row)
+                .unwrap_err()
+                .contains("another cctop")
+        );
+        drop(held);
+
+        // A subagent that cannot is not.
+        let home = lone();
+        home.copy(23);
+        home.claude_deletes();
+        let row = home.row();
+        let agent = found::single(&home.agents[0]).unwrap();
+        std::fs::write(&agent, "not zstd").unwrap();
+        let said = restore_for_resume(&row).unwrap().unwrap();
+        assert!(said.contains("1 archived subagent not restored"), "{said}");
+        assert!(home.main.exists());
+    }
+
+    #[test]
+    fn a_conversation_that_differs_from_its_archive_is_kept_twice_and_not_resumed() {
+        let home = lone();
+        home.copy(23);
+        let archived = home.main_bytes();
+        std::fs::write(&home.main, turn("z", "something else")).unwrap();
+        let tally = home.copy(23);
+        assert_eq!(tally.left.get("in conflict with the archive"), Some(&1));
+        assert!(
+            restore_for_resume(&home.row())
+                .unwrap_err()
+                .contains("delete")
+        );
+        // Still said to be unsaved, which it is.
+        assert_eq!(endangered(&home.roots, &rules(23)).len(), 1);
+        let beside = home.main.with_extension("jsonl.archived");
+        for _ in 0..2 {
+            let done = restore(&home.session(), None);
+            assert_eq!(done.beside, std::slice::from_ref(&beside), "{done:?}");
+            assert!(done.failed.is_empty());
+            assert_eq!(std::fs::read(&beside).unwrap(), archived);
+        }
+        assert!(home.finds("something else"));
+        // Deleting the archive settles it.
+        delete(&home.root(), ID, true).unwrap();
+        assert_eq!(restore_for_resume(&home.row()), Ok(None));
+        assert_eq!(home.copy(23).copied, 1);
+    }
+
+    #[test]
+    fn a_power_cut_while_copying_leaves_the_original_and_one_row() {
+        for at in ["written", "renamed"] {
+            let home = lone();
+            let (row, data) = (home.listed(), home.data());
+            cut(at, || home.copy(23));
+            assert!(home.main.exists());
+            assert_eq!(
+                (home.listed(), home.data()),
+                (row.clone(), data.clone()),
+                "{at}"
+            );
+            home.copy(23);
+            home.claude_deletes();
+            assert_eq!((home.listed(), home.data()), (row, data), "{at}");
+
+            // And while putting it back: its own transcript comes last.
+            cut("restored", || restore(&home.session(), None));
+            assert!(!home.main.exists());
+            assert_eq!(restore_for_resume(&home.row()), Ok(None));
+            assert!(home.main.exists() && home.agents.iter().all(|a| a.exists()));
+        }
+        // One that did not read back is not kept.
+        let home = lone();
+        let root = home.root();
+        when("written", move || damage_temporary(&root));
+        home.copy(23);
+        let archived = found::conversations(&home.roots[0]);
+        assert!(home.main.exists() && archived.is_empty());
+        assert_eq!(endangered(&home.roots, &rules(23)).len(), 1);
+    }
+
+    #[test]
+    fn a_pack_goes_back_to_its_conversation() {
+        let home = home();
+        let (main, bytes) = (home.main_bytes(), home.bytes());
+        home.run(2);
+        home.claude_deletes();
+        home.run(31);
+        let pack = found::pack_of(&home.session()).unwrap();
+        assert!(pack.exists());
+        // Somebody had a backup of it.
+        std::fs::write(&home.main, &main).unwrap();
+        let (row, data) = (home.listed(), home.data());
+        assert_eq!(home.copy(23).copied, 2);
+        std::fs::remove_file(&home.main).unwrap();
+        assert_eq!((home.listed(), home.data()), (row, data));
+        assert_eq!(restore_for_resume(&home.row()), Ok(None));
+        assert_eq!((home.main_bytes(), home.bytes()), (main, bytes));
+        assert!(home.agents.iter().all(|a| a.exists()) && !pack.exists());
+    }
+
+    #[test]
+    fn an_archived_conversation_is_forked_and_converted_and_says_why_it_does_not_move() {
+        let home = lone();
+        append(
+            &home.main,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/w\",\"sessionId\":\"x\",\"timestamp\":\"2026-08-05T12:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"needle-asked\"}}\n",
+        );
+        home.copy(23);
+        let to = home.dir.path().join("other");
+        let fork = |n: &str| {
+            let config = to.join(n);
+            let text = std::fs::read_to_string(&home.main)
+                .or_else(|_| found::read_to_string(&home.main))
+                .unwrap();
+            // The id a fork replaces is the transcript's own.
+            assert!(text.contains("needle-asked"));
+            let id = crate::handoff::fork(&home.main, &config).unwrap();
+            std::fs::read_to_string(config.join(format!("projects/-w/{id}.jsonl")))
+                .unwrap()
+                .replace(&id, "ID")
+        };
+        let convert = |n: &str| {
+            let codex = crate::pricing::Provider::Codex;
+            let claude = crate::pricing::Provider::Claude;
+            let written = crate::convert::convert(claude, &home.main, codex, &to.join(n)).unwrap();
+            let text = std::fs::read_to_string(written.path).unwrap();
+            assert!(text.contains("needle-asked"));
+            text.lines().count()
+        };
+        let before = (fork("a"), convert("b"));
+        home.claude_deletes();
+        assert_eq!((fork("c"), convert("d")), before);
+
+        let mut row = home.row();
+        row.archived = true;
+        let why = crate::migrate::movable(&row).unwrap_err();
+        assert!(why.contains("cctop archive restore"), "{why}");
+    }
+
+    #[test]
+    fn a_conversations_images_become_webp_unless_they_are_to_be_kept() {
+        for keep_images in [true, false] {
+            let home = lone();
+            let png = images::tests::picture(image::ImageFormat::Png);
+            append(&home.main, &images::tests::line(&png, "image/png"));
+            let before = home.main_bytes();
+            let mut rules = with(Conversations::Copy, 23);
+            rules.keep_images = keep_images;
+            let tally = home.go(&rules, &mut Busy::default);
+            assert_eq!(tally.images, if keep_images { 0 } else { 2 });
+            // The original is as it was, and the two are one conversation.
+            assert_eq!(std::fs::read(&home.main).unwrap(), before);
+            assert_eq!(restore_for_resume(&home.row()), Ok(None));
+            home.claude_deletes();
+            assert_eq!(home.main_bytes() == before, keep_images);
+            assert!(images::same(&home.main_bytes()[..], &before[..], false).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_options_say_what_happens_to_conversations() {
+        let mode = |words: &[&str]| options(words).map(|(yes, rules)| (yes, rules.conversations));
+        assert!(matches!(mode(&["--yes"]), Ok((true, Conversations::Leave))));
+        assert!(matches!(
+            mode(&["--conversations"]),
+            Ok((false, Conversations::Copy))
+        ));
+        assert!(matches!(
+            mode(&["--yes", "--conversations", "--move"]),
+            Ok((true, Conversations::Move))
+        ));
+        assert!(mode(&["--move"]).is_err());
     }
 }

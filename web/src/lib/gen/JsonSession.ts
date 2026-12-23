@@ -28,6 +28,11 @@ asking_for?: string | null,
  */
 asking_question?: boolean, 
 /**
+ * Present, and true, when Claude Code has deleted the conversation and
+ * cctop reads it from its own archive.
+ */
+archived?: boolean, 
+/**
  * Present when cctop allows every permission prompt this session raises:
  * since when, and what it has allowed. See [`crate::yolo`].
  */

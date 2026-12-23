@@ -239,6 +239,11 @@ package is left to whatever installed it.
   Code subagents to about a sixth and goes on counting, searching and showing
   them. It says what it would do until you add `--yes`; images lose some quality
   for good unless you add `--keep-images`. `cctop archive restore` puts them back.
+- **Conversations that stay.** Claude Code deletes a conversation 30 days after
+  its last write. `cctop archive --yes --conversations`, run once a week, copies
+  those in their last 7 days into cctop's archive: they keep their row, cost and
+  search results, and [resuming one from cctop](docs/driving-agents.md#a-conversation-claude-code-has-deleted)
+  puts it back.
 
 > [!NOTE]
 > Costs are estimates: tokens times published per-token rates. Subscription

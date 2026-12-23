@@ -737,6 +737,7 @@ fn row(host: &str, v: &Value) -> Option<Session> {
         .filter(|a| !a.is_empty())
         .map(str::to_string);
     s.asking_question = v.get("asking_question").and_then(Value::as_bool) == Some(true);
+    s.archived = v.get("archived").and_then(Value::as_bool) == Some(true);
 
     // There is no local process, and nothing may go looking for one — but the
     // row still has to read as live and still has the far side's figures. The
