@@ -30,7 +30,7 @@ One install covers five agents, each asked in its own dialect:
 |---|---|---|
 | **Claude Code** | `~/.claude/settings.json`, or `<project>/.claude/` | every event it raises but one — thirty of them, from `SessionStart` to `SessionEnd`. The exception is `WorktreeCreate`; see below |
 | **Gemini CLI** | `~/.gemini/settings.json`, or `<project>/.gemini/` | eight — `BeforeAgent`, `AfterAgent`, `BeforeTool`, `AfterTool`, `Notification`, `SessionStart`, `SessionEnd`, `PreCompress` |
-| **Cursor** | `~/.cursor/hooks.json`, or `<project>/.cursor/` | seven — `stop`, `beforeSubmitPrompt`, `beforeShellExecution`, `sessionStart`, `sessionEnd`, `preCompact`, `subagentStop` |
+| **Cursor** | `~/.cursor/hooks.json`, or `<project>/.cursor/` | eight — `stop`, `beforeSubmitPrompt`, `beforeShellExecution`, `afterShellExecution`, `sessionStart`, `sessionEnd`, `preCompact`, `subagentStop` |
 | **Codex** | `~/.codex/hooks.json`, or `<project>/.codex/`, and `~/.codex/config.toml` | ten hooks — `Stop`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStop` — and `notify = ["cctop", "hook", "codex"]` |
 | **OpenCode** | `~/.config/opencode/plugins/cctop.ts`, or `<project>/.opencode/` | a plugin, since OpenCode extends by code rather than by command — written for whichever OpenCode is installed, see below |
 
@@ -193,6 +193,9 @@ installed each moment arrives twice; that costs a process spawn and nothing
 else, since the second event says exactly what the first did. The same goes for
 Codex once its hooks are trusted: `Stop` and `notify` both report the end of a
 turn, and applying the same fact twice changes nothing.
+
+Grok Build, Cursor's `grok` terminal agent, can also run the hooks in a project's copies of both
+files. cctop does not read grok sessions, so it ignores what they report.
 
 A state cctop was told about is believed until the agent says otherwise, with
 one exception: "I am working" has a shelf life of fifteen minutes. An agent

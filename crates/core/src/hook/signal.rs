@@ -690,14 +690,15 @@ pub(super) fn signal_of(event: &str, notification: &str) -> Option<Signal> {
         // OpenCode: the same, from the plugin.
         | "tool.execute.after"
         // Cursor: the same two moments, lower-cased.
-        | "beforeSubmitPrompt" | "subagentStop" => Some(Signal::Busy),
+        | "beforeSubmitPrompt" | "subagentStop"
+        // And its one reported tool call coming back.
+        | "afterShellExecution" => Some(Signal::Busy),
         // A tool call has started, which is the same "working" fact with one
         // more thing known about it: it is the state a permission prompt is
         // held in. See [`Signal::Acting`].
         //
-        // Cursor's shell command is the one tool call it reports, which is
-        // enough for the cue — and the one harness with nothing to close it out,
-        // so there its turn ending is what clears it.
+        // Cursor's shell command is the one tool call cctop asks it to report,
+        // which is enough for the cue; `afterShellExecution` closes it out.
         "PreToolUse" | "BeforeTool" | "beforeShellExecution" | "tool.execute.before" => {
             Some(Signal::Acting)
         }
@@ -792,6 +793,8 @@ mod tests {
     #[test]
     fn no_two_harnesses_disagree_about_a_shared_event_name() {
         let mut seen: Vec<(&str, Signal)> = Vec::new();
+        assert_eq!(signal_of("afterShellExecution", ""), Some(Signal::Busy));
+        assert!(CURSOR_EVENTS.contains(&"afterShellExecution"));
         for event in CLAUDE_EVENTS
             .iter()
             .chain(GEMINI_EVENTS)

@@ -100,7 +100,8 @@ pub(super) const GEMINI_EVENTS: &[&str] = &[
 /// `beforeShellExecution` stands in for a tool call: it is the one Cursor
 /// reports that a monitor can do anything with, and skipping `beforeReadFile`
 /// and `afterFileEdit` keeps the fan-out down to roughly what the other
-/// harnesses cost.
+/// harnesses cost. `afterShellExecution` closes it out, or a command that has
+/// finished would go on reading as one held at a prompt.
 ///
 /// Cursor also reads Claude Code's `settings.json` for hooks of its own accord,
 /// so with both installed each moment arrives twice. That is a wasted process
@@ -110,6 +111,7 @@ pub(super) const CURSOR_EVENTS: &[&str] = &[
     "stop",
     "beforeSubmitPrompt",
     "beforeShellExecution",
+    "afterShellExecution",
     "sessionStart",
     "sessionEnd",
     "preCompact",
