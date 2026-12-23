@@ -1074,8 +1074,18 @@ fn discover(
             });
             continue;
         }
+        let known = held.iter().find(
+            |p| matches!(&p.source, Source::Api { tunnel_id, .. } if *tunnel_id == tunnel.id),
+        );
         let hosts = match api.ingress_hostnames(account_id, &tunnel.id) {
             Ok(hosts) => hosts,
+            // One failed call is not a machine leaving: the hostname it had
+            // two minutes ago is all but certainly the one it still has, and
+            // its own poll says so if not.
+            Err(_) if let Some(known) = known => {
+                found.push(Arc::clone(known));
+                continue;
+            }
             Err(why) => {
                 skipped.push(Skipped {
                     name: tunnel.name.clone(),
@@ -1099,10 +1109,11 @@ fn discover(
         // A token already fetched for this tunnel is kept across listings:
         // fetching it again every listing would be a call per sibling per
         // listing for an answer that only changes when someone rotates it.
-        let token = held
-            .iter()
-            .find(|p| matches!(&p.source, Source::Api { tunnel_id, .. } if *tunnel_id == tunnel.id))
-            .and_then(|p| p.token.lock().ok().and_then(|t| t.clone()));
+        // What its last poll said is kept too, or an offline machine would
+        // look well from here until it is polled again.
+        let kept = |slot: fn(&Peer) -> &Mutex<Option<String>>| {
+            Mutex::new(known.and_then(|p| slot(p).lock().ok()?.clone()))
+        };
         found.push(Arc::new(Peer {
             machine: machine.to_string(),
             url: format!("https://{host}"),
@@ -1112,9 +1123,9 @@ fn discover(
                 account_id: account_id.to_string(),
                 tunnel_id: tunnel.id.clone(),
             },
-            token: Mutex::new(token),
-            last_error: Mutex::new(None),
-            version: Mutex::new(None),
+            token: kept(|p| &p.token),
+            last_error: kept(|p| &p.last_error),
+            version: kept(|p| &p.version),
         }));
     }
     Ok((found, skipped))
