@@ -66,6 +66,9 @@ pub const SKEW_SECS: u64 = 60;
 /// slow end this is sized for.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most one answer may hold, on the wire and once unpacked.
+const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// How often the account's tunnels are listed again. Machines join and leave
 /// on a scale of days; a sibling's tunnel going up or down is read off the
 /// same listing, so this also bounds how stale an offline dot can be.
@@ -334,12 +337,20 @@ impl Peer {
             .get(VERSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(fleet::parse_version);
-        let body = response
+        // ureq's own limit counts the bytes before they are unpacked, so a few
+        // compressed megabytes could still fill this machine's memory.
+        let mut body = Vec::new();
+        response
             .body_mut()
             .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_vec()
+            .limit(ANSWER_LIMIT)
+            .reader()
+            .take(ANSWER_LIMIT + 1)
+            .read_to_end(&mut body)
             .map_err(|e| format!("{} stopped answering midway ({e})", self.url))?;
+        if body.len() as u64 > ANSWER_LIMIT {
+            return Err(format!("{} answered with too much to read", self.url));
+        }
         Ok(Answer {
             status,
             content_type,
@@ -1381,6 +1392,34 @@ mod tests {
         let _ = Peer::fixed("packed", &url, SECRET).poll();
         let head = asked.join().unwrap();
         assert!(head.contains("accept-encoding: gzip"), "{head}");
+    }
+
+    /// A small compressed body that unpacks past the limit is refused rather
+    /// than held.
+    #[test]
+    fn an_answer_is_bounded_once_unpacked() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::copy(&mut std::io::repeat(b' ').take(ANSWER_LIMIT + 1), &mut gz).unwrap();
+        let packed = gz.finish().unwrap();
+        assert!((packed.len() as u64) < ANSWER_LIMIT / 8);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                packed.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            // The reader may hang up once it has seen enough.
+            let _ = stream.write_all(&packed);
+        });
+        let answer = Peer::fixed("bomb", &url, SECRET).send("GET", "/api/sessions", "", None);
+        served.join().unwrap();
+        let why = answer.expect_err("refused");
+        assert!(why.contains("too much"), "{why}");
     }
 
     /// The poll goes through ureq, not [`connect_tcp`], and has to survive the
