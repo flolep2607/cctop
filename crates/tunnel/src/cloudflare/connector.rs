@@ -109,6 +109,12 @@ pub(crate) struct Reactors {
 }
 
 impl Live for Reactors {
+    /// A reactor retries for as long as retrying can help, so one that
+    /// returned was refused for good (see [`reconnect`]).
+    fn alive(&self) -> bool {
+        self.tasks.iter().any(|task| !task.is_finished())
+    }
+
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
         // A watch rather than a `Notify`: a reactor between two awaits — in
         // the middle of a reconnect, say — has no waiter registered, and would
@@ -445,7 +451,14 @@ async fn reconnect(
             _ = stop.wait_for(|stopped| *stopped) => return None,
             _ = tokio::time::sleep(delay) => {}
         }
-        match connect_cycle(shared, conn_index, replace_existing).await {
+        // Against `stop` as well: a dial into a dead network takes seconds
+        // that whoever is stopping the tunnel would sit through.
+        let dialled = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return None,
+            dialled = connect_cycle(shared, conn_index, replace_existing) => dialled,
+        };
+        match dialled {
             Ok((conn, control, location)) => {
                 info!(conn_index, attempt, %location, "reactor: reconnect succeeded");
                 return Some((conn, control));
@@ -471,7 +484,7 @@ async fn reconnect(
 ///
 /// Never shortens the wait: the ceiling is already the smallest that keeps a
 /// long outage from spending the agent's day in registration attempts.
-fn retry_delay(attempt: u32) -> Duration {
+pub fn retry_delay(attempt: u32) -> Duration {
     use std::hash::{BuildHasher, Hasher};
     let mut state = std::collections::hash_map::RandomState::new().build_hasher();
     state.write_u8(0);
@@ -497,6 +510,25 @@ mod tests {
         assert_eq!(backoff(5), Duration::from_secs(16));
         assert_eq!(backoff(6), Duration::from_secs(30));
         assert_eq!(backoff(20), Duration::from_secs(30));
+    }
+
+    /// A tunnel whose every reactor gave up carries nothing, and says so;
+    /// one still retrying is not dead.
+    #[tokio::test]
+    async fn a_tunnel_is_alive_while_any_reactor_is() {
+        let (stop, _) = watch::channel(false);
+        let gone = tokio::spawn(async {});
+        let retrying = tokio::spawn(std::future::pending::<()>());
+        while !gone.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut reactors = Reactors {
+            stop,
+            tasks: vec![gone, retrying],
+        };
+        assert!(reactors.alive());
+        reactors.tasks.pop().unwrap().abort();
+        assert!(!reactors.alive());
     }
 
     /// The jitter may move the wait, but it may not shorten it: a retry that

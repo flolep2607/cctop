@@ -426,6 +426,80 @@ mod tests {
         tunnel.shutdown().await;
     }
 
+    /// The browser is told when a socket's local end dies, though it is still
+    /// holding its own side open: nothing else makes the page reconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_websocket_ends_in_the_browser_when_its_local_end_dies() {
+        let ws = origin_with(|mut stream| {
+            read_head(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\r\n",
+            );
+        });
+        let mut edge = FakeH2Edge::start(Answer::Accept);
+        let tunnel = named(&edge, Protocol::Http2)
+            .open(Routes::new(ws))
+            .await
+            .unwrap();
+        let conn = edge.registered().await;
+        let request = Request::builder()
+            .method("GET")
+            .uri("https://cctop.example.test/share")
+            .header(UPGRADE_HEADER, UPGRADE_WEBSOCKET)
+            .body(())
+            .unwrap();
+        let (response, _still_open) = open(&conn, request, true).await.unwrap();
+        let mut from_origin = H2In::new(response.into_body());
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), from_origin.read_to_end(&mut rest))
+            .await
+            .expect("the browser hears that the socket is over")
+            .unwrap();
+        tunnel.shutdown().await;
+    }
+
+    /// An origin that refuses a body without reading it all is heard, and not
+    /// turned into the edge's own 502.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_early_refusal_reaches_the_browser() {
+        let refusing = origin_with(|mut stream| {
+            read_head(&mut stream);
+            let _ = stream
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 8\r\n\r\ntoo big\n");
+        });
+        let mut edge = FakeH2Edge::start(Answer::Accept);
+        let tunnel = named(&edge, Protocol::Http2)
+            .open(Routes::new(refusing))
+            .await
+            .unwrap();
+        let conn = edge.registered().await;
+        let length = 14 * 1024 * 1024;
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://cctop.example.test/api/act/x/prompt")
+            .header("content-length", length)
+            .body(())
+            .unwrap();
+        let mut send = conn.clone().ready().await.unwrap();
+        let (response, sink) = send.send_request(request, false).unwrap();
+        let upload = tokio::spawn(async move {
+            // Cut short by the refusal, which is the point.
+            let _ = H2Out::body(sink).write_all(&vec![b'x'; length]).await;
+        });
+        let answered = tokio::time::timeout(Duration::from_secs(10), async {
+            answered(response.await.unwrap()).await
+        })
+        .await
+        .expect("an answer");
+        assert_eq!(
+            (answered.status, answered.body.as_str()),
+            (413, "too big\n")
+        );
+        upload.abort();
+        tunnel.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_sent_events_arrive_as_they_are_written() {
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();

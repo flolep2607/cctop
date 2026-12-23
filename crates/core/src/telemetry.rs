@@ -509,6 +509,24 @@ mod tests {
         }
     }
 
+    /// The Worker refuses a whole report over one name it does not know, so
+    /// every agent cctop can count has to be on its list.
+    #[test]
+    fn the_worker_knows_every_agent() {
+        // Read at run time: the Worker is not in the published crate.
+        let worker = concat!(env!("CARGO_MANIFEST_DIR"), "/../../worker/src/index.js");
+        let source = std::fs::read_to_string(worker).expect("the Worker's source");
+        let agents = source
+            .split_once("const AGENTS = [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .expect("the AGENTS list")
+            .0;
+        for provider in cctop_discovery::Provider::ALL {
+            let name = provider.as_str();
+            assert!(agents.contains(&format!("\"{name}\"")), "{name} is missing");
+        }
+    }
+
     #[test]
     fn scrubs_paths_urls_names_and_tokens() {
         let home = dirs::home_dir().unwrap().to_string_lossy().into_owned();

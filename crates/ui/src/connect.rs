@@ -1847,6 +1847,7 @@ mod tests {
             readonly: String::new(),
             actions: true,
             publish: Box::new(|_, _, _| {}),
+            news: std::sync::mpsc::channel().1,
         });
     }
 

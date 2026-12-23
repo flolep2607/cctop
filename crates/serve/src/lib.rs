@@ -113,6 +113,7 @@ mod remote;
 /// A terminal of `open`'s kept for a while when its socket drops, so the tab
 /// can come back to it.
 mod resume;
+mod road;
 mod search;
 /// The account tunnel's share hostnames: rmux's app and the share socket,
 /// on a listener of their own that has no other route.
@@ -154,7 +155,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The port `cctop serve` prefers.
@@ -356,8 +357,9 @@ struct Shared {
     identities: Arc<dyn identity::Identities>,
     /// This machine's tunnel token, when it serves on the account's tunnel:
     /// what a sibling on the account signs with to be let in — see
-    /// [`cctop_core::peer`]. Empty otherwise, which lets no signature in.
-    peer_secret: String,
+    /// [`cctop_core::peer`]. Unset until that tunnel is up, which lets no
+    /// signature in.
+    peer_secret: OnceLock<String>,
 }
 
 /// One publish of the whole table.
@@ -580,6 +582,9 @@ impl Default for Options {
 /// Dropping it revokes the tunnel and stops the accept loop, so a dashboard
 /// that stops serving stops being reachable — including from a link somebody
 /// has already opened.
+///
+/// The public links are the tunnel's, which can come up after the server did
+/// or be lost while it runs; [`news`](Serving::news) says when they change.
 pub struct Serving {
     /// The loopback link, always present.
     pub local: String,
@@ -595,15 +600,16 @@ pub struct Serving {
     /// since a tokenless serve has nothing for a second credential to withhold.
     pub readonly: String,
     pub actions: bool,
+    /// The links again, each time the tunnel comes up, is replaced or is lost
+    /// after [`start`] returned.
+    pub news: std::sync::mpsc::Receiver<tunnel::Links>,
     shared: Arc<Shared>,
     remotes: Arc<Mutex<Remotes>>,
     plan: Plan,
     version: Mutex<u64>,
-    /// Held so dropping this unregisters from Cloudflare's edge.
-    _tunnel: Option<tunnel::Tunnel>,
-    /// The share hostnames' server, after the tunnel so it outlives the
-    /// routes that point at it.
-    _front: Option<share_host::Front>,
+    /// The tunnel, when one was asked for, and what keeps it up. Dropping
+    /// this unregisters from Cloudflare's edge.
+    road: road::Road,
     /// Cleared on drop; the accept loop reads it after every connection and
     /// stops when it is false.
     running: Arc<AtomicBool>,
@@ -614,6 +620,13 @@ impl Serving {
     /// The link to hand somebody: the public one when there is one.
     pub fn best(&self) -> &str {
         self.public.as_deref().unwrap_or(&self.local)
+    }
+
+    /// Hand out `links` from now on.
+    fn apply(&mut self, links: tunnel::Links) {
+        self.public = links.public;
+        self.tunnel_fallback = links.fallback;
+        self.readonly = links.readonly;
     }
 
     /// Show the page these rows, this usage reading and these status pages,
@@ -697,52 +710,11 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
     if options.tunnel {
         cctop_core::telemetry::record(cctop_core::telemetry::Feature::Tunnel);
     }
-    // Started before anything is announced, so the link works when it is read,
-    // and before the accept loop because there is nothing to reach yet.
-    // The account's share hostnames land on a front of their own, which is
-    // up before the tunnel can route anything to it. Only for a tunnel that
-    // may be the account's: a quick one has no share hostname.
-    let front = match options.tunnel && !options.quick_tunnel {
-        true => Some(share_host::Front::start(Arc::new(tunnel::share_upstream))?),
-        false => None,
-    };
-    let share_front = front.as_ref().map(share_host::Front::port);
-    let tunnel = match (options.tunnel, options.quick_tunnel) {
-        (true, true) => Some(tunnel::start(addr.port(), tunnel::Want::Quick, None)?),
-        (true, false) => Some(tunnel::start(addr.port(), tunnel::Want::Auto, share_front)?),
-        (false, _) => None,
-    };
-
-    // The origin a link to hand out is built on: the tunnel's when there is
-    // one, since a link that names loopback works only on the machine that
-    // made it — which is also why a notification's link is built on it.
-    //
-    // Behind Access, a token link goes on the token hostname — the
-    // dashboard's own asks for a login first — and with public links off
-    // there is no token link through the tunnel at all: the page's address
-    // is handed out bare, for whoever can log in.
-    let access = tunnel.as_ref().and_then(|_| tunnel::access_settings());
-    let token_origin: Option<String> = tunnel.as_ref().and_then(|t| match &access {
-        Some(settings) if t.kind == tunnel::Kind::Account => settings.token_origin(&t.url),
-        Some(settings) => settings.public_links.then(|| t.url.clone()),
-        None => Some(t.url.clone()),
-    });
-    let origin = token_origin
-        .clone()
-        .or_else(|| tunnel.as_ref().map(|t| t.url.clone()))
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", addr.port()));
     let query = match token.is_empty() {
         true => String::new(),
         false => format!("?t={token}"),
     };
     let local = format!("http://127.0.0.1:{}/{query}", addr.port());
-    let public = tunnel.as_ref().map(|t| match &token_origin {
-        Some(origin) => format!("{origin}/{query}"),
-        None => format!("{}/", t.url),
-    });
-    // The webhook links what `Serving::best` hands out, for the reason
-    // `cctop_core::notify::session_link` gives.
-    let link_base = public.clone().unwrap_or_else(|| local.clone());
 
     let shared = Arc::new(Shared {
         token: token.clone(),
@@ -771,7 +743,7 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
                     .ok()
                     .filter(|url| !url.is_empty())
             })
-            .map(|target| notify::Webhook::new(target, link_base)),
+            .map(|target| notify::Webhook::new(target, local.clone())),
         push: Arc::new(push::Push::new(cctop_core::secrets::Store::current())),
         hosts: options
             .hosts
@@ -783,15 +755,7 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
         is_tunnel_host: tunnel::is_tunnel_host,
         addresses: Arc::new(address::Connected),
         identities: Arc::new(identity::Configured::new()),
-        // Only the account's own tunnel brings a sibling here: a quick
-        // tunnel's hostname is on no account, and loopback is not the road a
-        // sibling takes.
-        peer_secret: tunnel
-            .as_ref()
-            .filter(|t| t.kind == tunnel::Kind::Account)
-            .and_then(|_| tunnel::account())
-            .map(|a| a.token)
-            .unwrap_or_default(),
+        peer_secret: OnceLock::new(),
     });
 
     let remotes = Arc::new(Mutex::new(Remotes::default()));
@@ -834,22 +798,6 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
         spawn_provider_status_poller(Arc::clone(&shared));
     }
 
-    cctop_core::elog::event(
-        "serve",
-        "listen",
-        serde_json::json!({
-            "addr": addr.to_string(),
-            "token": !token.is_empty(),
-            "actions": actions,
-            "tunnel": options.tunnel,
-            "tunnel_kind": tunnel.as_ref().map(|t| match t.kind {
-                tunnel::Kind::Quick => "quick",
-                tunnel::Kind::Account => "account",
-            }),
-            "tunnel_fallback": tunnel.as_ref().is_some_and(|t| t.fallback.is_some()),
-            "notify": shared.notify.is_some(),
-        }),
-    );
     let running = Arc::new(AtomicBool::new(true));
     {
         let (shared, running) = (Arc::clone(&shared), Arc::clone(&running));
@@ -858,28 +806,51 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
             .spawn(move || accept_loop(listener, shared, running))?;
     }
 
-    // The read-only link rides the same origin as whichever link is the one to
-    // hand out — public when a tunnel registered, loopback otherwise.
-    let readonly_link =
-        match shared.readonly.is_empty() || (tunnel.is_some() && token_origin.is_none()) {
-            true => String::new(),
-            false => format!("{origin}/?t={}", shared.readonly),
-        };
-    Ok(Serving {
+    let links = road::links(&shared, None);
+    let (tell, news) = std::sync::mpsc::channel();
+    let mut serving = Serving {
         local,
-        public,
-        tunnel_fallback: tunnel.as_ref().and_then(|t| t.fallback.clone()),
-        readonly: readonly_link,
+        public: None,
+        tunnel_fallback: None,
+        readonly: links.readonly,
         actions,
+        news,
         shared,
         remotes,
         plan: options.plan,
         version: Mutex::new(0),
-        _tunnel: tunnel,
-        _front: front,
+        road: road::Road::closed(Arc::clone(&running)),
         running,
         port: addr.port(),
-    })
+    };
+    // After the accept loop, so this machine has its page however long the
+    // tunnel takes, and whether or not one comes up at all. Still before
+    // anything is announced, so a public link works when it is read.
+    if options.tunnel {
+        let quick = options.quick_tunnel;
+        let open: road::Open = Box::new(move |port, running| road::open(port, quick, running));
+        if let Some(links) = serving.road.keep(&serving.shared, open, tell)? {
+            serving.apply(links);
+        }
+    }
+    let kind = serving.road.kind();
+    cctop_core::elog::event(
+        "serve",
+        "listen",
+        serde_json::json!({
+            "addr": addr.to_string(),
+            "token": !token.is_empty(),
+            "actions": actions,
+            "tunnel": options.tunnel,
+            "tunnel_kind": kind.map(|kind| match kind {
+                tunnel::Kind::Quick => "quick",
+                tunnel::Kind::Account => "account",
+            }),
+            "tunnel_fallback": serving.tunnel_fallback.is_some(),
+            "notify": serving.shared.notify.is_some(),
+        }),
+    );
+    Ok(serving)
 }
 
 /// Answer connections until `running` goes false.
@@ -1027,7 +998,7 @@ pub fn run(argv: &[String]) -> anyhow::Result<i32> {
         }
         let _ = std::io::stderr().flush();
     }
-    let serving = start(Options {
+    let mut serving = start(Options {
         bind: bind.clone(),
         port,
         port_given,
@@ -1042,6 +1013,10 @@ pub fn run(argv: &[String]) -> anyhow::Result<i32> {
         tokens,
         // The only thing in this process, so it does its own walking.
         scan: true,
+    })
+    .map_err(|e| match e.is::<tunnel::Failed>() {
+        true => anyhow::anyhow!("{e}\nDrop --tunnel to serve on this machine only."),
+        false => e,
     })?;
     announce(&serving, &bind, no_token);
     // Only someone at a terminal can have read the notice; a serve under
@@ -1059,12 +1034,23 @@ pub fn run(argv: &[String]) -> anyhow::Result<i32> {
         }
     });
     // The masters the web launcher connected to are given back on the way
-    // out, as the dashboard gives back its own.
-    ssh::release_on_signal();
+    // out, as the dashboard gives back its own, and the tunnel is
+    // unregistered: an exit runs no drop, and the edge would go on sending
+    // the next run's requests to this one's connections.
+    ssh::release_on_signal(serving.road.closer());
 
-    // Nothing left to do on this thread: the accept loop has its own. Parking
-    // rather than returning is what keeps the process — and with it the tunnel
-    // and every thread above — alive, since `serve` is the whole command.
+    // Nothing left to do on this thread but say what becomes of the tunnel:
+    // the accept loop has its own. Not returning is what keeps the process —
+    // and with it the tunnel and every thread above — alive, since `serve` is
+    // the whole command.
+    while let Ok(links) = serving.news.recv() {
+        let error = links.error.clone();
+        serving.apply(links);
+        match error {
+            Some(why) => eprintln!("cctop: {why}"),
+            None => announce(&serving, &bind, no_token),
+        }
+    }
     loop {
         std::thread::park();
     }
@@ -1452,7 +1438,7 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
     let signature = match tokens_refused {
         true => Signature::Bad,
         false => cctop_core::peer::verify(
-            &shared.peer_secret,
+            shared.peer_secret.get().map_or("", String::as_str),
             request.header("authorization"),
             &request.method,
             &request.path,
@@ -2544,7 +2530,7 @@ mod tests {
             is_tunnel_host: |_| false,
             addresses: Arc::new(address::Nowhere),
             identities: Arc::new(identity::Nowhere),
-            peer_secret: String::new(),
+            peer_secret: OnceLock::new(),
         }
     }
 
@@ -3953,7 +3939,7 @@ mod tests {
 
     fn sibling() -> Shared {
         let shared = Shared {
-            peer_secret: SIBLING_SECRET.to_string(),
+            peer_secret: SIBLING_SECRET.to_string().into(),
             ..shared("full", "view")
         };
         let own = Session::new(cctop_core::pricing::Provider::Claude, "own-row".into());

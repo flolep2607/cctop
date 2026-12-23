@@ -595,6 +595,7 @@ fn settings_page() {
         readonly: String::new(),
         actions: true,
         publish: Box::new(|_, _, _| {}),
+        news: std::sync::mpsc::channel().1,
     });
     app.cf.qr = Some(super::connect::QrOf::Dashboard);
     snap("settings_tunnel_qr", &mut app);

@@ -218,6 +218,23 @@ fn web_share(name: &str, frontend: Option<&str>, public: Option<&str>) -> Result
 static PUBLIC: std::sync::Mutex<BTreeMap<u16, crate::tunnel::Tunnel>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+/// Let go of a quick share tunnel once the edge has refused it for good, so
+/// the next share opens another, and forget the shares minted on it: they
+/// would be handed out again with a hostname that no longer answers.
+///
+/// A tunnel being registered right now holds the lock and is no dead one, so
+/// this does not wait for it.
+fn drop_dead_road() {
+    let Ok(mut held) = PUBLIC.try_lock() else {
+        return;
+    };
+    let before = held.len();
+    held.retain(|_, tunnel| tunnel.alive());
+    if held.len() != before {
+        crate::tunnel::shares_lost();
+    }
+}
+
 /// The way a share minted for the world reaches the daemon.
 struct Road {
     /// The public origin of the daemon's share listener.
@@ -266,16 +283,8 @@ fn public_origin(name: &str, address: Option<&str>) -> Result<Road, String> {
     // Another daemon's links stay up; those of one that has gone cannot.
     held.retain(|at, _| crate::tunnel::answers(*at));
     // A quick one even when an account is connected: the account's hostname
-    // is the page's, and this listener is not the page. The first line of the
-    // error only: the rest is advice about `--tunnel`, a flag this caller
-    // never had.
-    let tunnel = crate::tunnel::start(port, crate::tunnel::Want::Quick, None).map_err(|e| {
-        format!("{e}")
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string()
-    })?;
+    // is the page's, and this listener is not the page.
+    let tunnel = crate::tunnel::start(port, crate::tunnel::Want::Quick, None).map_err(|e| e.why)?;
     let road = quick(&tunnel.url);
     held.insert(port, tunnel);
     Ok(road)
@@ -370,6 +379,7 @@ fn share_link_on(
         frontend.map(str::to_string),
         address.map(str::to_string),
     );
+    drop_dead_road();
     if !fresh
         && let Ok(cache) = CACHE.lock()
         && let Some((share, tunnelled, at, generation)) = cache.as_ref().and_then(|c| c.get(&key))
@@ -1887,6 +1897,31 @@ fn capture_bytes(raw: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused quick tunnel is dropped and the shares on it forgotten,
+    /// rather than handed out until cctop exits.
+    #[test]
+    fn a_dead_share_tunnel_is_not_handed_out_again() {
+        struct Dead;
+        impl cctop_tunnel::Live for Dead {
+            fn alive(&self) -> bool {
+                false
+            }
+            fn shutdown(self: Box<Self>) -> cctop_tunnel::BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        let dead = crate::tunnel::Tunnel::fake(
+            "https://gone.example.test",
+            crate::tunnel::Kind::Quick,
+            Box::new(Dead),
+        );
+        PUBLIC.lock().unwrap().insert(1, dead);
+        let before = crate::tunnel::share_generation();
+        drop_dead_road();
+        assert!(!PUBLIC.lock().unwrap().contains_key(&1));
+        assert_ne!(crate::tunnel::share_generation(), before);
+    }
 
     /// A parent link is a cctop session name and nothing else.
     #[test]

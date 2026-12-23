@@ -183,9 +183,15 @@ mod serde_bytes_b64 {
 }
 
 impl Error {
-    /// Errors a retry could plausibly recover (network / 5xx).
-    pub(crate) fn is_transient(&self) -> bool {
+    /// Errors a retry could plausibly recover: the network, a 5xx, an edge
+    /// that did not answer in time — and not a refusal, which stays one.
+    pub fn is_transient(&self) -> bool {
         match self {
+            Error::Discovery(_)
+            | Error::QuicDial { .. }
+            | Error::Http2Dial(_)
+            | Error::Register(_)
+            | Error::TimedOut => true,
             Error::Api(e) => matches!(
                 e,
                 ureq::Error::Timeout(_)

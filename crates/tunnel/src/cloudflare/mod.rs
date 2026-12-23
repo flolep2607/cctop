@@ -47,6 +47,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{BoxFuture, Error, Live, Provider, Routes, Tunnel};
+pub use connector::retry_delay;
 pub use protocol::Protocol;
 pub use token::{TokenError, looks_like_tunnel_token};
 
@@ -173,7 +174,7 @@ impl Provider for Quick {
                 Ok(Tunnel::new(url, routes, Box::new(connected.live)))
             })
             .await
-            .map_err(|_| Error::Internal("the tunnel did not come up in time".into()))?
+            .map_err(|_| Error::TimedOut)?
         })
     }
 }
@@ -237,7 +238,7 @@ impl Provider for Named {
                 ),
             )
             .await
-            .map_err(|_| Error::Internal("the tunnel did not come up in time".into()))??;
+            .map_err(|_| Error::TimedOut)??;
             let hostname = match &self.hostname {
                 Some(given) => given.clone(),
                 None => {

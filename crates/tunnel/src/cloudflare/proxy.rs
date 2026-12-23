@@ -295,16 +295,25 @@ where
 
     // 1. Forward request body bytes. Bound by Content-Length if
     //    present; otherwise zero bytes (GET-style).
-    if let Some(n) = req_shape.content_length
-        && n > 0
-    {
-        pump_n_futures_to_tokio(&mut from_edge, &mut tcp_write, n, &in_counter).await?;
-    }
+    let sent = match req_shape.content_length {
+        Some(n) if n > 0 => {
+            pump_n_futures_to_tokio(&mut from_edge, &mut tcp_write, n, &in_counter).await?
+        }
+        _ => Ok(()),
+    };
     // Crucially: do NOT shutdown tcp_write. We want the socket to
     // stay available for the next request from the pool.
 
     // 2. Read response head off TCP.
-    let (status, headers, leftover) = read_http_response_head(&mut tcp_read).await?;
+    //    An origin that stopped reading the body has usually said why first
+    //    — a 413, a 503 — and closed; that answer is still readable, and is
+    //    what the browser should see rather than the edge's bare 502.
+    let (status, headers, leftover) = match (read_http_response_head(&mut tcp_read).await, &sent) {
+        (Err(_), Err(unsent)) => {
+            return Err(Error::Internal(format!("write: {unsent}")));
+        }
+        (head, _) => head?,
+    };
     debug!(status, header_count = headers.len(), "origin response");
     let resp_shape = analyse_response(status, &headers);
 
@@ -326,7 +335,11 @@ where
         out_counter.fetch_add(leftover.len() as u64, Ordering::Relaxed);
     }
 
-    if let Some(total) = resp_shape.content_length.filter(|_| resp_shape.poolable()) {
+    // A socket with half a request in it can carry no other.
+    if let Some(total) = resp_shape
+        .content_length
+        .filter(|_| resp_shape.poolable() && sent.is_ok())
+    {
         // 5a. Read exactly Content-Length bytes (minus what was in
         //     `leftover`) and forward. Then release socket.
         let remaining = total.saturating_sub(leftover.len() as u64);
@@ -374,7 +387,11 @@ where
     R: futures::io::AsyncRead + Unpin,
     W: EdgeWrite,
 {
-    // Two concurrent halves; each terminates when its source EOFs.
+    // Two concurrent halves, and the response is the one that decides the
+    // end: a request that finished sending says nothing about the answer,
+    // but an origin that closed is over whatever the browser still holds
+    // open. Waiting for the browser too left a terminal whose local end had
+    // died looking connected, with nothing to tell the page to reconnect.
     // Used for WebSocket Upgrades (where both directions flow
     // indefinitely) and for non-pool-friendly HTTP (chunked /
     // close-bound).
@@ -383,7 +400,7 @@ where
     let edge_to_local = async {
         let _ = pump_futures_to_tokio_counted(&mut from_edge, &mut tcp_write, &in_counter).await;
         let _ = tcp_write.shutdown().await;
-        Ok::<(), Error>(())
+        std::future::pending::<std::convert::Infallible>().await
     };
     let local_to_edge = async {
         let (status, headers, leftover) = read_http_response_head(&mut tcp_read).await?;
@@ -410,8 +427,10 @@ where
         pump_tokio_to_futures_counted(&mut tcp_read, &mut to_edge, &out_counter).await
     };
 
-    let (_, response_result) = tokio::join!(edge_to_local, local_to_edge);
-    response_result?;
+    tokio::select! {
+        response = local_to_edge => response?,
+        never = edge_to_local => match never {},
+    }
     to_edge
         .close()
         .await
@@ -591,10 +610,20 @@ where
         .map_err(|e| Error::Internal(format!("tcp connect: {e}")))?;
     let (mut r, mut w) = tcp.into_split();
     to_edge.write_head("", &[]).await?;
-    let edge_to_local = pump_futures_to_tokio_counted(from_edge, &mut w, &counters.bytes_in);
-    let local_to_edge = pump_tokio_to_futures_counted(&mut r, to_edge, &counters.bytes_out);
-    let _ = futures::future::join(edge_to_local, local_to_edge).await;
-    Ok(())
+    // The local end decides when it is over, as in `run_bidi`.
+    let edge_to_local = async {
+        let _ = pump_futures_to_tokio_counted(from_edge, &mut w, &counters.bytes_in).await;
+        let _ = w.shutdown().await;
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        response = pump_tokio_to_futures_counted(&mut r, to_edge, &counters.bytes_out) => response?,
+        never = edge_to_local => match never {},
+    }
+    to_edge
+        .close()
+        .await
+        .map_err(|e| Error::Internal(format!("close to_edge: {e}")))
 }
 
 // ── Byte pumps ──────────────────────────────────────────────────────────────
@@ -652,13 +681,14 @@ where
 }
 
 /// Forward exactly `n` bytes from futures-io source to tokio-io
-/// dest. Fails if the source EOFs early.
+/// dest. Fails if the source EOFs early; a dest that would take no more is
+/// the inner error, since the caller may still have its answer to read.
 async fn pump_n_futures_to_tokio<R, W>(
     src: &mut R,
     dst: &mut W,
     mut n: u64,
     counter: &AtomicU64,
-) -> Result<(), Error>
+) -> Result<std::io::Result<()>, Error>
 where
     R: futures::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -675,13 +705,13 @@ where
                 "source EOF with {n} bytes still expected"
             )));
         }
-        dst.write_all(&buf[..read])
-            .await
-            .map_err(|e| Error::Internal(format!("write: {e}")))?;
+        if let Err(e) = dst.write_all(&buf[..read]).await {
+            return Ok(Err(e));
+        }
         counter.fetch_add(read as u64, Ordering::Relaxed);
         n -= read as u64;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Forward exactly `n` bytes from tokio-io source to futures-io

@@ -40,15 +40,25 @@ impl EdgeAddr {
     }
 }
 
+/// How long the machine's own resolver gets before DNS over TLS is asked, and
+/// how long one query of that gets: both have to fit, with a dial after them,
+/// in the thirty-second start budget.
+const SYSTEM_TIMEOUT: Duration = Duration::from_secs(8);
+const DOT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// One-shot discovery without caching. System resolver first; on
 /// failure / empty answer, falls back to DoT via `1.1.1.1`.
 pub async fn discover() -> Result<Vec<EdgeAddr>, Error> {
+    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let primary = TokioResolver::builder_with_config(
-        ResolverConfig::default(),
+        system_config(&conf),
         TokioConnectionProvider::default(),
     )
     .build();
-    match resolve_srv(&primary).await {
+    let answer = tokio::time::timeout(SYSTEM_TIMEOUT, resolve_srv(&primary))
+        .await
+        .unwrap_or_else(|_| Err(Error::Discovery(format!("SRV {SRV_NAME}: timed out"))));
+    match answer {
         Ok(edges) if !edges.is_empty() => return Ok(shuffled(&edges)),
         Ok(_) => warn!("system resolver returned zero edges; falling back to DoT"),
         Err(e) => warn!(error = %e, "system resolver SRV failed; falling back to DoT"),
@@ -66,6 +76,31 @@ pub async fn discover() -> Result<Vec<EdgeAddr>, Error> {
 
 // ── Internals ─────────────────────────────────────────────────────────────────
 
+/// The nameservers `/etc/resolv.conf` names: on a network that lets DNS out
+/// only through its own resolver, the only ones that answer. The public
+/// default when it names none.
+///
+/// ponytail: `nameserver` lines alone, by hand, rather than hickory's
+/// `system-config` feature and the crate it brings: the two names looked up
+/// are absolute, so `search` and `options` have nothing to say about them.
+fn system_config(resolv_conf: &str) -> ResolverConfig {
+    let servers: Vec<IpAddr> = resolv_conf
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver")).then(|| words.next()?.parse().ok())?
+        })
+        .collect();
+    if servers.is_empty() {
+        return ResolverConfig::default();
+    }
+    ResolverConfig::from_parts(
+        None,
+        vec![],
+        NameServerConfigGroup::from_ips_clear(&servers, 53, true),
+    )
+}
+
 fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let addr: SocketAddr = DOT_SERVER_ADDR
         .parse()
@@ -79,7 +114,8 @@ fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let cfg = ResolverConfig::from_parts(None, vec![], ns);
     let mut builder = TokioResolver::builder_with_config(cfg, TokioConnectionProvider::default());
     let opts = builder.options_mut();
-    opts.timeout = Duration::from_secs(15);
+    opts.timeout = DOT_TIMEOUT;
+    opts.attempts = 1;
     // Mozilla's roots, which the rest of cctop's TLS already carries. Without
     // a store of its own hickory's default is an empty one unless one of its
     // root features is on, and then every DoT handshake fails to verify and
@@ -140,6 +176,26 @@ mod tests {
             ip: IpAddr::V4(Ipv4Addr::new(198, 41, 192, ip)),
             port: 7844,
         }
+    }
+
+    /// The machine's own resolver is the one asked, not a public one: some
+    /// networks let no other DNS out.
+    #[test]
+    fn discovery_asks_the_nameservers_the_machine_uses() {
+        let asked = |conf: &str| {
+            let mut ips: Vec<String> = system_config(conf)
+                .name_servers()
+                .iter()
+                .map(|ns| ns.socket_addr.to_string())
+                .collect();
+            ips.dedup();
+            ips
+        };
+        assert_eq!(
+            asked("# made up\nsearch corp.example\nnameserver 192.0.2.53\noptions edns0\n"),
+            ["192.0.2.53:53"]
+        );
+        assert!(!asked("").is_empty(), "no resolv.conf leaves no resolver");
     }
 
     #[test]
