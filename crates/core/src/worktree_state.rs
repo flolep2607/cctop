@@ -40,7 +40,7 @@
 
 use crate::changes::git;
 use crate::pull_request::run;
-use crate::session::Session;
+use crate::session::{Session, SubagentStatus};
 use crate::worktree::{locate, pointer, repo_dir};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -162,6 +162,76 @@ pub struct Worked {
     pub writes: Vec<PathBuf>,
     pub running: bool,
     pub last: i64,
+    /// Its own transcript and its subagents', and whether each is still being
+    /// written.
+    pub transcripts: Vec<(PathBuf, bool)>,
+}
+
+/// A directory a session, or one of its subagents, was in.
+struct Seat {
+    dir: PathBuf,
+    at: i64,
+    running: bool,
+}
+
+impl Worked {
+    /// Everywhere the session is known to have been.
+    ///
+    /// Its own directory is only where it started. An agent handed a worktree
+    /// is most often a subagent of a session in the main checkout: no process
+    /// stays in the folder between two commands, and the row's directory never
+    /// names it. Its transcript does.
+    fn seats(&self) -> Vec<Seat> {
+        let mut seats = vec![Seat {
+            dir: self.dir.clone(),
+            at: self.last,
+            running: self.running,
+        }];
+        for (file, running) in &self.transcripts {
+            let at = mtime(file).unwrap_or_default();
+            seats.extend(visited(file).into_iter().map(|dir| Seat {
+                dir: real(&dir),
+                at,
+                running: *running,
+            }));
+        }
+        seats
+    }
+}
+
+/// How much of a transcript's end is read for where its agent was.
+const TAIL: u64 = 64 * 1024;
+
+/// The directories the end of a transcript puts its agent in: the one recorded
+/// with each entry, and those it moved to in a command.
+///
+// ponytail: whole paths without spaces, in the last 64 KB. A session that went
+// by relative paths, or left long ago, is not matched and the row names none.
+fn visited(transcript: &Path) -> Vec<PathBuf> {
+    type Read = (Option<std::time::SystemTime>, Vec<PathBuf>);
+    static SEEN: LazyLock<Mutex<HashMap<PathBuf, Read>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let lock = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let stamp = std::fs::metadata(transcript)
+        .and_then(|m| m.modified())
+        .ok();
+    if let Some((at, dirs)) = lock().get(transcript)
+        && *at == stamp
+    {
+        return dirs.clone();
+    }
+    let text = cctop_discovery::session::read_tail(transcript, TAIL).unwrap_or_default();
+    let mut dirs = BTreeSet::new();
+    for mark in ["\"cwd\":\"/", "cd /"] {
+        for (i, _) in text.match_indices(mark) {
+            let path = &text[i + mark.len() - 1..];
+            let end = path.find(|c: char| c.is_whitespace() || "\"'\\;&|)".contains(c));
+            dirs.insert(PathBuf::from(&path[..end.unwrap_or(path.len())]));
+        }
+    }
+    let dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    lock().insert(transcript.to_path_buf(), (stamp, dirs.clone()));
+    dirs
 }
 
 /// The sessions whose directories are this machine's and this user's.
@@ -178,7 +248,24 @@ pub fn worked(sessions: &[Session]) -> Vec<Worked> {
             writes: s.recent_writes.iter().map(PathBuf::from).collect(),
             running: s.is_running(),
             last: crate::util::parse_ts(&s.last_active).map_or(0, |t| t.timestamp()),
+            transcripts: transcripts(s),
         })
+        .collect()
+}
+
+fn transcripts(s: &Session) -> Vec<(PathBuf, bool)> {
+    // Some harnesses keep every session in one database.
+    let lines = |f: &&PathBuf| f.extension().is_some_and(|e| e == "jsonl");
+    let Some(main) = s.data_file.as_ref().filter(lines) else {
+        return Vec::new();
+    };
+    let dir = crate::session::subagents_dir(main);
+    let agents = s.subagents.iter().filter(|a| !a.ghost).map(|a| {
+        let running = s.is_running() && a.status == SubagentStatus::Running;
+        (dir.join(&a.agent_id).with_extension("jsonl"), running)
+    });
+    std::iter::once((main.clone(), s.is_running()))
+        .chain(agents)
         .collect()
 }
 
@@ -223,10 +310,14 @@ fn listed(common: &Path) -> Result<Vec<Listed>, String> {
             _ => {}
         }
     }
-    match all.is_empty() {
-        true => Err("git listed no worktrees".into()),
-        false => Ok(all),
+    let main = all.first_mut().ok_or("git listed no worktrees")?;
+    // A submodule's repository is inside another's, and git lists that place
+    // for its main worktree instead of the checkout.
+    if main.path == common && !main.bare {
+        let top = run(git(common).args(["rev-parse", "--show-toplevel"]), QUICK)?;
+        main.path = real(Path::new(top.trim_end_matches('\n')));
     }
+    Ok(all)
 }
 
 /// Whether `root`'s own `.git` file leads to a record of `common`, and that
@@ -576,7 +667,11 @@ fn cwds() -> Result<Vec<(String, PathBuf)>, String> {
 /// started from elsewhere holds its target directory by those alone.
 fn occupied(root: &Path, nested: &[&Path], live: &[Worked]) -> Option<String> {
     let inside = |p: &Path| p.starts_with(root) && !nested.iter().any(|n| p.starts_with(n));
-    if live.iter().any(|w| w.running && inside(&w.dir)) {
+    let running = live.iter().filter(|w| w.running);
+    if running
+        .flat_map(Worked::seats)
+        .any(|s| s.running && inside(&s.dir))
+    {
         return Some("an agent is running in it".into());
     }
     let all = match std::fs::read_dir("/proc") {
@@ -880,19 +975,24 @@ fn place(rows: &mut [Row], sessions: &[Worked], cwds: &Result<Vec<(String, PathB
             .filter(|&i| p.starts_with(&roots[i]))
             .max_by_key(|&i| roots[i].components().count())
     };
-    // An agent started in the main checkout often makes itself a worktree and
-    // only writes there. Its own directory still says more, so a session that
-    // worked *in* the folder comes first however long ago.
+    // Being in the folder says more than having written there, so a session that
+    // was comes first however long ago.
     let mut last: HashMap<usize, (bool, i64, &Worked)> = HashMap::new();
     let mut busy: HashMap<usize, String> = HashMap::new();
     for w in sessions {
-        let home = holding(&w.dir);
-        if let (true, Some(i)) = (w.running, home) {
-            busy.insert(i, "an agent is running in it".into());
+        let mut ranks = Vec::new();
+        for seat in w.seats() {
+            let Some(i) = holding(&seat.dir) else {
+                continue;
+            };
+            ranks.push((i, (true, seat.at, w)));
+            if seat.running {
+                busy.insert(i, "an agent is running in it".into());
+            }
         }
-        let wrote: BTreeSet<usize> = w.writes.iter().filter_map(|p| holding(p)).collect();
-        for i in home.into_iter().chain(wrote) {
-            let rank = (home == Some(i), w.last, w);
+        let wrote = w.writes.iter().filter_map(|p| holding(p));
+        ranks.extend(wrote.map(|i| (i, (false, w.last, w))));
+        for (i, rank) in ranks {
             let best = last.entry(i).or_insert(rank);
             if (rank.0, rank.1) > (best.0, best.1) {
                 *best = rank;
@@ -1274,6 +1374,7 @@ mod tests {
             writes: Vec::new(),
             running,
             last: 1,
+            transcripts: Vec::new(),
         }
     }
 
@@ -1767,6 +1868,49 @@ mod tests {
         assert_eq!(of(&b).agent.as_deref(), Some("lead"));
         assert!(!of(&b).left_behind(), "it is still at work");
         assert_eq!(of(&repo.root).state, State::InUse);
+    }
+
+    /// A subagent sent to a worktree from the main checkout: the folder has no
+    /// process between two commands, and only the transcript says who is there.
+    #[test]
+    fn a_subagent_in_a_worktree_is_found_by_its_transcript() {
+        let repo = Repo::new(false);
+        let (cwd, moved, other) = (repo.wt("cwd"), repo.wt("moved"), repo.wt("moved-too"));
+        let mut lead = session("lead", &repo.root, true);
+        let mut add = |name: &str, line: String, running| {
+            let file = repo.tmp.path().join(name);
+            write(&file, &line);
+            lead.transcripts.push((file, running));
+        };
+        add(
+            "a.jsonl",
+            format!(r#"{{"cwd":"{}/src"}}"#, cwd.display()),
+            true,
+        );
+        let command = format!(r#"{{"command":"cd {} && ls"}}"#, moved.display());
+        add("b.jsonl", command, false);
+        let lead = [lead];
+        let rows = survey(&lead, None);
+        let of = |p: &Path| rows.iter().find(|r| r.path == p).expect("listed");
+        assert_eq!(of(&cwd).state, State::InUse);
+        assert_eq!(of(&cwd).agent.as_deref(), Some("lead"));
+        assert_eq!(of(&moved).state, State::Safe, "that one has finished");
+        assert_eq!(of(&moved).agent.as_deref(), Some("lead"));
+        assert_eq!(of(&other).agent, None, "a longer name is another folder");
+        remove(&cwd, &repo.common(), &lead).expect_err("its agent is between two commands");
+        assert!(cwd.exists());
+        remove(&moved, &repo.common(), &lead).expect("nobody is in it");
+    }
+
+    #[test]
+    fn a_submodule_is_listed_where_it_is_checked_out() {
+        let (outer, inner) = (Repo::new(false), Repo::new(false));
+        let from = inner.root.to_string_lossy().into_owned();
+        g(&outer.root, &["submodule", "add", "-q", &from, "sub"]);
+        let sub = outer.root.join("sub");
+        let rows = survey(&[session("s", &sub, false)], None);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((&rows[0].path, rows[0].state), (&sub, State::Main));
     }
 
     #[test]
