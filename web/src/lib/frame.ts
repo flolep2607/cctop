@@ -2,7 +2,7 @@
 // which is same-origin and vendored unmodified: its patches live out here.
 
 /** rmux's own word on its socket: "true", "false", or nothing before it loads. */
-export const connected = (doc: Document | null | undefined) =>
+const connected = (doc: Document | null | undefined) =>
   doc?.querySelector<HTMLElement>(".share-app")?.dataset.connected;
 
 /**
@@ -14,6 +14,18 @@ export const connected = (doc: Document | null | undefined) =>
  */
 export const linkBroken = (doc: Document | null | undefined) =>
   connected(doc) === "false" && /connection refused|lost connection|could not connect|handshake/i.test(doc?.body?.innerText ?? "");
+
+// How many fresh links in a row a frame asks for before it lets the notice
+// stand: a share that will not connect when fresh is not fixed by a third.
+const FRESH_LINKS = 2;
+
+/**
+ * How many fresh links in a row the frame has asked for, once it has looked at
+ * `doc`: more than `asked` when it should ask for another now, and none again
+ * once a link has connected.
+ */
+export const freshLinks = (doc: Document | null | undefined, asked: number) =>
+  connected(doc) === "true" ? 0 : asked < FRESH_LINKS && linkBroken(doc) ? asked + 1 : asked;
 
 // How far a finger moves before it is a swipe rather than a tap — rmux's own
 // threshold — and how much of a swipe makes one wheel event, about a row.
@@ -62,8 +74,12 @@ export function swipeToWheel(win: Window & typeof globalThis) {
   win.addEventListener("pointermove", (e) => {
     if (!drag || e.pointerId !== drag.id) return;
     const by = drag.y - e.clientY;
-    if (!drag.moving && Math.abs(by) < SLOP_PX) return;
-    drag.moving = true;
+    if (!drag.moving) {
+      // rmux has taken this finger to move the divider between two panes.
+      if (win.document.querySelector("[data-resizing]")) drag = null;
+      if (!drag || Math.abs(by) < SLOP_PX) return;
+      drag.moving = true;
+    }
     e.stopImmediatePropagation();
     if (Math.abs(by) < STEP_PX) return;
     drag.y = e.clientY;
@@ -71,5 +87,15 @@ export function swipeToWheel(win: Window & typeof globalThis) {
       new win.WheelEvent("wheel", { deltaY: by, clientX: e.clientX, clientY: e.clientY, bubbles: true, cancelable: true }),
     );
   }, true);
-  for (const end of ["pointerup", "pointercancel"]) win.addEventListener(end, () => (drag = null), true);
+  win.addEventListener("pointercancel", () => (drag = null), true);
+  win.addEventListener("pointerup", (e) => {
+    const swiped = drag?.moving && drag.id === e.pointerId;
+    drag = null;
+    if (!swiped) return;
+    // rmux saw the finger land and never saw it move, so lifting it would read
+    // as a tap: another pane selected, or another window. A cancel instead
+    // has it forget the touch.
+    e.stopImmediatePropagation();
+    e.target?.dispatchEvent(new win.PointerEvent("pointercancel", { pointerId: e.pointerId, pointerType: e.pointerType, bubbles: true }));
+  }, true);
 }

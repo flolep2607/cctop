@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { getJson } from "@/lib/api";
 import { withToken } from "@/lib/config";
-import { connected, linkBroken, swipeToWheel } from "@/lib/frame";
+import { freshLinks, swipeToWheel } from "@/lib/frame";
 import { altEnter, CTRL_KEYS, isShiftEnter, press, TOUCH_KEYS, type TouchKey } from "@/lib/keys";
 import { cn } from "@/lib/utils";
 
@@ -25,10 +25,6 @@ const termSrc = (url: string) => {
 const QUIET_MS = 1500;
 const NUDGE_MS = 220;
 const VERIFY_MS = 1200;
-
-// How many fresh links in a row a frame asks for before it lets the notice
-// stand: a share that will not connect when fresh is not fixed by a third.
-const FRESH_LINKS = 2;
 
 type WindowInfo = { cols: number; rows: number; web?: [number, number][] };
 
@@ -75,13 +71,13 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     let told = false;
     const look = setInterval(() => {
       try {
-        const doc = ref.current?.contentDocument;
-        if (connected(doc) === "true") asked.current = 0;
-        if (!told && broken.current && asked.current < FRESH_LINKS && linkBroken(doc)) {
-          told = true;
-          asked.current += 1;
-          broken.current();
-        }
+        const now = freshLinks(ref.current?.contentDocument, asked.current);
+        const ask = now > asked.current;
+        if (ask && (told || !broken.current)) return;
+        asked.current = now;
+        if (!ask) return;
+        told = true;
+        broken.current?.();
       } catch {
         /* a frame mid-navigation has no document to read */
       }
