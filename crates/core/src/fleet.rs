@@ -241,6 +241,17 @@ impl Host {
         String::from_utf8(out.stdout).map_err(|_| "output was not UTF-8".to_string())
     }
 
+    /// [`Host::run`], given up on after `deadline` — for an answer someone is
+    /// waiting on. ssh's keepalives notice a machine that went away, not one
+    /// whose sshd is fine and whose cctop is stuck, and every row the cursor
+    /// passed over would leave one more ssh waiting on that.
+    pub fn run_within(&self, args: &[&str], deadline: Duration) -> Result<String, String> {
+        let argv = self.ssh_argv(args);
+        let mut ssh = Command::new(&argv[0]);
+        ssh.args(&argv[1..]);
+        crate::ssh_master::run_bounded(ssh, deadline)
+    }
+
     /// [`Host::run`], with `feed` writing the far command's stdin.
     ///
     /// For what does not fit on a command line: ssh joins its arguments into

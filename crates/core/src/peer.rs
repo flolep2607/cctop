@@ -64,7 +64,7 @@ pub const SKEW_SECS: u64 = 60;
 /// How long a request to a sibling may take, whole. A poll is a memory read
 /// over there; a forwarded conversation is a transcript parse, which is the
 /// slow end this is sized for.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the account's tunnels are listed again. Machines join and leave
 /// on a scale of days; a sibling's tunnel going up or down is read off the
