@@ -297,6 +297,9 @@ struct Shared {
     /// one wakeup per refresh rather than one per connection per tick.
     latest: Mutex<Arc<Snapshot>>,
     updated: Condvar,
+    /// The tables polling pages were last sent, each under its tag — see
+    /// [`events::polled_table`].
+    polled: Mutex<std::collections::VecDeque<(String, Arc<Snapshot>)>>,
     /// Transcript parses for the report route.
     ///
     /// Its own store rather than the refresh thread's, because that one is
@@ -756,6 +759,7 @@ pub fn start(options: Options) -> anyhow::Result<Serving> {
             host_errors: Vec::new(),
         })),
         updated: Condvar::new(),
+        polled: Mutex::default(),
         store: cctop_core::cache::Store::new(),
         quota: Mutex::new(quota::EMPTY.to_string()),
         provider_status: Mutex::default(),
@@ -1617,13 +1621,15 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
             // A sibling gets this machine's own rows and no one else's: the
             // rest are either its own, coming back, or another machine's it
             // can read for itself.
-            let local;
-            let body = match from_peer {
-                true => {
-                    local = own_rows(&snapshot, &shared.store);
-                    local.as_str()
+            let only = request.query.get("session").filter(|s| !s.is_empty());
+            let (tag, body) = match (from_peer, only) {
+                (true, _) => tagged(own_rows(&snapshot, &shared.store)),
+                // A session page reads one row, so it is sent one.
+                (false, Some(id)) => {
+                    let row = events::row_of(&snapshot.built(&shared.store).rows, id);
+                    tagged(format!("[{}]", row.unwrap_or_default()))
                 }
-                false => snapshot.built(&shared.store).json.as_str(),
+                (false, None) => events::polled_table(shared, &snapshot, &request),
             };
             // The version, for a sibling to compare with its own: see
             // `peer::VERSION_HEADER` for why here and not in the body or
@@ -1634,7 +1640,14 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
                 cctop_core::peer::VERSION_HEADER,
                 cctop_core::update::current_version()
             );
-            http::respond_tagged_unkept(stream, &request, http::JSON, body.as_bytes(), &version);
+            http::respond_tagged_unkept(
+                stream,
+                &request,
+                http::JSON,
+                &tag,
+                body.as_bytes(),
+                &version,
+            );
         }
         "/api/wrapped" => api_wrapped(shared, stream, &request),
         "/api/hosts" => {
@@ -1992,6 +2005,11 @@ fn own_rows(snapshot: &Snapshot, store: &cctop_core::cache::Store) -> String {
         .map(|(_, row)| row.as_str())
         .collect();
     format!("[{}]", rows.join(","))
+}
+
+/// `body` under the tag that is its own hash.
+fn tagged(body: String) -> (String, String) {
+    (http::etag_of(body.as_bytes()), body)
 }
 
 /// The current snapshot, cloned out of the lock rather than held under it.
@@ -2495,6 +2513,7 @@ mod tests {
                 host_errors: Vec::new(),
             })),
             updated: Condvar::new(),
+            polled: Mutex::default(),
             store: cctop_core::cache::Store::new(),
             quota: Mutex::new(quota::EMPTY.to_string()),
             provider_status: Mutex::default(),
@@ -3745,6 +3764,46 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         assert_eq!(body, br#"[{"a":2}]"#);
         assert_ne!(header(&head, "ETag"), Some(etag.as_str()));
+    }
+
+    /// A page that polls is sent what moved since the table it names, under
+    /// the tag of the whole new table; one that names a table nobody
+    /// remembers is sent it whole. A session page is sent its row alone.
+    #[test]
+    fn a_polling_page_is_sent_only_what_moved() {
+        let guarded = shared("full", "view");
+        let auth = "Authorization: Bearer full\r\n";
+        let long = "x".repeat(200);
+        let row = |cpu: u32| format!(r#"{{"session_id":"abc","title":"{long}","cpu":{cpu}}}"#);
+        let other = r#"{"session_id":"b"}"#;
+        let one = row(1);
+        put(&guarded, 1, &[("abc", &one), ("b", other)]);
+        let (head, body) = exchange(&guarded, "/api/sessions?rows=patch", auth);
+        assert_eq!(body, format!("[{one},{other}]").as_bytes());
+        let first = header(&head, "ETag").unwrap().to_string();
+
+        let two = row(2);
+        put(&guarded, 2, &[("abc", &two), ("b", other)]);
+        let held = format!("{auth}If-None-Match: {first}\r\n");
+        let (head, body) = exchange(&guarded, "/api/sessions?rows=patch", &held);
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"set": [], "patch": [{"id": "abc", "to": {"cpu": 2}}]})
+        );
+        let second = header(&head, "ETag").unwrap().to_string();
+        let held = format!("{auth}If-None-Match: {second}\r\n");
+        let (head, _) = exchange(&guarded, "/api/sessions?rows=patch", &held);
+        assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+
+        let lost = format!("{auth}If-None-Match: W/\"0-0\"\r\n");
+        let (_, body) = exchange(&guarded, "/api/sessions?rows=patch", &lost);
+        assert_eq!(body, format!("[{two},{other}]").as_bytes());
+
+        let (_, body) = exchange(&guarded, "/api/sessions?session=ab", auth);
+        assert_eq!(body, format!("[{two}]").as_bytes());
+        let (_, body) = exchange(&guarded, "/api/sessions?session=nobody", auth);
+        assert_eq!(body, b"[]");
     }
 
     #[test]

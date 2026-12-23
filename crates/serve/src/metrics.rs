@@ -881,6 +881,7 @@ mod tests {
                 host_errors: Vec::new(),
             })),
             updated: Condvar::new(),
+            polled: Mutex::default(),
             store: cctop_core::cache::Store::default(),
             quota: Mutex::new(quota::EMPTY.to_string()),
             provider_status: Mutex::default(),
