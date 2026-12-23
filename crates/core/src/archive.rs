@@ -542,11 +542,11 @@ fn lock(root: &Path) -> Result<File, String> {
         .map_err(|e| format!("another cctop is using the archive: {e}"))
 }
 
-/// Stand-in for a power cut at a named point, for the tests.
+/// Where the tests cut the power, or change something behind this one's back.
 #[cfg(not(test))]
-fn crash_point(_: &str) {}
+fn reached(_: &str) {}
 #[cfg(test)]
-use tests::crash_point;
+use tests::reached;
 
 // ---------------------------------------------------------------------------
 // Archiving
@@ -585,6 +585,7 @@ fn compress(t: &Transcript, keep_images: bool) -> io::Result<Ready<'_>> {
     file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
     file.set_modified(meta.modified()?)?;
     file.sync_all()?;
+    reached("written");
     verify(temporary.path(), &source)?;
     Ok(Ready {
         t,
@@ -758,7 +759,7 @@ fn archive(
             tally.left(why.error);
             continue;
         }
-        crash_point("renamed");
+        reached("renamed");
         if let Err(why) = parent(&place).and_then(sync_dir) {
             undo(t, &place);
             tally.left(why);
@@ -779,7 +780,7 @@ fn archive(
             }
         }
     }
-    crash_point("leased");
+    reached("leased");
     if held.is_empty() {
         return;
     }
@@ -813,7 +814,7 @@ fn archive(
             tally.left(why);
             continue;
         }
-        crash_point("deleted");
+        reached("deleted");
         tally.files += 1;
         tally.images += images;
         tally.before += t.identity.size;
@@ -1002,7 +1003,9 @@ fn pack(dir: &Path) -> Result<(u64, u64), String> {
     let mut temporary = temporary(folder).map_err(err)?;
     write_pack(dir, id, &members, end, temporary.as_file_mut()).map_err(err)?;
     temporary.as_file().sync_all().map_err(err)?;
+    reached("pack written");
     verify_pack(temporary.path(), id, &members).map_err(err)?;
+    reached("pack verified");
 
     let _lock = lock(&found::root_for(dir))?;
     if dir.with_extension("jsonl").exists() || singles.iter().map(state).ne(replaced) {
@@ -1011,10 +1014,10 @@ fn pack(dir: &Path) -> Result<(u64, u64), String> {
     let after = temporary.as_file().metadata().map_err(err)?.len();
     temporary.persist(&place).map_err(|e| err(e.error))?;
     sync_dir(folder).map_err(err)?;
-    crash_point("packed");
+    reached("packed");
     for single in &singles {
         let _ = remove(single);
-        crash_point("half replaced");
+        reached("half replaced");
     }
     Ok((before, after))
 }
@@ -1130,6 +1133,7 @@ fn write_back(path: &Path, target: &Path, modified: Option<SystemTime>) -> io::R
         file.set_modified(modified)?;
     }
     file.sync_all()?;
+    reached("restoring");
     temporary.persist_noclobber(target).map_err(|e| e.error)?;
     sync_dir(dir)
 }
@@ -1182,7 +1186,7 @@ fn restore(dir: &Path, agent: Option<&str>) -> Restored {
             true => Ok(None),
             false => put_back(&path, orphan),
         };
-        crash_point("restored");
+        reached("restored");
         match put {
             Ok(beside) => {
                 done.back += usize::from(!sidecar);
@@ -1711,15 +1715,37 @@ mod tests {
     use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    type Hook = (&'static str, Box<dyn FnOnce()>);
+
     thread_local! {
-        static CRASH_AT: Cell<&'static str> = const { Cell::new("") };
+        static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
     }
 
-    pub(super) fn crash_point(at: &str) {
-        if CRASH_AT.get() == at {
-            CRASH_AT.set("");
-            panic!("power cut: {at}");
+    pub(super) fn reached(at: &str) {
+        match HOOK.take() {
+            Some((wanted, act)) if wanted == at => act(),
+            hook => HOOK.set(hook),
         }
+    }
+
+    fn when(at: &'static str, act: impl FnOnce() + 'static) {
+        HOOK.set(Some((at, Box::new(act))));
+    }
+
+    /// Do `act`, with the power cut `at` a point it has to get to.
+    fn cut<T>(at: &'static str, act: impl FnOnce() -> T) {
+        when(at, move || panic!("power cut: {at}"));
+        assert!(catch_unwind(AssertUnwindSafe(act)).is_err(), "{at}");
+    }
+
+    /// The one temporary below `dir`, with a byte of it changed.
+    fn damage_temporary(dir: &Path) {
+        let half = crate::config::rglob(dir, ".tmp");
+        assert_eq!(half.len(), 1);
+        let mut bytes = std::fs::read(&half[0]).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        std::fs::write(&half[0], bytes).unwrap();
     }
 
     const ID: &str = "11111111-2222-4333-8444-555555555555";
@@ -1942,8 +1968,7 @@ mod tests {
         let data = home.data();
         // A run killed once the archive was there: the two differ by their
         // images, which is no conflict, and the next one finishes.
-        CRASH_AT.set("renamed");
-        assert!(catch_unwind(AssertUnwindSafe(|| home.run(2))).is_err());
+        cut("renamed", || home.run(2));
         assert!(found::archived(&home.agents[0]) && !conflicts(&home.agents[0]).unwrap());
         assert_eq!(home.bytes(), before);
         let (tally, _) = home.run(2);
@@ -2159,11 +2184,7 @@ mod tests {
         for at in ["renamed", "leased", "deleted"] {
             let home = home();
             let bytes = home.bytes();
-            CRASH_AT.set(at);
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| home.run(2))).is_err(),
-                "{at}"
-            );
+            cut(at, || home.run(2));
             assert_eq!(home.bytes(), bytes, "{at}");
             // Killed while writing, it leaves this as well.
             let half = home.root().join(".cctop-x.tmp");
@@ -2173,8 +2194,7 @@ mod tests {
             assert!(home.agents.iter().all(|a| !a.exists()), "{at}");
             assert_eq!(home.bytes(), bytes, "{at}");
 
-            CRASH_AT.set("restored");
-            assert!(catch_unwind(AssertUnwindSafe(|| restore(&home.session(), None))).is_err());
+            cut("restored", || restore(&home.session(), None));
             assert_eq!(home.bytes(), bytes);
             let half = home.session().join("subagents/.cctop-x.tmp");
             std::fs::write(&half, "half").unwrap();
@@ -2200,6 +2220,14 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(verify(&path, &original).is_err());
         drop((ready, original));
+        let root = home.root();
+        when("written", move || damage_temporary(&root));
+        assert!(compress(t, false).is_err());
+        assert!(HOOK.take().is_none());
+        // Nor is one the file has gone on from since it was chosen.
+        let mut older = t.clone();
+        older.identity.size -= 1;
+        assert!(compress(&older, false).is_err());
 
         home.run(2);
         let single = found::single(&t.path).unwrap();
@@ -2315,8 +2343,7 @@ mod tests {
         // Killed with the pack in place and the single archives still there,
         // and again with some of them gone.
         for at in ["packed", "half replaced"] {
-            CRASH_AT.set(at);
-            assert!(catch_unwind(AssertUnwindSafe(|| home.run(31))).is_err());
+            cut(at, || home.run(31));
             assert_eq!(home.data(), single, "nothing is counted twice");
             assert_eq!(home.bytes(), bytes);
         }
@@ -2392,6 +2419,61 @@ mod tests {
     }
 
     #[test]
+    fn single_archives_go_only_once_the_pack_is_right_and_still_theirs() {
+        let home = home();
+        home.run(2);
+        let bytes = home.bytes();
+        std::fs::remove_file(&home.main).unwrap();
+        std::fs::remove_dir_all(home.session()).unwrap();
+        let kept = home.archived();
+        let refused = |why: &str| {
+            let (_, packed) = home.run(31);
+            assert!(
+                matches!(packed.as_slice(), [(_, Err(_))]),
+                "{why}: {packed:?}"
+            );
+            assert_eq!(home.archived(), kept, "{why}");
+            assert_eq!(home.bytes(), bytes, "{why}");
+        };
+        let root = home.root();
+        when("pack written", move || damage_temporary(&root));
+        refused("damaged");
+        let main = home.main.clone();
+        when("pack verified", move || {
+            std::fs::write(main, turn("m", "it is back")).unwrap()
+        });
+        refused("the conversation came back");
+        std::fs::remove_file(&home.main).unwrap();
+
+        // One archived again that is not what was packed under its name.
+        assert!(home.run(31).1[0].1.is_ok());
+        let single = found::single(&home.agents[0]).unwrap();
+        make_dirs(single.parent().unwrap()).unwrap();
+        let other = zstd::bulk::compress(turn("x", "other").as_bytes(), 3).unwrap();
+        std::fs::write(&single, other).unwrap();
+        assert!(home.run(62).1[0].1.is_err());
+        assert!(single.exists());
+        assert!(!restore(&home.session(), None).failed.is_empty());
+        std::fs::remove_file(&single).unwrap();
+        assert_eq!(home.bytes(), bytes);
+    }
+
+    #[test]
+    fn a_restore_never_overwrites_a_file_that_appears_meanwhile() {
+        let home = home();
+        home.run(2);
+        let agent = home.agents[0].clone();
+        when("restoring", {
+            let agent = agent.clone();
+            move || std::fs::write(agent, "claude's").unwrap()
+        });
+        let done = restore(&home.session(), Some("agent-a"));
+        assert_eq!(done.failed.len(), 1, "{done:?}");
+        assert_eq!(std::fs::read_to_string(&agent).unwrap(), "claude's");
+        assert!(found::archived(&agent));
+    }
+
+    #[test]
     fn a_projects_folder_with_no_conversations_says_nothing_about_what_was_deleted() {
         let home = home();
         home.run(2);
@@ -2424,6 +2506,21 @@ mod tests {
             assert!(verify_pack(&pack, id, &other).is_err());
         }
         assert!(verify_pack(&pack, id, &members[1..]).is_err());
+        // Whatever part of it goes bad, nothing wrong comes out of it.
+        let plain = home.bytes();
+        for at in (0..bytes.len()).step_by(bytes.len() / 40) {
+            let mut bad = bytes.clone();
+            bad[at] ^= 0x04;
+            // Gone if the last one was only wrong where no file is.
+            make_dirs(pack.parent().unwrap()).unwrap();
+            std::fs::write(&pack, &bad).unwrap();
+            restore(&home.session(), None);
+            for (path, plain) in home.agents.iter().zip(&plain) {
+                assert!(std::fs::read(path).map_or(true, |b| b == *plain), "{at}");
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        make_dirs(pack.parent().unwrap()).unwrap();
         std::fs::write(&pack, &bytes[..bytes.len() - 40]).unwrap();
         let done = restore(&home.session(), None);
         assert!(!done.failed.is_empty(), "{done:?}");
@@ -2441,6 +2538,7 @@ mod tests {
         entry("live", "linux:other:pid:[1]", crate::util::now_ms());
         entry("stale", "linux:other:pid:[1]", 1);
         assert_eq!(elsewhere(dir.path()), ["live"]);
+        assert!(!filesystem_ok(Path::new("/proc")));
     }
 
     #[test]
