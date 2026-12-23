@@ -419,14 +419,37 @@ fn resume_uuid(provider: crate::Provider, tokens: &[String]) -> Option<&str> {
 /// Whether an `agy` process is a conversation someone has open in a terminal,
 /// rather than a tool, a server, or a headless `-p` run.
 ///
-/// The subcommand counts only as the first argument: `agy -i "update"` is a
+/// The subcommand is the first word that is neither a flag nor a flag's value:
+/// `agy --add-dir ../x server start` is a server, and `agy -i "update"` is a
 /// session that was asked something. A server or a headless run may well be
 /// working in a conversation, and [`Collector::held`] says so — but neither is
 /// a process to type at, so neither is ever a root.
 fn is_agy_session(tokens: &[String]) -> bool {
-    let subcommand = tokens.get(1).is_some_and(|t| {
-        matches!(
-            t.as_str(),
+    let mut args = tokens.iter().skip(1).map(String::as_str);
+    let first_word = loop {
+        match args.next() {
+            Some(
+                "--add-dir"
+                | "--agent"
+                | "--conversation"
+                | "--effort"
+                | "--log-file"
+                | "--mode"
+                | "--model"
+                | "--project"
+                | "--prompt-interactive"
+                | "-i"
+                | "--resume"
+                | "-r"
+                | "--settings",
+            ) => _ = args.next(),
+            Some(flag) if flag.starts_with('-') => {}
+            word => break word,
+        }
+    };
+    let subcommand = matches!(
+        first_word,
+        Some(
             "acp"
                 | "agent"
                 | "agents"
@@ -446,7 +469,7 @@ fn is_agy_session(tokens: &[String]) -> bool {
                 | "update"
                 | "usage"
         )
-    });
+    );
     let headless = tokens.iter().skip(1).any(|t| {
         let flag = t.split_once('=').map_or(t.as_str(), |(flag, _)| flag);
         matches!(flag, "-p" | "--print" | "--prompt" | "--bg-updater")
@@ -1012,7 +1035,13 @@ impl Collector {
             match cwd_index.get(&(provider, owner.as_deref(), cwd.as_str())) {
                 Some(candidates) if !cwd.is_empty() => {
                     let earliest = pids.first().map_or(0, start_of);
-                    let live = live_sessions_for_group(candidates, pids.len(), &roots, earliest);
+                    let live = live_sessions_for_group(
+                        candidates,
+                        pids.len(),
+                        &roots,
+                        &self.held,
+                        earliest,
+                    );
                     for (i, pid) in pids.iter().enumerate() {
                         // Paired oldest with oldest, but each pair is checked
                         // again on its own: the group's earliest start let the
@@ -1140,7 +1169,9 @@ impl Collector {
 /// `candidates` must be ranked most-recently-active first: a directory
 /// accumulates finished sessions and at most `process_count` of them can be
 /// running. Sessions an exact UUID or title match already claimed are skipped,
-/// since that attribution is stronger than a shared working directory.
+/// since that attribution is stronger than a shared working directory. So are
+/// the ones in `held`: a process that is no terminal has them open, and a
+/// terminal paired with one would be typed at in its place.
 ///
 /// The result is ordered by start time so the caller can pair it against
 /// processes ordered the same way, keeping CPU and memory with the session that
@@ -1153,6 +1184,7 @@ fn live_sessions_for_group<'a>(
     candidates: &[&'a Discovered],
     process_count: usize,
     claimed: &HashMap<String, u32>,
+    held: &HashSet<String>,
     earliest_start: u64,
 ) -> Vec<&'a Discovered> {
     let mut key = String::new();
@@ -1162,7 +1194,10 @@ fn live_sessions_for_group<'a>(
         .filter(|s| written_since_start(s, earliest_start))
         // One buffer for the whole filter: a candidate's key is looked up and
         // dropped, and this runs for every process group on every refresh.
-        .filter(|s| !claimed.contains_key(s.key_into(&mut key)))
+        .filter(|s| {
+            let key = s.key_into(&mut key);
+            !claimed.contains_key(key) && !held.contains(key)
+        })
         .take(process_count)
         .collect();
     live.sort_by_key(|s| crate::time::parse_ts(&s.started_at));
@@ -1358,6 +1393,8 @@ mod tests {
             "agy -i update",
             "agy --model gemini-3-pro --mode plan",
             "agy agentview",
+            "agy --no-server agentview",
+            "agy --sandbox -i update",
         ] {
             assert!(is_agy_session(&toks(line)), "{line}");
         }
@@ -1368,6 +1405,8 @@ mod tests {
             "agy --model m --prompt hello",
             "agy acp",
             "agy server run",
+            "agy --add-dir ../x server start",
+            "agy --no-browser --log-file=x models",
             "agy remote-control start",
             "agy conversations list",
         ] {
@@ -1550,13 +1589,13 @@ mod tests {
         let candidates = vec![&newest, &older, &stale];
 
         // Two live processes: the two newest sessions are claimed, not just one.
-        let live = live_sessions_for_group(&candidates, 2, &HashMap::new(), 0);
+        let live = live_sessions_for_group(&candidates, 2, &HashMap::new(), &HashSet::new(), 0);
         let ids: Vec<&str> = live.iter().map(|s| s.session_id.as_str()).collect();
         // Oldest start first, so it pairs with the oldest process.
         assert_eq!(ids, vec!["older", "newest"]);
 
         // One process still resolves to the newest session alone, as before.
-        let single = live_sessions_for_group(&candidates, 1, &HashMap::new(), 0);
+        let single = live_sessions_for_group(&candidates, 1, &HashMap::new(), &HashSet::new(), 0);
         assert_eq!(
             single
                 .iter()
@@ -1566,7 +1605,9 @@ mod tests {
         );
 
         // Nothing is attributed when no process is running in the directory.
-        assert!(live_sessions_for_group(&candidates, 0, &HashMap::new(), 0).is_empty());
+        assert!(
+            live_sessions_for_group(&candidates, 0, &HashMap::new(), &HashSet::new(), 0).is_empty()
+        );
     }
 
     /// Regression: a `codex` started in `~` before its first prompt has no
@@ -1586,7 +1627,10 @@ mod tests {
         let started = secs("2026-10-14T09:00:00+00:00");
 
         assert!(!written_since_start(&old, started));
-        assert!(live_sessions_for_group(&candidates, 1, &HashMap::new(), started).is_empty());
+        assert!(
+            live_sessions_for_group(&candidates, 1, &HashMap::new(), &HashSet::new(), started)
+                .is_empty()
+        );
 
         // Once the process writes, the transcript postdates it and it matches —
         // which is also how a `codex resume --last` is picked up.
@@ -1615,7 +1659,7 @@ mod tests {
 
         // Claiming the longer key must not take the shorter one with it.
         let claimed = HashMap::from([(long.key(), 7u32)]);
-        let live = live_sessions_for_group(&candidates, 2, &claimed, 0);
+        let live = live_sessions_for_group(&candidates, 2, &claimed, &HashSet::new(), 0);
         assert_eq!(
             live.iter()
                 .map(|s| s.session_id.as_str())
@@ -1625,7 +1669,7 @@ mod tests {
 
         // And claiming neither leaves both, so the buffer is not being reused
         // with anything still in it.
-        let both = live_sessions_for_group(&candidates, 2, &HashMap::new(), 0);
+        let both = live_sessions_for_group(&candidates, 2, &HashMap::new(), &HashSet::new(), 0);
         assert_eq!(both.len(), 2);
 
         // The same for a resume: a forked session's key is the one compared, and
@@ -1675,13 +1719,18 @@ mod tests {
         let mut claimed = HashMap::new();
         claimed.insert(newest.key(), 4242);
 
-        let live = live_sessions_for_group(&candidates, 1, &claimed, 0);
+        let live = live_sessions_for_group(&candidates, 1, &claimed, &HashSet::new(), 0);
         assert_eq!(
             live.iter()
                 .map(|s| s.session_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["older"]
         );
+
+        // Nor may one that a server or a headless run has open: a process
+        // with nothing else to match is left without a transcript.
+        let held = HashSet::from([newest.key(), older.key()]);
+        assert!(live_sessions_for_group(&candidates, 1, &HashMap::new(), &held, 0).is_empty());
     }
 
     /// The bug the hook rule exists for. Two agents in one checkout, neither
