@@ -19,21 +19,46 @@ export const isShiftEnter = (e: Press) =>
   e.key === "Enter" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing;
 
 /**
- * The Alt+Enter press that stands in for Shift+Enter, built in the frame's own
- * window so xterm.js takes it as one of its own.
+ * A press built in the frame's own window, so xterm.js takes it as one of its
+ * own.
  *
  * xterm.js reads `keyCode`, which the `KeyboardEvent` constructor cannot set
  * (it is a legacy field, always 0 on a synthetic event), so it is pinned on the
  * instance. Nothing in xterm.js asks whether an event is trusted.
  */
-export function altEnter(win: Window & typeof globalThis): KeyboardEvent {
-  const press = new win.KeyboardEvent("keydown", {
-    key: "Enter",
-    code: "Enter",
-    altKey: true,
-    bubbles: true,
-    cancelable: true,
-  });
-  for (const field of ["keyCode", "which"]) Object.defineProperty(press, field, { get: () => 13 });
-  return press;
+export function press(win: Window & typeof globalThis, key: string, keyCode: number, held: { altKey?: boolean; ctrlKey?: boolean } = {}): KeyboardEvent {
+  const event = new win.KeyboardEvent("keydown", { key, ...held, bubbles: true, cancelable: true });
+  for (const field of ["keyCode", "which"]) Object.defineProperty(event, field, { get: () => keyCode });
+  return event;
 }
+
+/** The press that stands in for Shift+Enter. */
+export const altEnter = (win: Window & typeof globalThis) => press(win, "Enter", 13, { altKey: true });
+
+export type TouchKey = { label: string; name: string; key: string; keyCode: number; ctrlKey?: boolean };
+
+/** The keys an agent's menus need and a phone's keyboard does not have. */
+export const TOUCH_KEYS: TouchKey[] = [
+  { label: "Esc", name: "Escape", key: "Escape", keyCode: 27 },
+  { label: "Tab", name: "Tab", key: "Tab", keyCode: 9 },
+  { label: "↑", name: "Up", key: "ArrowUp", keyCode: 38 },
+  { label: "↓", name: "Down", key: "ArrowDown", keyCode: 40 },
+  { label: "←", name: "Left", key: "ArrowLeft", keyCode: 37 },
+  { label: "→", name: "Right", key: "ArrowRight", keyCode: 39 },
+  { label: "⏎", name: "Enter", key: "Enter", keyCode: 13 },
+  { label: "PgUp", name: "Page up", key: "PageUp", keyCode: 33 },
+  { label: "PgDn", name: "Page down", key: "PageDown", keyCode: 34 },
+];
+
+/**
+ * What the row's Ctrl shows in their place. Whole chords rather than a Ctrl
+ * that waits for the next letter: a phone's keyboard composes its letters and
+ * reports no key, so there would be nothing to hold Ctrl against.
+ */
+export const CTRL_KEYS: TouchKey[] = [..."CDORTBLUWZ"].map((c) => ({
+  label: "^" + c,
+  name: "Control " + c,
+  key: c.toLowerCase(),
+  keyCode: c.charCodeAt(0),
+  ctrlKey: true,
+}));

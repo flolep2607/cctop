@@ -1,7 +1,9 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { getJson } from "@/lib/api";
 import { withToken } from "@/lib/config";
-import { altEnter, isShiftEnter } from "@/lib/keys";
+import { connected, linkBroken, swipeToWheel } from "@/lib/frame";
+import { altEnter, CTRL_KEYS, isShiftEnter, press, TOUCH_KEYS, type TouchKey } from "@/lib/keys";
+import { cn } from "@/lib/utils";
 
 // A session's terminal, drawn inside the page. rmux's terminal app is served
 // from this origin at /term/ precisely so it can be framed; a share link
@@ -23,6 +25,10 @@ const termSrc = (url: string) => {
 const QUIET_MS = 1500;
 const NUDGE_MS = 220;
 const VERIFY_MS = 1200;
+
+// How many fresh links in a row a frame asks for before it lets the notice
+// stand: a share that will not connect when fresh is not fixed by a third.
+const FRESH_LINKS = 2;
 
 type WindowInfo = { cols: number; rows: number; web?: [number, number][] };
 
@@ -64,13 +70,16 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
   useEffect(() => {
     broken.current = onBroken;
   });
+  const asked = useRef(0);
   useEffect(() => {
     let told = false;
     const look = setInterval(() => {
       try {
-        const text = ref.current?.contentDocument?.body?.innerText ?? "";
-        if (!told && broken.current && /connection refused|lost connection|could not connect|handshake/i.test(text)) {
+        const doc = ref.current?.contentDocument;
+        if (connected(doc) === "true") asked.current = 0;
+        if (!told && broken.current && asked.current < FRESH_LINKS && linkBroken(doc)) {
           told = true;
+          asked.current += 1;
           broken.current();
         }
       } catch {
@@ -103,6 +112,7 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
       wired?.removeEventListener("keydown", onKey, true);
       wired = frame.contentWindow;
       wired?.addEventListener("keydown", onKey, true);
+      if (wired) swipeToWheel(wired as Window & typeof globalThis);
     };
     frame.addEventListener("load", wire);
     wire();
@@ -165,18 +175,75 @@ export const TerminalFrame = memo(function TerminalFrame({ url, title, name, onB
     };
   }, [name, url]);
   return (
-    <iframe
-      ref={ref}
-      className="bg-terminal block h-full min-h-0 flex-1 border-0"
-      // The frame grows to fill a flex row, where a width alone changes
-      // nothing; the nudge has to take the growing away too.
-      style={narrow ? { flex: "0 0 calc(100% - 24px)", width: "calc(100% - 24px)" } : { width: "100%" }}
-      title={title}
-      allow="clipboard-read; clipboard-write"
-      src={termSrc(url)}
-    />
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1">
+        <iframe
+          ref={ref}
+          className="bg-terminal block h-full min-h-0 flex-1 border-0"
+          // The frame grows to fill a flex row, where a width alone changes
+          // nothing; the nudge has to take the growing away too.
+          style={narrow ? { flex: "0 0 calc(100% - 24px)", width: "calc(100% - 24px)" } : { width: "100%" }}
+          title={title}
+          allow="clipboard-read; clipboard-write"
+          src={termSrc(url)}
+        />
+      </div>
+      <TouchKeys frame={ref} />
+    </div>
   );
 });
+
+// The keys a phone's keyboard lacks, under the terminal wherever the pointer
+// is a finger. They act on mousedown's default being refused, not on a
+// pointerdown: that default is what would move the focus out of the frame,
+// and the on-screen keyboard closes with it.
+function TouchKeys({ frame }: { frame: React.RefObject<HTMLIFrameElement | null> }) {
+  const [ctrl, setCtrl] = useState(false);
+  const send = (make: (win: Window & typeof globalThis) => Event) => {
+    const win = frame.current?.contentWindow as (Window & typeof globalThis) | null | undefined;
+    if (win) win.document.querySelector(".xterm-helper-textarea")?.dispatchEvent(make(win));
+  };
+  const tap = (k: TouchKey) => {
+    send((win) => press(win, k.key, k.keyCode, { ctrlKey: k.ctrlKey }));
+    setCtrl(false);
+  };
+  const paste = async () => {
+    // Only a secure page may read the clipboard. Over plain http on a LAN, or
+    // when the browser refuses, the phone's own paste works in a prompt.
+    const text = await (navigator.clipboard?.readText?.() ?? Promise.reject(new Error("no clipboard"))).catch(() =>
+      window.prompt("Paste here to send it to the terminal"),
+    );
+    if (!text) return;
+    send((win) => {
+      const clipboardData = new win.DataTransfer();
+      clipboardData.setData("text/plain", text);
+      return new win.ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true });
+    });
+  };
+  const key = "text-terminal-muted active:bg-white/15 h-11 min-w-11 flex-1 shrink-0 px-1.5 font-mono text-sm select-none";
+  return (
+    <div
+      role="toolbar"
+      aria-label="Terminal keys"
+      className="bg-terminal hidden shrink-0 touch-pan-x overflow-x-auto border-t border-white/10 [scrollbar-width:none] pointer-coarse:flex"
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <button type="button" className={cn(key, ctrl && "bg-white/15 text-white")} aria-pressed={ctrl} onClick={() => setCtrl(!ctrl)}>
+        Ctrl
+      </button>
+      {(ctrl ? CTRL_KEYS : TOUCH_KEYS).map((k) => (
+        <button key={k.name} type="button" className={key} aria-label={k.name} onClick={() => tap(k)}>
+          {k.label}
+        </button>
+      ))}
+      {!ctrl && (
+        <button type="button" className={key} onClick={paste}>
+          Paste
+        </button>
+      )}
+    </div>
+  );
+}
 
 /**
  * The page a popped-out terminal lives in: the frame, filling the window. The
@@ -190,7 +257,7 @@ export function TerminalWindow({ name }: { name: string }) {
   }, [name]);
   if (!hash) return <div className="m-auto p-10 text-sm text-neutral-400">This window has no terminal link. Open it from cctop's pop-out button.</div>;
   return (
-    <div className="bg-terminal flex h-dvh">
+    <div className="bg-terminal flex h-[var(--app-h,100dvh)]">
       <TerminalFrame url={hash} name={name} title={"Terminal — " + name} />
     </div>
   );
