@@ -43,7 +43,7 @@ use crate::session::lookup::{Lookup, lookup, short};
 use crate::session::search::{Query, Target};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// How many passages an answer carries when not told.
 ///
@@ -65,8 +65,13 @@ const PASSAGE_CHARS: usize = 1200;
 ///
 /// Literal hits come newest first, so this keeps the recent ones; a question
 /// that matches more sessions than this is a common word, and its answer is
-/// in the recent ones anyway.
+/// in the recent ones anyway. Topical hits have their places first: the index
+/// already ranked those, so an old one is not there by accident.
 const MAX_CANDIDATES: usize = 40;
+
+/// How many sessions are scanned for the query's words at a time, newest
+/// first, before checking whether there are [`MAX_CANDIDATES`] already.
+const SCAN_BATCH: usize = 64;
 
 /// Same floor and session limit as the dashboard's topical tier, so the agent
 /// and the person get the same idea of what a session is about.
@@ -104,6 +109,10 @@ pub struct Recall {
     /// was not fetched, and only literal words were matched.
     pub topical: bool,
     pub sessions_matched: usize,
+    /// Sessions that hold the query's words, but not together in anything that
+    /// was said: usually in tool output, or in a subagent's transcript. None of
+    /// them is a passage.
+    pub elsewhere: usize,
 }
 
 /// A chunk of one candidate session, with both of its scores.
@@ -128,21 +137,26 @@ pub fn words_of(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// How many of `words` start a word somewhere in `text`.
+/// Where `word` first starts a word of `lower`, as a byte offset.
 ///
 /// At the start of a word, not anywhere in one: a plain substring test let
 /// "rent" match "current" and "different", which put a table of widget crates
 /// second for a question about renting GPUs. A prefix still lets "gpu" match
-/// "gpus" and "decide" match "decided".
+/// "gpus" and "decide" match "decided". Punctuation starts a new word, so
+/// "backoff" is found in `retry_backoff` and "limit" in `--limit`.
+fn word_at(lower: &str, word: &str) -> Option<usize> {
+    lower
+        .match_indices(word)
+        .map(|(at, _)| at)
+        .find(|&at| !lower[..at].ends_with(char::is_alphanumeric))
+}
+
+/// How many of `words` start a word somewhere in `text`.
 fn word_hits(text: &str, words: &[String]) -> usize {
     let lower = text.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-' || c == '_'))
-        .filter(|t| !t.is_empty())
-        .collect();
     words
         .iter()
-        .filter(|w| tokens.iter().any(|t| t.starts_with(w.as_str())))
+        .filter(|w| word_at(&lower, w).is_some())
         .count()
 }
 
@@ -168,7 +182,7 @@ fn excerpt(text: &str, words: &[String]) -> String {
     // window is placed by character count, which both spellings share.
     let first = words
         .iter()
-        .filter_map(|w| lower.find(w.as_str()))
+        .filter_map(|w| word_at(&lower, w))
         .min()
         .map(|byte| lower[..byte].chars().count())
         .unwrap_or(0);
@@ -260,46 +274,65 @@ pub fn recall_with(
     pool.sort_by(|a, b| b.last_active.cmp(&a.last_active));
     let targets: Vec<Target> = pool.iter().map(|s| Target::of(s)).collect();
 
-    // Which sessions: the literal tier, in parallel, newest first.
-    let parsed = Query::parse(query);
-    let literal: Vec<(usize, String)> = if parsed.is_empty() {
-        Vec::new()
-    } else {
-        targets
-            .par_iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
-                crate::session::search::find_query(t, &parsed).map(|h| (i, h.snippet))
-            })
-            .collect()
+    let words = words_of(query);
+    let enough = enough_words(words.len());
+    let chunks_at = |i: usize| -> Vec<String> {
+        let file = targets[i].data_file.as_deref();
+        file.map(chunks_of).unwrap_or_default()
     };
-    let query_vec = topics.map(|(model, _)| model.embed(&crate::embed::topic_of(query)));
-    let mut candidates: Vec<usize> = literal.iter().map(|(i, _)| *i).collect();
-    if let (Some((_, index)), Some(qv)) = (topics, &query_vec) {
-        for (key, _, _) in index.search(qv, TOPICAL_FLOOR, TOPICAL_SESSIONS) {
-            if let Some(i) = targets.iter().position(|t| t.key == key)
-                && !candidates.contains(&i)
-            {
-                candidates.push(i);
+
+    // Which sessions: the literal tier, in parallel, newest first. It reads raw
+    // lines, and tool output holds nearly any word, so a hit takes one of the
+    // MAX_CANDIDATES places only if the conversation says it too — otherwise
+    // forty recent sessions that ran a noisy command hide the one that knows.
+    let parsed = Query::parse(query);
+    let mut said: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut unreadable: Vec<(usize, String)> = Vec::new();
+    let mut elsewhere = 0;
+    if !parsed.is_empty() {
+        for (b, batch) in targets.chunks(SCAN_BATCH).enumerate() {
+            let hits: Vec<(usize, String, Vec<String>)> = batch
+                .par_iter()
+                .enumerate()
+                .filter_map(|(n, t)| {
+                    let hit = crate::session::search::find_query(t, &parsed)?;
+                    let i = b * SCAN_BATCH + n;
+                    Some((i, hit.snippet, chunks_at(i)))
+                })
+                .collect();
+            for (i, snippet, chunks) in hits {
+                if chunks.is_empty() {
+                    unreadable.push((i, snippet));
+                } else if chunks.iter().any(|c| word_hits(c, &words) >= enough) {
+                    said.insert(i, chunks);
+                } else {
+                    elsewhere += 1;
+                }
+            }
+            // Older ones would be dropped below, after a full read of each.
+            if said.len() >= MAX_CANDIDATES {
+                break;
             }
         }
     }
-    candidates.sort_unstable();
-    candidates.truncate(MAX_CANDIDATES);
-    let sessions_matched = candidates.len();
+    let query_vec = topics.map(|(model, _)| model.embed(&crate::embed::topic_of(query)));
+    let mut candidates: Vec<(usize, Vec<String>)> = Vec::new();
+    if let (Some((_, index)), Some(qv)) = (topics, &query_vec) {
+        for (key, _, _) in index.search(qv, TOPICAL_FLOOR, TOPICAL_SESSIONS) {
+            if let Some(i) = targets.iter().position(|t| t.key == key) {
+                candidates.push((i, said.remove(&i).unwrap_or_else(|| chunks_at(i))));
+            }
+        }
+    }
+    candidates.extend(said.into_iter().take(MAX_CANDIDATES - candidates.len()));
+    let sessions_matched = candidates.len() + unreadable.len();
 
     // Which passages: every candidate's chunks, scored both ways.
-    let words = words_of(query);
     let model = topics.map(|(m, _)| m);
     let qv = query_vec.as_ref();
     let mut scored: Vec<Scored> = candidates
-        .par_iter()
-        .flat_map_iter(|&i| {
-            let chunks = targets[i]
-                .data_file
-                .as_deref()
-                .map(chunks_of)
-                .unwrap_or_default();
+        .into_par_iter()
+        .flat_map_iter(|(i, chunks)| {
             let words = &words;
             chunks.into_iter().enumerate().map(move |(n, text)| Scored {
                 session: i,
@@ -313,7 +346,6 @@ pub fn recall_with(
             })
         })
         .collect();
-    let enough = enough_words(words.len());
     scored.retain(|s| s.words >= enough || s.topic.is_some_and(|t| t >= TOPICAL_FLOOR));
 
     let by_words = ranks(&scored, |s| (s.words >= enough).then_some(s.words as f32));
@@ -373,13 +405,9 @@ pub fn recall_with(
 
     // A literal hit whose transcript has no readable chunks still answers,
     // as the line it matched on, after every real passage.
-    for (i, snippet) in &literal {
-        if passages.len() >= limit {
-            break;
-        }
-        if candidates.contains(i) && !scored.iter().any(|s| s.session == *i) {
-            passages.push(describe(*i, None, snippet.clone(), "words"));
-        }
+    let room = limit.saturating_sub(passages.len());
+    for (i, snippet) in unreadable.into_iter().take(room) {
+        passages.push(describe(i, None, snippet, "words"));
     }
 
     Recall {
@@ -387,6 +415,7 @@ pub fn recall_with(
         passages,
         topical: topics.is_some(),
         sessions_matched,
+        elsewhere,
     }
 }
 
@@ -463,7 +492,18 @@ pub fn render(r: &Recall) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     if r.passages.is_empty() {
-        let _ = writeln!(out, "Nothing in past sessions matches \"{}\".", r.query);
+        let _ = match r.elsewhere {
+            0 => writeln!(out, "Nothing in past sessions matches \"{}\".", r.query),
+            // Not the same as nothing: an error string may only ever have
+            // been in a command's output, which cctop's search does find.
+            n => writeln!(
+                out,
+                "No passage of past sessions matches \"{}\". Its words, or close spellings, are \
+                 in {n} of them, but not together in the conversation as typed: usually in tool \
+                 output. A session search finds those.",
+                r.query
+            ),
+        };
     }
     for (k, p) in r.passages.iter().enumerate() {
         let day = p.last_active.get(..10).unwrap_or(&p.last_active);
@@ -592,6 +632,97 @@ mod tests {
         s.data_file = Some(path);
         s.last_active = "2026-10-01T10:00:00Z".into();
         s
+    }
+
+    /// A session the topical index ranked keeps its place however many newer
+    /// ones hold the query's words.
+    #[test]
+    fn an_old_topical_hit_survives_a_crowd_of_newer_literal_ones() {
+        let dir = std::env::temp_dir().join(format!("cctop-recall-old-{}", std::process::id()));
+        crate::embed::tests::tiny(&dir, true);
+        let model = crate::embed::Model::load(&dir).unwrap();
+        // The query's words are "alpha" and "gamma"; the model knows alpha
+        // only, and the old session is the one whose vector is all alpha.
+        let mut sessions: Vec<Session> = (0..MAX_CANDIDATES + 5)
+            .map(|n| {
+                session_with(
+                    &dir,
+                    &format!("new{n}"),
+                    &["beta beta beta beta alpha gamma"],
+                )
+            })
+            .collect();
+        let mut old = session_with(&dir, "old", &["alpha"]);
+        old.last_active = "2020-01-01T00:00:00Z".into();
+        sessions.push(old);
+        let mut index = crate::embed::index::Index::default();
+        let targets: Vec<Target> = sessions.iter().map(Target::of).collect();
+        index.refresh(&model, &targets);
+
+        let answer = recall_with(&sessions, "alpha gamma", 50, None, Some((&model, &index)));
+        assert!(answer.passages.iter().any(|p| p.session_id == "old"));
+        assert_eq!(answer.sessions_matched, MAX_CANDIDATES);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Nor do newer sessions whose tool output holds the words take the place
+    /// of the older one that said them.
+    #[test]
+    fn tool_output_does_not_crowd_out_an_older_answer() {
+        let dir = std::env::temp_dir().join(format!("cctop-recall-crowd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "content": "zebra crossing"}]}})
+        .to_string();
+        let mut sessions: Vec<Session> = (0..SCAN_BATCH + 1)
+            .map(|n| {
+                let s = session_with(&dir, &format!("noisy{n}"), &["Lunch plans."]);
+                let path = s.data_file.as_deref().unwrap();
+                let body = std::fs::read_to_string(path).unwrap() + &tool;
+                std::fs::write(path, body).unwrap();
+                s
+            })
+            .collect();
+        let mut old = session_with(&dir, "old", &["The zebra crossing was moved."]);
+        old.last_active = "2020-01-01T00:00:00Z".into();
+        sessions.push(old);
+
+        let answer = recall(&sessions, "zebra crossing", 8, None);
+        let ids: Vec<&str> = answer
+            .passages
+            .iter()
+            .map(|p| p.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["old"]);
+
+        sessions.pop();
+        let missed = recall(&sessions, "zebra crossing", 8, None);
+        assert_eq!(
+            (missed.sessions_matched, missed.elsewhere),
+            (0, SCAN_BATCH + 1)
+        );
+        assert!(render(&missed).contains("not together in the conversation"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A session that said the word inside a longer name, or was asked about
+    /// with a full stop, is an answer and not one of the `elsewhere`.
+    #[test]
+    fn a_word_is_found_inside_a_name_and_past_a_full_stop() {
+        let dir = std::env::temp_dir().join(format!("cctop-recall-part-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sessions = [session_with(
+            &dir,
+            "said",
+            &["Set retry_backoff, pass --limit, then the cache layout. Unrelated: current."],
+        )];
+        for query in ["backoff", "limit", "the cache."] {
+            let answer = recall(&sessions, query, 8, None);
+            assert_eq!((answer.passages.len(), answer.elsewhere), (1, 0), "{query}");
+            assert!(answer.passages[0].passage.is_some(), "{query}");
+        }
+        assert!(recall(&sessions, "rent", 8, None).passages.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// End to end on real transcript files: the session that discussed the

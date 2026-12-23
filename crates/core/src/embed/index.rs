@@ -28,6 +28,7 @@
 use super::{Model, cosine};
 use crate::session::search::Target;
 use anyhow::{Context, Result};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -59,12 +60,24 @@ const NOISE_PREFIXES: &[&str] = &[
     "<cross-session-message",
     "Another Claude session sent a message",
     "Caveat: The messages below",
+    "<bash-stdout>",
+    // What Codex sends as the user: its instructions, not theirs.
+    "# AGENTS.md instructions",
+    "<user_instructions>",
+    "<environment_context>",
+    "<codex_internal_context",
+    "<recommended_plugins>",
+    "<skill>",
+    "<turn_aborted>",
+    "<user_shell_command>",
 ];
 
 /// The on-disk format. Bumped when the layout or the model changes, because a
-/// vector is only comparable with vectors from the same model.
+/// vector is only comparable with vectors from the same model — and when what
+/// [`chunks_of`] keeps changes, because a finished transcript is never read
+/// again to find out.
 const MAGIC: &[u8; 8] = b"cctopemb";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// One embedded piece of one session.
 #[derive(Debug, Clone)]
@@ -117,13 +130,22 @@ impl Fingerprint {
 /// Pull the conversation out of one transcript, as chunks of prose.
 ///
 /// ponytail: the shapes understood here are the ones the file-backed harnesses
-/// write — a string `content`, or a list of blocks with `text` in them. A
-/// provider that stores its conversation somewhere else contributes nothing and
-/// is simply absent from this index; the literal search still covers it.
+/// write — a string `content`, or a list of blocks with `text` in them, under
+/// `message` or, for Codex, `payload`. A provider that stores its conversation
+/// somewhere else contributes nothing and is simply absent from this index; the
+/// literal search still covers it.
 pub fn chunks_of(path: &Path) -> Vec<String> {
+    // One database is every session's file, and can be gigabytes: read as
+    // lines it gives nothing, once per session.
+    if path.extension().is_some_and(|e| e == "db" || e == "vscdb") {
+        return Vec::new();
+    }
     let mut pieces: Vec<String> = Vec::new();
     let _ = crate::session::extract::for_each_jsonl(path, |item| {
-        let Some(content) = item.get("message").and_then(|m| m.get("content")) else {
+        let Some(message) = spoken(item) else {
+            return;
+        };
+        let Some(content) = message.get("content") else {
             return;
         };
         match content {
@@ -136,7 +158,10 @@ pub fn chunks_of(path: &Path) -> Vec<String> {
                 for b in blocks {
                     // `text` only: `thinking`, `tool_use` and `tool_result` are
                     // deliberately not conversation. See the module docs.
-                    if b.get("type").and_then(|t| t.as_str()) != Some("text") {
+                    if !matches!(
+                        text_at(b, "type"),
+                        Some("text" | "input_text" | "output_text")
+                    ) {
                         continue;
                     }
                     if let Some(text) = b.get("text").and_then(|t| t.as_str()).and_then(keep) {
@@ -148,6 +173,35 @@ pub fn chunks_of(path: &Path) -> Vec<String> {
         }
     });
     gather(pieces)
+}
+
+/// The message of a transcript row, when a person or the agent said it.
+///
+/// Harnesses write their own text in the same shape as the conversation: Claude
+/// Code's request records, its `isMeta` turns and compaction summaries, Codex's
+/// `developer` rows, Pi's `toolResult` ones. Left in, they are several times
+/// the conversation's volume and answer nearly every query. The kinds that pass
+/// are listed rather than the ones that do not, so a row type a harness adds
+/// later stays out; a row with no `type` or no `role` (Cursor's, older Claude
+/// Code's) is judged on whichever it has.
+fn spoken(item: &Value) -> Option<&Value> {
+    let yes = |key| item.get(key).and_then(Value::as_bool) == Some(true);
+    if yes("isMeta") || yes("isCompactSummary") {
+        return None;
+    }
+    // Codex's `event_msg` rows repeat the agent's text; `payload.type` leaves
+    // them out.
+    let (row, message) = match item.get("payload") {
+        Some(payload) => (payload, payload),
+        None => (item, item.get("message")?),
+    };
+    let kind = text_at(row, "type").is_none_or(|t| matches!(t, "user" | "assistant" | "message"));
+    let role = text_at(message, "role").is_none_or(|r| matches!(r, "user" | "assistant"));
+    (kind && role).then_some(message)
+}
+
+fn text_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
 }
 
 /// Whether a turn is prose a person or an agent wrote, and its trimmed text.
@@ -477,6 +531,77 @@ mod tests {
         assert!(!all.contains("task-notification"), "{all}");
         assert!(!all.contains("local-command-caveat"), "{all}");
         assert!(!all.contains("Another Claude session"), "{all}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The harness's own rows are shaped like turns and are not indexed.
+    #[test]
+    fn only_rows_someone_said_are_kept() {
+        let row = |extra: serde_json::Value, text: &str| {
+            let mut v =
+                serde_json::json!({"message": {"content": [{"type": "text", "text": text}]}});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v.to_string()
+        };
+        let body = [
+            row(
+                serde_json::json!({"type": "api-request-blob"}),
+                "HARNESS prompt",
+            ),
+            // Not first on the line, so only the row check can catch it.
+            row(
+                serde_json::json!({"a": 1, "type": "some-new-record"}),
+                "HARNESS record",
+            ),
+            row(
+                serde_json::json!({"type": "user", "isMeta": true}),
+                "HARNESS skill",
+            ),
+            row(
+                serde_json::json!({"type": "user", "isCompactSummary": true}),
+                "HARNESS summary",
+            ),
+            serde_json::json!({"type": "message", "message": {"role": "toolResult",
+                "content": [{"type": "text", "text": "HARNESS tool"}]}})
+            .to_string(),
+            row(serde_json::json!({"role": "user"}), "an untyped turn"),
+            row(serde_json::json!({"type": "assistant"}), "a typed turn"),
+        ]
+        .join("\n");
+        let path = temp("rows", &body);
+        assert_eq!(chunks_of(&path), ["an untyped turn\na typed turn"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Codex keeps turns under `payload`, and its own instructions beside them.
+    #[test]
+    fn codex_turns_are_read_without_its_instructions() {
+        let row = |role: &str, kind: &str, text: &str| {
+            serde_json::json!({"type": "response_item", "payload": {"type": "message",
+                "role": role, "content": [{"type": kind, "text": text}]}})
+            .to_string()
+        };
+        let body = [
+            row("developer", "input_text", "HARNESS permissions"),
+            row(
+                "user",
+                "input_text",
+                "# AGENTS.md instructions for /x\nHARNESS",
+            ),
+            row("user", "input_text", "why is the cache sharded"),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "agent_message",
+                "message": "HARNESS copy"}})
+            .to_string(),
+            row("assistant", "output_text", "one file grew too large"),
+        ]
+        .join("\n");
+        let path = temp("codex", &body);
+        assert_eq!(
+            chunks_of(&path),
+            ["why is the cache sharded\none file grew too large"]
+        );
         let _ = std::fs::remove_file(path);
     }
 

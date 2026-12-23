@@ -98,6 +98,13 @@ const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// lives as long as the agent that spawned it, and the whole value of the
 /// answers is that they describe what is happening *now*.
 pub fn serve() -> anyhow::Result<()> {
+    // Every agent spawns one of these and it sits idle between calls, but each
+    // rayon worker keeps the heap it used: a worker per core held 200-500 MB
+    // per server. Two also leave the machine to the person working on it.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build_global();
+
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
 
@@ -692,6 +699,10 @@ fn run_tool(name: &str, args: Value) -> Result<String, String> {
         return spawn_agent(parse(name, args)?);
     }
 
+    // Again on every call: another cctop may have fetched new rates since, and
+    // a server still on the old ones would reparse, and overwrite, a cache
+    // that is right.
+    cctop_core::pricing::load_cached_pricing();
     let mut loader = Loader::new();
     let sessions = loader.load(Plan::Retail);
 

@@ -221,7 +221,7 @@ pub struct Attachment<'a> {
 /// parse walks only to throw away. Claude Code writes `type` first, so the
 /// prefix is the whole test; a line that put it elsewhere would still parse,
 /// and be ignored by kind as before, only more slowly.
-fn is_request_record(bytes: &[u8]) -> bool {
+pub fn is_request_record(bytes: &[u8]) -> bool {
     bytes.starts_with(br#"{"type":"api-request"#)
 }
 

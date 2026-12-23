@@ -471,6 +471,13 @@ pub struct Store {
 
 impl Store {
     pub fn new() -> Self {
+        // Every cached cost is stamped with the pricing table it came from, so
+        // a store opened before the table is loaded matches nothing, reparses
+        // every transcript, and saves stamps the next cctop cannot use either.
+        // Here rather than in each command, because half of them forgot.
+        if !crate::under_test() && crate::pricing::pricing_epoch() == 0 {
+            crate::pricing::load_cached_pricing();
+        }
         Store {
             mem: Mutex::new(HashMap::new()),
             disk: CostCache::load(),
