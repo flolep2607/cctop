@@ -61,8 +61,10 @@ export const cctop = cctopV1
 // The same four, from the stream, by 2's name for each and the name cctop reads.
 // 2 ends a turn with `session.execution.*` however it ended, and still defines
 // `session.idle` without sending it. It says when a compaction starts and when it
-// is over, where 1 had the one event. The asking is an API and the tool moments
-// are hooks; both are below.
+// is over, where 1 had the one event. One that failed is left out: it ends the
+// turn there and then, and two children racing would leave the row busy whenever
+// the turn's end was not the last to arrive. The asking is an API and the tool
+// moments are hooks; both are below.
 const STREAMED = new Map([
   ["session.idle", "session.idle"],
   ["session.execution.succeeded", "session.idle"],
@@ -72,7 +74,6 @@ const STREAMED = new Map([
   ["session.deleted", "session.deleted"],
   ["session.compaction.started", "session.compacted"],
   ["session.compaction.ended", "PostCompact"],
-  ["session.compaction.failed", "PostCompact"],
 ])
 
 // How often to ask the server what is waiting on the user, and how long a
@@ -134,13 +135,13 @@ const setup = async (ctx) => {
             const type = STREAMED.get(event?.type)
             if (!type) continue
             // A compaction the person asked for is the whole turn, and its end is
-            // milliseconds behind this. Two children racing would leave the row
-            // busy whenever this one arrived last.
+            // milliseconds behind this: the same race as a failed one.
             if (type === "PostCompact" && props.reason === "manual") continue
             // An ended turn has no prompt up, and the poll finding that out a
             // moment later would report the answer after the end: busy again,
-            // with nothing coming to correct it.
-            if (type === "session.idle") waiting.delete(sessionID)
+            // with nothing coming to correct it. A new set rather than none, so
+            // that a poll already waiting for its answer can tell it was overtaken.
+            if (type === "session.idle") waiting.set(sessionID, new Set())
             report(type, sessionID, event.location?.directory ?? here)
           } catch {
             // A monitor is never worth an exception in somebody else's agent.
@@ -203,6 +204,9 @@ const setup = async (ctx) => {
           ].filter((one) => one?.id)
           const ids = new Set(requests.map((one) => one.id))
           const told = waiting.get(sessionID)
+          // The turn ended, or another poll reported, while this one was asking:
+          // what it read is from before that.
+          if (told !== pending0) continue
           const same = told && told.size === ids.size && [...ids].every((id) => told.has(id))
           if (requests.length && !same) {
             for (const request of requests) {

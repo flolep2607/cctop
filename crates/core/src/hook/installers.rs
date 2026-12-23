@@ -1752,7 +1752,6 @@ mod tests {
             ("session.execution.interrupted", Signal::Idle),
             ("session.compaction.started", Signal::Compacting),
             ("session.compaction.ended", Signal::Busy),
-            ("session.compaction.failed", Signal::Busy),
         ] {
             let name = streamed.iter().find(|(f, _)| *f == from).map(|(_, t)| *t);
             assert_eq!(signal_of(name.unwrap_or_default(), ""), Some(to), "{from}");

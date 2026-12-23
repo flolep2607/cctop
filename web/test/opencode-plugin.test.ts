@@ -38,12 +38,23 @@ test("OpenCode 2's own events reach cctop in the names it reads", async () => {
     }
   }
   let forms: object[] = [];
+  let answer = Promise.resolve();
+  let reads = 0;
   const plugin = (await import(file)).default;
   const stop = await plugin.setup({
     location: { directory: "/work" },
     event: { subscribe: events },
     permission: { list: async () => [] },
-    session: { form: { list: async () => forms } },
+    session: {
+      form: {
+        list: async () => {
+          const read = forms;
+          reads++;
+          await answer;
+          return read;
+        },
+      },
+    },
   });
   try {
     // A question is a form, and the permission list stays empty beside it.
@@ -62,16 +73,32 @@ test("OpenCode 2's own events reach cctop in the names it reads", async () => {
     assert.equal((await until(3)).type, "session.idle");
     await new Promise((done) => setTimeout(done, 1300));
 
+    // The same, with a poll that has read the prompt and not yet come back.
+    let release = () => {};
+    answer = new Promise((done) => (release = done));
+    const before = reads;
+    forms = [{ id: "form_2", title: "And now?" }];
+    // On a timer of the test's own: the plugin's does not keep a process alive.
+    while (reads === before) await new Promise((done) => setTimeout(done, 25));
+    forms = [];
+    push("session.execution.interrupted");
+    assert.equal((await until(4)).type, "session.idle");
+    release();
+    await new Promise((done) => setTimeout(done, 1300));
+
     push("session.compaction.started");
-    assert.equal((await until(4)).type, "session.compacted");
+    assert.equal((await until(5)).type, "session.compacted");
     push("session.compaction.ended", { reason: "manual" });
     await new Promise((done) => setTimeout(done, 50));
     push("session.execution.failed");
-    assert.equal((await until(5)).type, "session.idle");
+    assert.equal((await until(6)).type, "session.idle");
     push("session.compaction.ended", { reason: "auto" });
-    assert.equal((await until(6)).type, "PostCompact");
-    push("session.compaction.failed", { reason: "auto" });
     assert.equal((await until(7)).type, "PostCompact");
+    // One that failed ends the turn, so only the end is said.
+    push("session.compaction.failed", { reason: "auto" });
+    await new Promise((done) => setTimeout(done, 50));
+    push("session.execution.failed");
+    assert.equal((await until(8)).type, "session.idle");
   } finally {
     stop();
     rmSync(dir, { recursive: true, force: true });
