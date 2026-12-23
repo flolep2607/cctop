@@ -247,7 +247,7 @@ pub const PASTE_DEBOUNCE_MS: u64 = 250;
 /// pane's belong to the agent.
 ///
 // ponytail: dashboard keys only; extend to modals if someone asks to rebind one.
-pub const BINDINGS: [(&str, &str, &str); 59] = [
+pub const BINDINGS: [(&str, &str, &str); 60] = [
     ("quit", "q", "Quit"),
     ("help", "?", "Help"),
     ("settings", ",", "The settings tab, at the end of the bar"),
@@ -336,6 +336,11 @@ pub const BINDINGS: [(&str, &str, &str); 59] = [
         "away",
         "J",
         "What the scheduled agents did while you were away",
+    ),
+    (
+        "worktrees",
+        "C",
+        "Worktrees: what is left in each, and clearing up",
     ),
     ("refresh", "r", "Refresh now"),
     (

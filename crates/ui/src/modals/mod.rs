@@ -31,6 +31,7 @@ use super::qr;
 use super::render::{self, Layout};
 use super::share;
 use super::theme;
+use super::worktrees::Act;
 use super::{AGE_OPTIONS, AccountKind, App, BatchKind, LaunchInto, tabs};
 use cctop_core::util;
 use ratatui::Frame;

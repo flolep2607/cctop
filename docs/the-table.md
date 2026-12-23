@@ -91,6 +91,13 @@ do not open a second window on one agent:
 The far machine says whether its agent is in a tab along with the rest of the
 row; one running a cctop too old to say shows no `□`.
 
+### Work left behind
+
+A `±` ahead of a label: the session has finished, and the worktree it last
+worked in holds files not committed or commits on no remote. `C` lists it. The
+mark follows the list, which is read again every five minutes and half a minute
+after an agent finishes.
+
 ### Agents started by an agent
 
 An agent that another agent started over MCP (`spawn_agent`, see
@@ -416,6 +423,40 @@ group is never split.
 `b` unfolds whatever is hiding the session that rang. The view and the folds
 are remembered across runs.
 
+## `C` — what is left in every worktree
+
+Agents take worktrees, finish, and leave them: some with work nobody committed,
+most with nothing but a build directory. `C` lists every worktree of the
+repositories your sessions have used, worst first:
+
+| State | What it means |
+|---|---|
+| in use | An agent runs in it, or some process has it as its directory |
+| broken link | The folder and its repository no longer point at each other, so git does not list it. Found where sessions worked and beside the worktrees git knows |
+| unclear | git could not answer, or the worktree is locked |
+| not committed | Changed or untracked files; an ignored file nothing would make again, like an `.env`; or a merge or rebase half done |
+| not pushed | Commits on no remote |
+| not merged | Pushed, or in a repository without a remote, and the default branch does not have it |
+| main checkout | The repository's own folder, with nothing left in it |
+| safe to remove | None of these |
+
+Beside it: the session that last worked there (`●` while it runs), the files and
+commits left, when it was last touched, and its size, measured while the view is
+open. A branch that was squashed or rebased onto the default branch counts as
+merged when its patch is there unchanged. One that was edited while it landed
+reads *not merged*: cctop does not guess.
+
+| Key | |
+|---|---|
+| `Enter` | Open the agent that worked there, or resume it |
+| `x` | Remove the worktree. Only when it is safe to, and checked again right before; it runs `git worktree remove`, never with `--force`, and keeps the branch |
+| `r` | Link a broken one to git again, without changing a file in it. If git has pruned its record, on the branch with its name |
+| `b` | Delete its build output: git-ignored `target` directories and those marked with a `CACHEDIR.TAG`. Not while anything is using the worktree |
+
+`x`, `r` and `b` ask first. Nothing is ever deleted on its own, or on another
+machine. The same list, read-only, is the `list_worktrees`
+[MCP tool](integrations.md).
+
 ## Idle sessions, and the memory they hold
 
 An agent left open keeps its whole process tree: a `claude` process is a few
@@ -559,6 +600,7 @@ reach them was to remember which key pressed which one.
 | `L` | Toggle the Tool Activity live filter |
 | `T` | Tree view: group by repository and worktree (see above) |
 | `F` | Fork a git worktree and launch an agent in it (see above) |
+| `C` | Worktrees: what is uncommitted, unpushed or safe to remove in each (see [above](#c--what-is-left-in-every-worktree)) |
 | `p` | Push its branch and open a GitHub pull request with `gh`, title editable first (see [Changes](panels.md#landing-it-as-a-pull-request)) |
 | `X` | Move it to another machine, files and all: the checkout's work in progress and the conversation, resumed there and stopped here (see [Moving a session](moving.md)) |
 | `+` | Add a Claude account, by running its login or `setup-token` in a tab |

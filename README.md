@@ -219,6 +219,8 @@ package is left to whatever installed it.
 - **Stuck work.** `ERR%` is the share of a session's tool calls that failed.
 - **Collisions.** The `!` column warns when two agents edit the same files in
   one checkout.
+- **Leftover worktrees.** `C` lists every worktree agents used and what is left in
+  it, removes the ones with nothing to lose, and mends links git has lost.
 - **Terminals.** Tabs are real terminals you can type into, split and drag.
 - **Handoff.** `O` hands a session's context to a different agent or account.
 - **What the money bought.** [`cctop optimize`](docs/optimize-and-compare.md)

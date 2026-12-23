@@ -1,0 +1,28 @@
+---
+source: crates/ui/src/snapshot.rs
+expression: screen
+---
+ 1:Dashboard │ + Tab (t) ───────────────────────────────────────────── Settings
+╭ Overview ────────────────────────────────────────────────────────────────────╮
+│Live rate         $0.04                               ⡀  Models               │
+│Today             $8.97                               ⡀  Sessions  4 · 2 live │
+│This month        $0.00                               ⡀  Agent CPU   3.2%     │
+│All time         $28.51 $0.00/day this month             Agent mem 592 MB     │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭╭ Worktrees · 5 · 1 safe to remove ──────────────────────────────────────────╮╮
+││ in use         repo/checkout-fix    ● Fix the ch… 2 files       now    3.0G││
+││ broken link    repo/old-parser                                  2mo        │┃
+││ not committed  repo/docs-pass       ○ docs        4 files ↑2     2h    1.8G││
+╰│ not merged     repo/spike                         3 unmerged     3d        │╯
+╭│ safe to remove repo/merged                                       1w   41.0M│╮
+││                                                                            ││
+││ /nonexistent/repo/.claude/worktrees/docs-pass  on docs-pass                ││
+││ 4 files not committed                                                      ││
+││ ↵ resume its agent   b delete build output   Esc close                     ││
+│╰────────────────────────────────────────────────────────────────────────────╯│
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭ Limits ─────────────────────────────────────────────────────────── + account ╮
+│Claude checking…                        Codex checking…                       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+↑↓ Move ↵ Actions / Filter Space Mark a Attach R Resume ? Help          ⧉ share

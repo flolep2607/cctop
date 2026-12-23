@@ -838,6 +838,9 @@ fn event_loop(
                     app.needs_redraw = true;
                 }
                 Ok(Response::AwayDetails(details)) => app.got_away_details(details),
+                Ok(Response::Worktrees(rows)) => app.got_worktrees(rows),
+                Ok(Response::WorktreeSize { path, bytes }) => app.got_worktree_size(path, bytes),
+                Ok(Response::WorktreeDone(result)) => app.got_worktree_done(result),
                 Ok(Response::PullRequest(event)) => app.got_pull_request(event),
                 Ok(Response::Move(event)) => app.got_move(event),
                 Ok(Response::Checkpoints { key, result }) => app.got_checkpoints(key, result),
@@ -1010,6 +1013,7 @@ fn event_loop(
         }
         if rows_changed {
             app.check_bells();
+            app.tick_worktrees();
         }
         // After everything this pass could have queued a bell for — the rows
         // above, a quota window freed while draining — so a moment that
