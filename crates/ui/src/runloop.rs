@@ -319,6 +319,9 @@ pub fn run(
     };
 
     restore_terminal();
+    // Here rather than at the end: it shows the cursor again and prints if it
+    // cannot, and the terminal may close during the wait below.
+    drop(terminal);
 
     // An agent a move left stopped — quit mid-move, or a far side that could
     // not say whether it kept a copy — stays stopped: continuing it here could
@@ -360,6 +363,8 @@ pub fn run(
     // a lease on one. A tab that is plain ssh holds none, and needs none: a
     // master let go of finishes the sessions it carries before it exits.
     cctop_core::ssh_master::release_all();
+    // For whatever main still has to say.
+    forget_dead_terminal();
     result
 }
 
@@ -489,23 +494,29 @@ fn terminal_waits(fd: libc::c_int, wait: Duration) -> bool {
     !(ready > 0 && probe.revents & (libc::POLLHUP | libc::POLLNVAL) != 0)
 }
 
-/// Point the standard descriptors at /dev/null, for the way out once the
-/// terminal has gone.
+/// Point whichever standard descriptors are a terminal that has gone at
+/// /dev/null, for the way out.
 ///
-/// The restore still runs on the way out, and ratatui reports a restore that
-/// failed with `eprintln!` — onto that same dead terminal, where the write
-/// fails, and a failed `eprintln!` panics, inside the panic hook that
-/// restores again. cctop would end in an abort instead of quitting. Written
-/// to /dev/null, every one of those writes succeeds at doing nothing.
-fn forget_terminal() {
-    if let Ok(null) = std::fs::OpenOptions::new()
+/// ratatui reports a cursor it could not show with `eprintln!`, as others on
+/// the way out say things — onto that same dead terminal, where the write
+/// fails, and a failed `eprintln!` panics, inside the panic hook that restores
+/// again. cctop would end in an abort instead of quitting. Written to
+/// /dev/null, every one of those writes succeeds at doing nothing.
+///
+/// Each asked for itself: standard input may be a pipe that has ended, with
+/// the terminal still there on the other two, or standard error a file.
+fn forget_dead_terminal() {
+    let Ok(null) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/null")
-    {
-        use std::os::fd::AsRawFd;
-        for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-            // SAFETY: both descriptors are open; dup2 replaces the second.
+    else {
+        return;
+    };
+    use std::os::fd::AsRawFd;
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if !terminal_waits(fd, Duration::ZERO) {
+            // SAFETY: `null` is open; dup2 replaces the second.
             unsafe { libc::dup2(null.as_raw_fd(), fd) };
         }
     }
@@ -514,7 +525,10 @@ fn forget_terminal() {
 /// `ratatui::restore` intentionally only disables raw mode and leaves the
 /// alternate screen; it does not restore cursor visibility. Keep this separate
 /// so regular exits, input errors, and panics all use the same cleanup path.
+///
+/// The terminal may have gone by now, with nothing since the loop to notice.
 fn restore_terminal() {
+    forget_dead_terminal();
     // Popped unconditionally: a push that never happened pops nothing, and a
     // terminal left in the protocol would report keys to the user's shell in a
     // form it does not read.
@@ -523,7 +537,8 @@ fn restore_terminal() {
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     let _ = execute!(std::io::stdout(), Show);
     let _ = execute!(std::io::stdout(), ratatui::crossterm::style::ResetColor);
-    ratatui::restore();
+    // Not `ratatui::restore`, which prints a failure: see `forget_dead_terminal`.
+    let _ = ratatui::try_restore();
     // Send Show once more after leaving the alternate screen. Some terminals
     // scope cursor state to the active screen buffer.
     let _ = execute!(std::io::stdout(), Show);
@@ -1224,7 +1239,7 @@ fn event_loop(
         // and it opened /dev/tty, which there is no descriptor here to watch.
         match stdin_is_tty {
             true if !terminal_waits(libc::STDIN_FILENO, wait) => {
-                forget_terminal();
+                forget_dead_terminal();
                 break;
             }
             true => {}
