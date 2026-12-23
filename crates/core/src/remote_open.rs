@@ -6,7 +6,8 @@
 //! transport, and the cctop on the far side decides what the tab shows there,
 //! because only it can see what it decides from:
 //!
-//! - the session is live in that cctop's rmux: the tab attaches to it;
+//! - the session is live in that cctop's rmux, or on a pty of cctop's own
+//!   (`cctop claude`, and the shell alias for it): the tab attaches to it;
 //! - it has ended: it is resumed there, in its project, inside that cctop's
 //!   rmux — so it survives the connection dropping, and the next open
 //!   reattaches instead of starting a rival;
@@ -386,7 +387,7 @@ pub fn new_here(args: &[String]) -> Result<(), String> {
         };
         let argv = login_shell(passwd_shell(), std::env::var("SHELL").ok());
         return match keep_shell(&argv, &dir) {
-            Ok(name) => attach(&name),
+            Ok(name) => attach(&Held::Tab(name)),
             Err(why) => {
                 eprint!("Not kept in this machine's tabs ({why}); a plain shell instead.\r\n");
                 exec_login_shell(&dir)
@@ -400,7 +401,7 @@ pub fn new_here(args: &[String]) -> Result<(), String> {
     let done = crate::actions::launch_new(&spec.agent, Some(&spec.dir), &spec.options, profile)
         .map_err(|(_, why)| why)?;
     match done.rmux {
-        Some(name) => attach(&name),
+        Some(name) => attach(&Held::Tab(name)),
         None => Err(done.message),
     }
 }
@@ -571,11 +572,67 @@ fn ssh_argv(host: &Host, provider: &str, id: &str, dir: &str) -> Result<Vec<Stri
     Ok(argv)
 }
 
+/// The terminal cctop holds a live agent in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// An rmux session, by name.
+    Tab(String),
+    /// A pty of a `cctop claude` or `cctop run`, by the pid its shim serves
+    /// (see [`crate::shim`]).
+    Pty(u32),
+}
+
+/// The terminal cctop holds the agent running as `pid` in, if one does.
+///
+/// The two ways the dashboard's own attach has in, asked together: asking rmux
+/// alone told a remote open that an agent started as `cctop claude` — which is
+/// what cctop's shell alias makes of a plain `claude` — was in a terminal cctop
+/// did not start.
+fn terminal_of(pid: u32) -> Option<Held> {
+    let mut chain = vec![pid];
+    chain.extend(crate::hook::ancestors_of(pid));
+    let shim = |pid| crate::shim::serving(pid).is_some();
+    held_in(&crate::rmux::running(), &chain, shim)
+        .or_else(|| crate::rmux::holding(pid).map(Held::Tab))
+}
+
+/// [`terminal_of`] over a given pane list, for an agent and the processes above it,
+/// nearest first. The nearest holder is the agent's own screen: one further up
+/// is the terminal that one runs in.
+fn held_in(
+    panes: &[crate::rmux::Running],
+    chain: &[u32],
+    shim: impl Fn(u32) -> bool,
+) -> Option<Held> {
+    chain.iter().find_map(
+        |&pid| match panes.iter().find(|pane| pane.pid == Some(pid)) {
+            Some(pane) => Some(Held::Tab(pane.name.clone())),
+            None => shim(pid).then_some(Held::Pty(pid)),
+        },
+    )
+}
+
+/// Whether a cctop is above `pid`: its rmux daemon, or the one whose pty it is
+/// on. True of an agent [`terminal_of`] cannot reach as much as of one it can.
+fn started_by_cctop(pid: u32) -> bool {
+    crate::hook::ancestors_of(pid)
+        .into_iter()
+        .any(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| is_cctop(&line)))
+}
+
+fn is_cctop(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|b| *b == 0);
+    let program = args.next().unwrap_or_default();
+    // A daemon started in a systemd scope is named by `/proc/self/exe`.
+    program.rsplit(|b| *b == b'/').next() == Some(b"cctop")
+        || (args.next(), args.next()) == (Some(b"mux"), Some(b"daemon"))
+}
+
 /// What the far side does with an open, decided from what it can see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Become a client of this rmux session.
-    Attach(String),
+    /// Become a client of the terminal cctop holds it in.
+    Attach(Held),
     /// Start the harness back up on the transcript, in rmux, then attach.
     Resume,
     /// Nothing to attach to or resume: say why, and be a shell.
@@ -584,14 +641,15 @@ pub enum Step {
 
 /// Decide an open on the machine that has the session.
 ///
-/// `holding` is [`rmux::holding`](crate::rmux::holding) and `exists`
-/// [`rmux::exists`](crate::rmux::exists), passed in so the decision can be
-/// tested without a daemon.
+/// `holding` is [`terminal_of`], `exists` [`rmux::exists`](crate::rmux::exists) and
+/// `ours` [`started_by_cctop`], passed in so the decision can be tested without
+/// a daemon.
 pub fn decide(
     found: Option<&Session>,
     id: &str,
-    holding: impl Fn(u32) -> Option<String>,
+    holding: impl Fn(u32) -> Option<Held>,
     exists: impl Fn(&str) -> bool,
+    ours: impl Fn(u32) -> bool,
 ) -> Step {
     let Some(session) = found else {
         return Step::Shell(format!(
@@ -602,19 +660,34 @@ pub fn decide(
     // the first place a live agent is.
     let resumed = crate::rmux::name_for_session(session.provider.as_str(), &session.session_id);
     if exists(&resumed) {
-        return Step::Attach(resumed);
+        return Step::Attach(Held::Tab(resumed));
     }
     if session.is_running() {
         // Launched by cctop under a name of its own (`cctop-claude-2`), and
         // found by the agent's pid instead.
-        if let Some(name) = session.root_pid().and_then(&holding) {
-            return Step::Attach(name);
+        let label = session.display_label();
+        let Some(pid) = session.root_pid() else {
+            return Step::Shell(format!(
+                "{label} looks to be running, but cctop cannot tell which process it is, so it \
+                 cannot open its screen."
+            ));
+        };
+        if let Some(held) = holding(pid) {
+            return Step::Attach(held);
         }
-        return Step::Shell(format!(
-            "{} is running in a terminal cctop did not start, so its screen cannot be taken \
-             over from another machine. Start sessions with cctop to be able to.",
-            session.display_label()
-        ));
+        // Only what is known: an agent under a cctop that does not answer is
+        // not one the person started some other way.
+        return Step::Shell(match ours(pid) {
+            true => format!(
+                "{label} was started by cctop and is still running (pid {pid}), but the cctop \
+                 holding its terminal cannot be reached: its socket is gone, it does not answer, or it is another \
+                 version or user's."
+            ),
+            false => format!(
+                "{label} is running in a terminal cctop did not start, so its screen cannot be \
+                 taken over from another machine. Start sessions with cctop to be able to."
+            ),
+        });
     }
     Step::Resume
 }
@@ -633,12 +706,12 @@ pub fn before_scan(
     provider: &str,
     id: &str,
     pid: Option<u32>,
-    holding: impl Fn(u32) -> Option<String>,
+    holding: impl Fn(u32) -> Option<Held>,
     exists: impl Fn(&str) -> bool,
-) -> Option<String> {
+) -> Option<Held> {
     let resumed = crate::rmux::name_for_session(provider, id);
     if exists(&resumed) {
-        return Some(resumed);
+        return Some(Held::Tab(resumed));
     }
     pid.and_then(holding)
 }
@@ -664,8 +737,8 @@ pub fn open_here(args: &[String]) -> Result<(), String> {
     if !id_ok(id) {
         return Err(format!("{id:?} is not a session id"));
     }
-    if let Some(name) = before_scan(provider, id, pid, crate::rmux::holding, crate::rmux::exists) {
-        return attach(&name);
+    if let Some(found) = before_scan(provider, id, pid, terminal_of, crate::rmux::exists) {
+        return attach(&found);
     }
     let fallback_dir = dir.map(|d| PathBuf::from(crate::util::untildify(d)));
     eprint!("Finding the session on this machine…\r\n");
@@ -675,16 +748,22 @@ pub fn open_here(args: &[String]) -> Result<(), String> {
     let found = sessions
         .iter()
         .find(|s| s.remote.is_none() && s.provider.as_str() == provider && s.session_id == *id);
-    let step = decide(found, id, crate::rmux::holding, crate::rmux::exists);
+    let step = decide(
+        found,
+        id,
+        terminal_of,
+        crate::rmux::exists,
+        started_by_cctop,
+    );
     let work_dir = found.and_then(Session::work_dir).or(fallback_dir);
     match step {
-        Step::Attach(name) => attach(&name),
+        Step::Attach(held) => attach(&held),
         Step::Shell(why) => shell_in(work_dir.as_deref(), &why),
         Step::Resume => {
             let session = found.expect("Resume is only decided for a session found");
             match crate::actions::resume(session) {
                 Ok(done) => match done.rmux {
-                    Some(name) => attach(&name),
+                    Some(name) => attach(&Held::Tab(name)),
                     None => shell_in(work_dir.as_deref(), &done.message),
                 },
                 Err((_, why)) => shell_in(work_dir.as_deref(), &format!("Could not resume: {why}")),
@@ -716,10 +795,18 @@ pub fn held(result: Result<(), String>) -> Result<(), String> {
     }
 }
 
-/// Become the client of `name` for a tab on another machine — following
+/// Become the client of `held` for a tab on another machine — following
 /// input, since that tab has no cctop of this machine's to take the window
 /// for it when it is typed into (see [`crate::letterbox`]).
-fn attach(name: &str) -> Result<(), String> {
+fn attach(held: &Held) -> Result<(), String> {
+    let name = match held {
+        Held::Tab(name) => name.as_str(),
+        Held::Pty(pid) => {
+            return crate::attach::run_terminal(&[pid.to_string()])
+                .map(drop)
+                .map_err(|e| e.to_string());
+        }
+    };
     let args = ["attach", "--follow", name].map(String::from);
     match crate::mux::main(&args) {
         0 => Ok(()),
@@ -2041,22 +2128,91 @@ mod tests {
 
         // Gone: a shell, and why.
         assert!(matches!(
-            decide(None, "abc", |_| None, |_| false),
+            decide(None, "abc", |_| None, |_| false, |_| false),
             Step::Shell(why) if why.contains("abc")
         ));
         // Ended: resumed.
-        assert_eq!(decide(Some(&s), "abc", |_| None, |_| false), Step::Resume);
+        assert_eq!(
+            decide(Some(&s), "abc", |_| None, |_| false, |_| false),
+            Step::Resume
+        );
         // Already resumed by some cctop: attached.
         assert_eq!(
-            decide(Some(&s), "abc", |_| None, |n| n == resumed),
-            Step::Attach(resumed.clone())
+            decide(Some(&s), "abc", |_| None, |n| n == resumed, |_| false),
+            Step::Attach(Held::Tab(resumed.clone()))
         );
-        // Live in a plain terminal: no takeover.
+        // Live, but as no process anyone can name: nothing is claimed.
         s.inferred_running = true;
         assert!(matches!(
-            decide(Some(&s), "abc", |_| Some("x".into()), |_| false),
+            decide(Some(&s), "abc", |_| None, |_| false, |_| false),
+            Step::Shell(why) if !why.contains("did not start")
+        ));
+        s.process = Some(crate::proc::ProcInfo {
+            process_list: vec![crate::proc::ProcEntry {
+                pid: 7,
+                is_root: true,
+                ghost: false,
+                cpu: 0.0,
+                memory: 0,
+                args: String::new(),
+            }],
+            ..Default::default()
+        });
+        // Live on a pty of cctop's own: attached.
+        assert_eq!(
+            decide(Some(&s), "abc", |p| Some(Held::Pty(p)), |_| false, |_| true),
+            Step::Attach(Held::Pty(7))
+        );
+        // Live in a plain terminal: no takeover.
+        assert!(matches!(
+            decide(Some(&s), "abc", |_| None, |_| false, |_| false),
             Step::Shell(why) if why.contains("did not start")
         ));
+        // Under a cctop that does not answer: said so, not blamed on anyone.
+        assert!(matches!(
+            decide(Some(&s), "abc", |_| None, |_| false, |p| p == 7),
+            Step::Shell(why) if why.contains("cannot be reached") && !why.contains("did not start")
+        ));
+    }
+
+    /// An agent started as `cctop claude` is on a pty of cctop's and in no
+    /// rmux session, and is as reachable from another machine as from this one.
+    #[test]
+    fn an_agent_on_cctops_own_pty_is_held() {
+        let _runtime = crate::config::claim_test_runtime_base("remote-open-pty");
+        let (mut child, pid) = crate::shim::test_session(&["sleep", "30"], (80, 24));
+        let found = terminal_of(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found, Some(Held::Pty(pid)));
+    }
+
+    #[test]
+    fn the_nearest_terminal_is_the_agents_own() {
+        let pane = |pid| crate::rmux::Running {
+            pid: Some(pid),
+            ..crate::rmux::Running::unrecorded("cctop-zsh")
+        };
+        // Typed into a shell in a tab.
+        assert_eq!(
+            held_in(&[pane(5)], &[7, 5, 2], |_| false),
+            Some(Held::Tab("cctop-zsh".into()))
+        );
+        // `cctop claude` typed into that shell: its own pty, not the shell's.
+        assert_eq!(
+            held_in(&[pane(5)], &[7, 6, 5, 2], |p| p == 7),
+            Some(Held::Pty(7))
+        );
+        assert_eq!(held_in(&[pane(5)], &[8, 2], |_| false), None);
+    }
+
+    #[test]
+    fn a_cctop_is_known_by_its_command_line() {
+        assert!(is_cctop(b"cctop\0mux\0daemon\0--socket\0/x\0"));
+        assert!(is_cctop(b"/usr/local/bin/cctop\0run\0claude\0"));
+        assert!(is_cctop(b"/proc/self/exe\0mux\0daemon\0--socket\0/x\0"));
+        assert!(!is_cctop(b"zsh\0"));
+        assert!(!is_cctop(b"vim\0cctop\0"));
     }
 
     #[test]
@@ -2065,7 +2221,7 @@ mod tests {
         // Resumed by some cctop: found by its name.
         assert_eq!(
             before_scan("claude", "abc", None, |_| None, |n| n == resumed),
-            Some(resumed.clone())
+            Some(Held::Tab(resumed.clone()))
         );
         // Started by cctop under a name of its own: found by the agent's pid.
         assert_eq!(
@@ -2073,10 +2229,10 @@ mod tests {
                 "claude",
                 "abc",
                 Some(7),
-                |p| (p == 7).then(|| "cctop-claude-2".into()),
+                |p| (p == 7).then(|| Held::Tab("cctop-claude-2".into())),
                 |_| false
             ),
-            Some("cctop-claude-2".into())
+            Some(Held::Tab("cctop-claude-2".into()))
         );
         // Neither, or no pid to go by: the scan decides.
         assert_eq!(
@@ -2084,7 +2240,7 @@ mod tests {
             None
         );
         assert_eq!(
-            before_scan("claude", "abc", None, |_| Some("x".into()), |_| false),
+            before_scan("claude", "abc", None, |p| Some(Held::Pty(p)), |_| false),
             None
         );
     }

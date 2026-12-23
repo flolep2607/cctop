@@ -368,7 +368,7 @@ fn carries(pid: u32, var: &str) -> bool {
 }
 
 /// The value of `var` in the environment `pid` was started with.
-fn value_of(pid: u32, var: &str) -> Option<String> {
+pub(crate) fn value_of(pid: u32, var: &str) -> Option<String> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     let wanted = format!("{var}=");
     environ.split(|b| *b == 0).find_map(|entry| {

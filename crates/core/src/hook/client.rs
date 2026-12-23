@@ -640,6 +640,12 @@ enum Unreachable {
     Wedged,
 }
 
+/// A connection to whatever listens on `path`, never waited for: `None` as well
+/// for one that is stopped with its queue full.
+pub(crate) fn reach(path: &Path) -> Option<std::os::unix::net::UnixStream> {
+    connect(path, DEADLINE).ok()
+}
+
 /// Reach one peer inside `limit`, or say what it was instead of answering.
 ///
 /// [`std::os::unix::net::UnixStream::connect`] has no timeout, and on a unix

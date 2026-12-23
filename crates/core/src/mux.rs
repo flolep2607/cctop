@@ -39,7 +39,12 @@ const SUN_PATH_MAX: usize = 107;
 /// cctop that speaks a newer protocol than the daemon left running by an older
 /// one starts its own beside it rather than talking past it.
 pub fn dir() -> PathBuf {
-    crate::config::runtime_base()
+    dir_in(&crate::config::runtime_base())
+}
+
+/// [`dir`], under a runtime directory given.
+pub(crate) fn dir_in(runtime: &Path) -> PathBuf {
+    runtime
         .join("cctop")
         .join("mux")
         .join(format!("w{}", rmux_proto::RMUX_WIRE_VERSION))
@@ -47,14 +52,175 @@ pub fn dir() -> PathBuf {
 
 /// The socket of cctop's daemon, or why there cannot be one.
 ///
-/// The one function that decides it: every connection in this module, the
-/// SDK's included (`rmux::endpoint`), is made to this path and to no other.
+/// Where this process starts agents. One it only finds may be in the user's
+/// other daemon: see [`others`] and [`route`].
 pub fn socket() -> Result<PathBuf, String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(socket) = TEST_SOCKET.with(|socket| socket.borrow().clone()) {
         return Ok(socket);
     }
-    checked(dir().join("default"))
+    let own = dir().join("default");
+    if crate::under_test() {
+        return checked(own);
+    }
+    // A cctop whose environment names no runtime directory would start its
+    // agents in a daemon under the cache that a login's cctop never looks at.
+    // With the login's daemon there, they go in that one. Decided once: a
+    // daemon coming or going must not change what this process's names mean.
+    static JOINED: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        (crate::config::runtime_base() == crate::config::cache_base())
+            .then(|| Daemon::at(standard(&crate::config::login_runtime())))
+            .flatten()
+            .map(|daemon| daemon.socket)
+    });
+    // Unless a logout has taken the directory since.
+    match JOINED
+        .as_ref()
+        .filter(|s| s.parent().is_some_and(Path::exists))
+    {
+        Some(joined) => checked(joined.clone()),
+        None => checked(own),
+    }
+}
+
+/// The socket under a runtime directory.
+fn standard(runtime: &Path) -> PathBuf {
+    dir_in(runtime).join("default")
+}
+
+/// How long one of [`others`] is given to answer. It is never waited for
+/// longer: a daemon this process did not choose must not hang it.
+const OTHER_DEADLINE: Duration = Duration::from_secs(2);
+
+/// A running daemon of this user's that is not this process's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Daemon {
+    pub(crate) pid: u32,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    /// The daemon answering on `socket`, if it is this user's, under this home.
+    /// Asked of the kernel, which knows who bound it, not of the path.
+    fn at(socket: PathBuf) -> Option<Daemon> {
+        use std::os::fd::AsRawFd;
+        let stream = crate::hook::reach(&socket)?;
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: an open descriptor, and a `ucred` whose length is passed in.
+        let asked = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::from_mut(&mut peer).cast(),
+                &mut len,
+            )
+        };
+        let pid = u32::try_from(peer.pid).ok()?;
+        (asked == 0 && peer.uid == crate::config::euid() && crate::config::same_home(pid))
+            .then_some(Daemon { pid, socket })
+    }
+
+    /// [`list_all_panes`] of this daemon, its sessions called what [`route`]
+    /// finds them by when a name is in `taken`.
+    pub(crate) fn panes(&self, format: &str, taken: &[String]) -> Option<String> {
+        let (daemon, format, taken) = (self.clone(), format.to_string(), taken.to_vec());
+        within(OTHER_DEADLINE, move || {
+            list_named(&daemon.socket, &format, |name| {
+                match taken.iter().any(|t| t == name) {
+                    true => format!("{name}@{}", daemon.pid),
+                    false => name.to_string(),
+                }
+            })
+        })?
+        .map(|(_, listing)| listing)
+    }
+}
+
+/// The daemon running as `pid`, by the `--socket` on its command line.
+pub(crate) fn daemon_at_pid(pid: u32) -> Option<Daemon> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut args = line.split(|b| *b == 0).skip(1);
+    if (args.next(), args.next(), args.next()) != (Some(b"mux"), Some(b"daemon"), Some(b"--socket"))
+    {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let socket = PathBuf::from(std::ffi::OsStr::from_bytes(args.next()?));
+    // One of another wire version cannot be talked to: see [`dir`].
+    let wire = dir_in(Path::new(""));
+    if socket.parent()?.file_name() != wire.file_name() {
+        return None;
+    }
+    // A socket wiped and bound again answers for some other daemon.
+    Daemon::at(socket).filter(|daemon| daemon.pid == pid)
+}
+
+/// This user's daemon in the other of the two usual places, when it is
+/// running: under the login's runtime directory, or the cache.
+///
+/// Two run side by side when one cctop was started in a login and another by
+/// something with no `$XDG_RUNTIME_DIR`. Each holds agents the person has open,
+/// so what is asked about sessions is asked of both.
+///
+/// None for a cctop pointed at a runtime directory of its own, which is how a
+/// test or an experiment asks to be left alone.
+fn others() -> Vec<Daemon> {
+    if crate::under_test() {
+        return Vec::new();
+    }
+    let usual = [
+        standard(&crate::config::login_runtime()),
+        standard(&crate::config::cache_base()),
+    ];
+    match socket() {
+        Ok(own) if usual.contains(&own) => usual
+            .into_iter()
+            .filter(|socket| *socket != own)
+            .filter_map(Daemon::at)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A session's name, and the pid of the daemon holding it when the name says.
+///
+/// `cctop-claude@4242` is the `cctop-claude` of the daemon running as 4242: two
+/// daemons hand out the same names, and typing into the wrong agent is worse
+/// than not finding one. No name cctop gives has an `@` in it.
+pub(crate) fn split_daemon(name: &str) -> (&str, Option<u32>) {
+    match name.rsplit_once('@').map(|(n, pid)| (n, pid.parse())) {
+        Some((bare, Ok(pid))) => (bare, Some(pid)),
+        _ => (name, None),
+    }
+}
+
+/// The socket of the daemon holding `name`, and what it calls it there: this
+/// process's own daemon unless only another has it.
+pub(crate) fn route(name: &str) -> Result<(PathBuf, String), String> {
+    let own = socket()?;
+    if let (bare, Some(pid)) = split_daemon(name) {
+        let daemon = daemon_at_pid(pid).ok_or("the cctop daemon holding it is gone")?;
+        return Ok((daemon.socket, bare.to_string()));
+    }
+    let others = others();
+    let socket = match others.is_empty() || has_session_at(&own, name) {
+        true => own,
+        false => others
+            .into_iter()
+            .map(|daemon| daemon.socket)
+            .find(|socket| {
+                let (socket, name) = (socket.clone(), name.to_string());
+                within(OTHER_DEADLINE, move || has_session_at(&socket, &name)) == Some(true)
+            })
+            .unwrap_or(own),
+    };
+    Ok((socket, name.to_string()))
 }
 
 /// A socket path the kernel can bind, or a message saying which one could not.
@@ -377,6 +543,12 @@ fn connect() -> Option<rmux_client::Connection> {
     connect_at(&socket().ok()?)
 }
 
+/// A connection to the daemon holding `name`, and its name there.
+fn connect_to(name: &str) -> Option<(rmux_client::Connection, SessionName)> {
+    let (socket, name) = route(name).ok()?;
+    Some((connect_at(&socket)?, session(&name).ok()?))
+}
+
 /// [`connect`], to a socket already resolved.
 ///
 /// The socket is a parameter so that a caller which works on a thread of its
@@ -394,7 +566,12 @@ fn connect_at(socket: &Path) -> Option<rmux_client::Connection> {
 /// Never starts the daemon: a question asked of no daemon is answered by the
 /// caller as "nothing there".
 pub fn ask(request: Request) -> Result<Response, String> {
-    let mut connection = connect().ok_or("cctop's rmux daemon is not running")?;
+    ask_at(&socket()?, request)
+}
+
+/// [`ask`], of the daemon on `socket`.
+fn ask_at(socket: &Path, request: Request) -> Result<Response, String> {
+    let mut connection = connect_at(socket).ok_or("cctop's rmux daemon is not running")?;
     exchange(&mut connection, &request)
 }
 
@@ -427,11 +604,15 @@ fn session(name: &str) -> Result<SessionName, String> {
 
 /// Whether a session by exactly this name is alive.
 pub fn has_session(name: &str) -> bool {
+    route(name).is_ok_and(|(socket, name)| has_session_at(&socket, &name))
+}
+
+fn has_session_at(socket: &Path, name: &str) -> bool {
     let Ok(target) = session(name) else {
         return false;
     };
     matches!(
-        ask(Request::HasSession(HasSessionRequest { target })),
+        ask_at(socket, Request::HasSession(HasSessionRequest { target })),
         Ok(Response::HasSession(found)) if found.exists
     )
 }
@@ -468,7 +649,7 @@ pub fn new_session(
         (OptionScopeSelector::SessionGlobal, "prefix", "None"),
         (OptionScopeSelector::SessionGlobal, "prefix2", "None"),
     ] {
-        let _ = set_option(scope, name, value);
+        let _ = set_option(&socket()?, scope, name, value);
     }
     let request = NewSessionExtRequest {
         session_name: Some(session(name)?),
@@ -500,23 +681,31 @@ pub fn new_session(
 
 /// End a session, and the agent in it.
 pub fn kill_session(name: &str) -> Result<(), String> {
-    ask(Request::KillSession(KillSessionRequest {
-        target: session(name)?,
+    let (socket, name) = route(name)?;
+    let request = KillSessionRequest {
+        target: session(&name)?,
         kill_all_except_target: false,
         clear_alerts: false,
         kill_group: false,
-    }))
-    .map(drop)
+    };
+    ask_at(&socket, Request::KillSession(request)).map(drop)
 }
 
 /// Set a session option — one of the `@cctop_*` records, usually.
 pub fn set_session_option(name: &str, option: &str, value: &str) -> Result<(), String> {
-    set_option(OptionScopeSelector::Session(session(name)?), option, value)
+    let (socket, name) = route(name)?;
+    let scope = OptionScopeSelector::Session(session(&name)?);
+    set_option(&socket, scope, option, value)
 }
 
 /// Set `option` at `scope`, replacing whatever it held.
-fn set_option(scope: OptionScopeSelector, option: &str, value: &str) -> Result<(), String> {
-    ask(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+fn set_option(
+    socket: &Path,
+    scope: OptionScopeSelector,
+    option: &str,
+    value: &str,
+) -> Result<(), String> {
+    let request = SetOptionByNameRequest {
         scope,
         name: option.to_string(),
         value: Some(value.to_string()),
@@ -526,14 +715,16 @@ fn set_option(scope: OptionScopeSelector, option: &str, value: &str) -> Result<(
         unset_pane_overrides: false,
         format: false,
         format_target: None,
-    })))
-    .map(drop)
+    };
+    ask_at(socket, Request::SetOptionByName(Box::new(request))).map(drop)
 }
 
 /// The panes of one session, rendered through `format`, one line each.
 pub fn list_panes(name: &str, format: &str) -> Option<String> {
-    let mut connection = connect()?;
-    panes_of(&mut connection, session(name).ok()?, format)
+    let (mut connection, target) = connect_to(name)?;
+    // Answered under the name it was asked by, which callers look for.
+    let format = format.replace("#{session_name}", name);
+    panes_of(&mut connection, target, &format)
 }
 
 fn panes_of(
@@ -558,11 +749,24 @@ fn panes_of(
 /// The protocol lists panes per session, so this is one listing of sessions and
 /// one of panes for each, over a single connection. A session that ends between
 /// the two is skipped rather than failing the lot.
+///
+/// The sessions of [`others`] come after this process's own, one whose name is
+/// taken here under the name [`split_daemon`] describes.
+///
+/// ponytail: only the session's name is told apart, not the names its options
+/// hold, so a split of another daemon's whose leading session's name is taken
+/// here is drawn beside the tab of that name.
 pub fn list_all_panes(format: &str) -> Option<String> {
-    let Ok(socket) = socket() else {
-        return None;
-    };
-    list_all_panes_at(&socket, format)
+    let own = list_named(&socket().ok()?, format, str::to_string);
+    let others = others();
+    if others.is_empty() {
+        return own.map(|(_, listing)| listing);
+    }
+    let (names, mut out) = own.unwrap_or_default();
+    for daemon in others {
+        out.push_str(&daemon.panes(format, &names).unwrap_or_default());
+    }
+    Some(out)
 }
 
 /// [`list_all_panes`], against a socket already resolved.
@@ -571,6 +775,16 @@ pub fn list_all_panes(format: &str) -> Option<String> {
 /// own reaches the same daemon: the path is computed once, on the thread
 /// that knows where it is, and the work happens wherever it happens to run.
 pub fn list_all_panes_at(socket: &Path, format: &str) -> Option<String> {
+    list_named(socket, format, str::to_string).map(|(_, listing)| listing)
+}
+
+/// The sessions on `socket`, and [`list_all_panes_at`] with each called what
+/// `called` makes of its name.
+fn list_named(
+    socket: &Path,
+    format: &str,
+    called: impl Fn(&str) -> String,
+) -> Option<(Vec<String>, String)> {
     let mut connection = connect_at(socket)?;
     let sessions = exchange(
         &mut connection,
@@ -583,13 +797,15 @@ pub fn list_all_panes_at(socket: &Path, format: &str) -> Option<String> {
     )
     .ok()?;
     let mut out = String::new();
-    for name in printed(&sessions).lines() {
+    let names: Vec<String> = printed(&sessions).lines().map(str::to_string).collect();
+    for name in &names {
         let Ok(target) = session(name) else { continue };
-        if let Some(panes) = panes_of(&mut connection, target, format) {
+        let format = format.replace("#{session_name}", &called(name));
+        if let Some(panes) = panes_of(&mut connection, target, &format) {
             out.push_str(&panes);
         }
     }
-    Some(out)
+    Some((names, out))
 }
 
 /// A session's first pane: the one cctop started its agent in.
@@ -612,7 +828,8 @@ pub fn pane_target(text: &str) -> Option<PaneTarget> {
 
 /// `display-message -p` against a session's first pane.
 pub fn display(name: &str, format: &str) -> Option<String> {
-    display_at(&socket().ok()?, name, format)
+    let (socket, name) = route(name).ok()?;
+    display_at(&socket, &name, format)
 }
 
 /// [`display`], against a socket already resolved.
@@ -658,14 +875,15 @@ pub fn client_view(name: &str, pid: u32) -> Option<(u64, (u16, u16))> {
 
 /// The clients attached to a session, rendered through `format`.
 pub fn list_clients(name: &str, format: &str) -> Option<String> {
-    let response = ask(Request::ListClients(Box::new(ListClientsRequest {
+    let (mut connection, target) = connect_to(name)?;
+    let request = Request::ListClients(Box::new(ListClientsRequest {
         format: Some(format.to_string()),
         filter: None,
         sort_order: None,
         reversed: false,
-        target_session: Some(session(name).ok()?),
-    })))
-    .ok()?;
+        target_session: Some(target),
+    }));
+    let response = exchange(&mut connection, &request).ok()?;
     Some(printed(&response))
 }
 
@@ -713,10 +931,7 @@ pub enum Scroll {
 
 /// Apply one [`Scroll`] to a session's first pane.
 pub fn scroll(name: &str, how: Scroll) -> bool {
-    let Ok(socket) = socket() else {
-        return false;
-    };
-    scroll_at(&socket, name, how)
+    route(name).is_ok_and(|(socket, name)| scroll_at(&socket, &name, how))
 }
 
 /// [`scroll`], against a socket already resolved.
@@ -759,10 +974,18 @@ pub fn scroll_at(socket: &Path, name: &str, how: Scroll) -> bool {
     exchange(&mut connection, &request).is_ok()
 }
 
+/// The daemon holding `pane`'s session, and the pane as it is known there.
+fn route_pane(pane: &PaneTarget) -> Result<(PathBuf, PaneTarget), String> {
+    let (socket, name) = route(pane.session_name().as_str())?;
+    let pane = PaneTarget::with_window(session(&name)?, pane.window_index(), pane.pane_index());
+    Ok((socket, pane))
+}
+
 /// Type into a pane: `text` literally when `literal`, else as one named key.
 pub fn send_keys(pane: &PaneTarget, key: &str, literal: bool) -> Result<(), String> {
-    ask(Request::SendKeysExt(SendKeysExtRequest {
-        target: Some(pane.clone()),
+    let (socket, pane) = route_pane(pane)?;
+    let request = Request::SendKeysExt(SendKeysExtRequest {
+        target: Some(pane),
         keys: vec![key.to_string()],
         expand_formats: false,
         hex: false,
@@ -772,8 +995,8 @@ pub fn send_keys(pane: &PaneTarget, key: &str, literal: bool) -> Result<(), Stri
         forward_mouse_event: false,
         reset_terminal: false,
         repeat_count: None,
-    }))
-    .map(drop)
+    });
+    ask_at(&socket, request).map(drop)
 }
 
 /// `capture-pane -p`: the visible screen of a pane, `-e` when `escapes` (the
@@ -790,8 +1013,9 @@ pub fn capture_from(
     escapes: bool,
     join: bool,
 ) -> Option<Vec<u8>> {
-    let response = ask(Request::CapturePane(Box::new(CapturePaneRequest {
-        target: pane.clone(),
+    let (socket, target) = route_pane(pane).ok()?;
+    let request = Request::CapturePane(Box::new(CapturePaneRequest {
+        target,
         start,
         end: None,
         print: true,
@@ -810,8 +1034,8 @@ pub fn capture_from(
         quiet: false,
         start_is_absolute: false,
         end_is_absolute: false,
-    })))
-    .ok()?;
+    }));
+    let response = ask_at(&socket, request).ok()?;
     match response {
         Response::CapturePane(capture) => Some(capture.output?.stdout),
         _ => None,
@@ -876,7 +1100,21 @@ pub fn attach_argv(name: &str, create: Option<(&[String], Option<&Path>)>) -> Ve
         // what a pane whose client cannot run reports.
         return vec!["/nonexistent/cctop-mux-in-a-test-binary".to_string()];
     }
-    attach_argv_of(own_exe().to_string_lossy().into_owned(), name, create)
+    attach_argv_of(
+        own_exe().to_string_lossy().into_owned(),
+        &pinned(name),
+        create,
+    )
+}
+
+/// `name` as another process must be told it while two daemons run: the client
+/// decides for itself which of them is its own, and may decide otherwise.
+fn pinned(name: &str) -> String {
+    let holder = || Daemon::at(route(name).ok()?.0);
+    match split_daemon(name).1.is_none() && !others().is_empty() {
+        true => holder().map_or(name.to_string(), |d| format!("{name}@{}", d.pid)),
+        false => name.to_string(),
+    }
 }
 
 fn attach_argv_of(
@@ -1002,11 +1240,15 @@ fn attach(args: &[String]) -> Result<(), String> {
         // as `rmux::start_detached` makes: without them this agent alone came
         // up without cctop's MCP server and Claude's fullscreen interface.
         let env = crate::rmux::launch_env(argv);
-        new_session(name, cwd.as_deref(), env, &crate::rmux::launch_argv(argv))?;
+        new_session(
+            split_daemon(name).0,
+            cwd.as_deref(),
+            env,
+            &crate::rmux::launch_argv(argv),
+        )?;
     }
-    let mut connection = connect().ok_or("cctop's rmux daemon is not running")?;
+    let (mut connection, target) = connect_to(name).ok_or("cctop's rmux daemon is not running")?;
     take_menus_off(&mut connection);
-    let target = session(name)?;
     let geometry = connection
         .supports_capability(rmux_proto::CAPABILITY_ATTACH_RESIZE_GEOMETRY)
         .map_err(|e| e.to_string())?;
@@ -1429,7 +1671,14 @@ mod tests {
         assert_eq!(asks().as_deref(), Some(EXTENDED_KEYS));
 
         // What a daemon started before the option was cctop's holds.
-        set_option(OptionScopeSelector::ServerGlobal, "extended-keys", "off").expect("option set");
+        let socket = socket().unwrap();
+        set_option(
+            &socket,
+            OptionScopeSelector::ServerGlobal,
+            "extended-keys",
+            "off",
+        )
+        .expect("option set");
         assert_eq!(asks().as_deref(), Some("off"));
         new_session("cctop-l", None, Vec::new(), &sleeper()).expect("session made");
         assert_eq!(
