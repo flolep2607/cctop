@@ -123,7 +123,7 @@ export const TurnView = memo(function TurnView({
           <button
             type="button"
             onClick={() => onLink(turn.seq)}
-            className="hover:text-primary ml-auto opacity-0 transition-opacity group-hover:opacity-70 focus-visible:opacity-100"
+            className="hover:text-primary ml-auto opacity-0 transition-opacity group-hover:opacity-70 focus-visible:opacity-100 pointer-coarse:-m-[15px] pointer-coarse:ml-auto pointer-coarse:p-[15px] pointer-coarse:opacity-70"
             title="Copy a link to this turn"
             aria-label="Copy a link to this turn"
           >
