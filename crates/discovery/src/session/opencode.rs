@@ -33,8 +33,9 @@ pub fn list() -> Vec<Discovered> {
 /// frozen. Reading the old tables there would show only the sessions that
 /// predate the migration and none written since — the bug this detection fixes.
 /// The two layouts also differ in shape: a 2.x message carries its parts inline
-/// under `data.content[]` rather than in a `part` table, and nests the model
-/// under `data.model`.
+/// under `data.content[]` or, since 2.4, in `session_part` rows (see
+/// [`message_items`]) rather than in a `part` table, and nests the model under
+/// `data.model`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Schema {
     V1,
@@ -106,9 +107,14 @@ const LAST_ENTRY: &str = "(SELECT max(x) FROM (SELECT max(m.time_updated, coales
      FROM message m WHERE m.session_id = session.id \
      ORDER BY m.time_created DESC, m.id DESC LIMIT 3))";
 
-/// [`LAST_ENTRY`] for OpenCode 2, where a message's parts are inline and the
-/// `session_message` row's own `time_updated` is the newest stamp there is.
-const LAST_ENTRY_V2: &str = "(SELECT max(time_updated) FROM (SELECT time_updated \
+/// [`LAST_ENTRY`] for OpenCode 2, whose parts moved to `session_part` in 2.4.
+const LAST_ENTRY_V2: &str = "(SELECT max(x) FROM (SELECT max(m.time_updated, coalesce(\
+     (SELECT max(p.time_updated) FROM session_part p WHERE p.message_id = m.id), 0)) AS x \
+     FROM session_message m WHERE m.session_id = session_v2.id ORDER BY m.seq DESC LIMIT 3))";
+
+/// [`LAST_ENTRY_V2`] for a 2.x database from before `session_part`, where the
+/// parts are inline and the message row's own stamp is the newest there is.
+const LAST_ENTRY_V2_INLINE: &str = "(SELECT max(time_updated) FROM (SELECT time_updated \
      FROM session_message WHERE session_id = session_v2.id ORDER BY seq DESC LIMIT 3))";
 
 /// The top-level sessions in one OpenCode database.
@@ -116,9 +122,9 @@ pub fn sessions_in(db: &Connection, path: &Path) -> Vec<Discovered> {
     let mut sessions = Vec::new();
     let schema = schema(db);
     let table = session_table(schema);
-    let last_entry = match schema {
-        Schema::V1 => LAST_ENTRY,
-        Schema::V2 => LAST_ENTRY_V2,
+    let last_entries: &[&str] = match schema {
+        Schema::V1 => &[LAST_ENTRY, "NULL"],
+        Schema::V2 => &[LAST_ENTRY_V2, LAST_ENTRY_V2_INLINE, "NULL"],
     };
     // A subagent is a session of its own, with `parent_id` naming the one that
     // spawned it; listed, each stands alone as a conversation. They are hidden
@@ -129,13 +135,11 @@ pub fn sessions_in(db: &Connection, path: &Path) -> Vec<Discovered> {
     // A database without the columns the last entry is read from falls back
     // the same way, to the row's own stamp.
     const COLUMNS: &str = "SELECT id, directory, title, model, time_created, time_updated";
-    let candidates = [
-        format!("{COLUMNS}, {last_entry} FROM {table} WHERE parent_id IS NULL"),
-        format!("{COLUMNS}, {last_entry} FROM {table}"),
-        format!("{COLUMNS}, NULL FROM {table} WHERE parent_id IS NULL"),
-        format!("{COLUMNS}, NULL FROM {table}"),
-    ];
-    let Some(mut stmt) = candidates.iter().find_map(|sql| db.prepare(sql).ok()) else {
+    let mut candidates = last_entries.iter().flat_map(|last_entry| {
+        [" WHERE parent_id IS NULL", ""]
+            .map(|filter| format!("{COLUMNS}, {last_entry} FROM {table}{filter}"))
+    });
+    let Some(mut stmt) = candidates.find_map(|sql| db.prepare(&sql).ok()) else {
         return sessions;
     };
     // 2.x lets `title` be NULL; read it as optional so a row without one is
@@ -173,18 +177,39 @@ pub fn sessions_in(db: &Connection, path: &Path) -> Vec<Discovered> {
     sessions
 }
 
-/// The `content[]` array of a 2.x message's `data`, or empty.
-pub fn content_items(raw: &str) -> Vec<Value> {
-    serde_json::from_str::<Value>(raw)
+/// The text, reasoning and tool items of a 2.x message, in order.
+///
+/// Up to 2.3 they are inline in the message's `data.content[]`; since 2.4 that
+/// array is written empty and each item is a `session_part` row of the same
+/// shape. An upgrade leaves the old messages inline, so one session can hold
+/// both and the question is asked per message. A database from before the table
+/// fails the prepare, which reads as no items.
+pub fn message_items(db: &Connection, message_id: &str, raw: &str) -> Vec<Value> {
+    let inline = serde_json::from_str::<Value>(raw)
         .ok()
-        .and_then(|v| v.get("content").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
+        .and_then(|mut v| match v.get_mut("content").map(Value::take) {
+            Some(Value::Array(items)) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if !inline.is_empty() {
+        return inline;
+    }
+    let Ok(mut stmt) =
+        db.prepare_cached("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![message_id], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .collect()
 }
 
 pub fn activity_state(db: &Connection, session_id: &str) -> ActivityState {
     let schema = schema(db);
-    // 1.x needs the message id to find the message's `part` rows; 2.x carries
-    // the parts inline, so the row's own `data` is enough.
     let newest = match schema {
         Schema::V1 => db.query_row(
             "SELECT json_extract(data, '$.role'), id, data FROM message \
@@ -199,7 +224,7 @@ pub fn activity_state(db: &Connection, session_id: &str) -> ActivityState {
             },
         ),
         Schema::V2 => db.query_row(
-            "SELECT type, '', data FROM session_message \
+            "SELECT type, id, data FROM session_message \
              WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
             params![session_id],
             |row| {
@@ -217,7 +242,9 @@ pub fn activity_state(db: &Connection, session_id: &str) -> ActivityState {
     let Some((role, message_id, raw)) = newest else {
         return ActivityState::Working;
     };
-    if role != "assistant" {
+    // 2.x closes a turn with an `idle` row, which is where a failed one keeps
+    // its error, in the shape the assistant row has it.
+    if role != "assistant" && !(schema == Schema::V2 && role == "idle") {
         return ActivityState::Working;
     }
     let Some(message) = opencode_line::parse::<opencode_line::Message>(&raw) else {
@@ -225,7 +252,7 @@ pub fn activity_state(db: &Connection, session_id: &str) -> ActivityState {
     };
     let waiting = match schema {
         Schema::V1 => has_input_request(db, &message_id),
-        Schema::V2 => content_items(&raw).iter().any(|item| {
+        Schema::V2 => message_items(db, &message_id, &raw).iter().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("tool")
                 && item
                     .get("name")

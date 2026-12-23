@@ -177,6 +177,11 @@ pub fn tool_detail(name: &str, input: &Value) -> (String, Option<String>) {
             let full = (full_differs(&short, cmd)).then(|| cmd.to_string());
             return (short, full);
         }
+        // OpenCode 2's name for its `bash`. Only with a command line: Codex has
+        // a `shell` too, whose command is an argv.
+        "shell" if !str_field(input, "command").is_empty() => {
+            return tool_detail("bash", input);
+        }
         "Agent" | "agent" => {
             let p = str_field(input, "prompt");
             let short = flatten(p, 200);
