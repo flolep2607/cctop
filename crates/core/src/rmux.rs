@@ -1191,13 +1191,8 @@ pub fn scroll_key(name: &str, code: crossterm::event::KeyCode) -> bool {
     // slow rather than wedged costs a quarter of a second and not fifteen.
     // The key goes to the agent when the answer does not come: scrolling the
     // agent's own history is what the key would have done anyway.
-    let Ok((socket, name)) = crate::mux::route(name) else {
-        return false;
-    };
-    crate::mux::within(crate::mux::ANSWER_DEADLINE, move || {
-        scroll_key_now(&socket, &name, code)
-    })
-    .unwrap_or(false)
+    crate::mux::routed_within(name, move |socket, name| scroll_key_now(socket, name, code))
+        .unwrap_or(false)
 }
 
 /// [`scroll_key`], without the deadline: the answer asked for in full.
@@ -1653,11 +1648,8 @@ pub fn mouse_wanted(name: &str) -> bool {
     // fifteen to read — a right-click on a wedged daemon would freeze the
     // screen that long. A daemon that has not answered by then is treated as
     // one that does not want the mouse.
-    let Ok((socket, name)) = crate::mux::route(name) else {
-        return false;
-    };
-    crate::mux::within(crate::mux::ANSWER_DEADLINE, move || {
-        let listing = crate::mux::list_all_panes_at(&socket, FORMAT).unwrap_or_default();
+    crate::mux::routed_within(name, |socket, name| {
+        let listing = crate::mux::list_all_panes_at(socket, FORMAT).unwrap_or_default();
         let want = format!("{name} 1");
         listing.lines().any(|line| line == want)
     })
@@ -1806,6 +1798,8 @@ pub fn holding(pid: u32) -> Option<String> {
         listing.lines().find_map(|line| {
             let (pane, name) = line.split_once(' ')?;
             let pane: u32 = pane.parse().ok()?;
+            // `panes` names the daemon already where the name is also ours.
+            let name = crate::mux::split_daemon(name).0;
             (pane == pid || above.contains(&pane)).then(|| format!("{name}@{}", daemon.pid))
         })
     })

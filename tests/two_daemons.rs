@@ -6,7 +6,7 @@
 //! that writes down every line it is typed. Both daemons hold a `cctop-claude`,
 //! as two that knew nothing of each other do.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -35,7 +35,7 @@ impl World {
         // Short: a socket path has to fit in 107 bytes.
         let dir = std::env::temp_dir().join(format!("c2{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for sub in ["home/.cache", "run", "bin", "work"] {
+        for sub in ["home/.cache", "run", "far", "bin", "work"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         // The process is called `claude`, which is how a row is found for it.
@@ -181,18 +181,88 @@ fn a_new_agent_joins_the_daemon_already_running() {
     assert!(!w.dir.join("run/cctop/mux").exists());
 }
 
+/// Nor does a cctop that outlives the daemon it joined.
+#[test]
+fn a_long_lived_cctop_follows_to_the_daemon_running_now() {
+    let mut w = World::new("l");
+    std::fs::create_dir_all(w.dir.join("home/.config/cctop")).unwrap();
+    std::fs::write(
+        w.dir.join("home/.config/cctop/config.toml"),
+        "[settings]\nmcp_drive = true\n",
+    )
+    .unwrap();
+    let mut long_lived = w
+        .command(From::Service, env!("CARGO_BIN_EXE_cctop"))
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut asked = long_lived.stdin.take().unwrap();
+    let mut answers = BufReader::new(long_lived.stdout.take().unwrap()).lines();
+    // The stand-in refuses the flags it is given, and its tab is kept to say so.
+    let mut spawn = || {
+        writeln!(
+            asked,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"spawn_agent","arguments":{{"harness":"claude","dir":"{}","prompt":"hi"}}}}}}"#,
+            w.dir.join("work").display()
+        )
+        .unwrap();
+        answers.next().unwrap().unwrap()
+    };
+
+    let said = spawn();
+    let holds = |runtime| w.cctop(From::Alone(runtime), &["mux", "ls"]);
+    assert!(holds("home/.cache").contains("cctop-claude"), "{said}");
+    let cache = From::Alone("home/.cache");
+    let socket = w.cctop(cache, &["mux", "socket"]);
+    w.cctop(cache, &["mux", "kill-session", "-t", "cctop-claude"]);
+    let gone = || std::os::unix::net::UnixStream::connect(socket.trim()).is_err();
+    assert!(waits_for(gone), "the first daemon stayed");
+
+    let start = w.dir.join("start.sh");
+    let login = w
+        .command(From::Login, "script")
+        .args(["-qfc"])
+        .arg(format!(
+            "{} mux attach --create cctop-other -- sh {} other",
+            env!("CARGO_BIN_EXE_cctop"),
+            start.display()
+        ))
+        .arg(w.screen(0))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(waits_for(|| holds("run").contains("cctop-other")));
+
+    let said = spawn();
+    let (run, cache) = (holds("run"), holds("home/.cache"));
+    drop(asked);
+    let _ = long_lived.wait();
+    w.cctop(From::Login, &["mux", "kill-session", "-t", "cctop-claude"]);
+    w.terminals.push(login);
+    assert!(run.contains("cctop-claude"), "{said}{run}");
+    assert!(!cache.contains("cctop-claude"), "{cache}");
+}
+
 #[test]
 fn an_agent_is_opened_wherever_its_cctop_keeps_its_sockets() {
     let mut w = World::new("d");
     let create = "mux attach --create cctop-claude --";
     let cached = w.agent(From::Alone("home/.cache"), create, "cached");
     let login = w.agent(From::Alone("run"), create, "login");
+    // In neither usual place, and under the name both others also have.
+    let far = w.agent(From::Alone("far"), create, "far");
     let own_pty = w.agent(From::Login, "run", "pty");
 
     // By the row's id alone, as a sibling asks, from either side.
     for from in [From::Service, From::Login] {
         w.opens(from, &format!("claude _pid_{login}"), "login");
         w.opens(from, &format!("claude _pid_{cached}"), "cached");
+        w.opens(from, &format!("claude _pid_{far}"), "far");
         w.opens(from, &format!("claude _pid_{own_pty}"), "pty");
     }
     // And by the pid a serve hands on, before any scan.

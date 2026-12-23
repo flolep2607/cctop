@@ -60,6 +60,7 @@ pub(crate) fn dir_in(runtime: &Path) -> PathBuf {
 /// running: the login's if both are, as the place an older cctop looks. Settled
 /// by the first daemon found, since one coming or going later must not change
 /// what this process's names mean; until there is one, no name means anything.
+/// Only a launch, once that daemon has gone, settles on another: see [`resettle`].
 pub fn socket() -> Result<PathBuf, String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(socket) = TEST_SOCKET.with(|socket| socket.borrow().clone()) {
@@ -69,22 +70,60 @@ pub fn socket() -> Result<PathBuf, String> {
     if crate::under_test() {
         return checked(own);
     }
-    static JOINED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    let usual = usual();
-    if JOINED.get().is_none()
-        && usual.contains(&own)
-        && let Some(daemon) = usual.into_iter().find_map(Daemon::at)
-    {
-        let _ = JOINED.set(daemon.socket);
+    let mut joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+    if joined.is_none() {
+        let usual = usual();
+        if usual.contains(&own) {
+            *joined = usual.into_iter().find_map(Daemon::at).map(|d| d.socket);
+        }
     }
     // Unless a logout has taken the directory since.
-    match JOINED
-        .get()
+    match joined
+        .as_ref()
         .filter(|s| s.parent().is_some_and(Path::exists))
     {
         Some(joined) => checked(joined.clone()),
         None => checked(own),
     }
+}
+
+/// The daemon [`socket`] settled on.
+static JOINED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Settle on the user's other daemon when the one settled on has gone, so that
+/// a long-lived cctop does not start a second beside it.
+fn resettle() {
+    if let Ok(own) = socket()
+        && let Some(daemon) = successor(&own, others())
+    {
+        *JOINED.lock().unwrap_or_else(|e| e.into_inner()) = Some(daemon.socket);
+    }
+}
+
+/// Which of `others` a launch goes to instead of `own`: none while `own` may
+/// still be there, however slow to answer.
+///
+/// ponytail: nor one holding a session under a name of [`OURS`]. A tab whose
+/// agent ended still goes by that name, and closing it would kill the other's.
+/// The launch then starts a second daemon, which is searched like any; telling
+/// them apart would take tabs that know their daemon and not only their name.
+fn successor(own: &Path, others: Vec<Daemon>) -> Option<Daemon> {
+    if others.is_empty()
+        || !matches!(
+            rmux_client::connect_or_absent(own),
+            Ok(rmux_client::ConnectResult::Absent)
+        )
+    {
+        return None;
+    }
+    others.into_iter().find(|daemon| {
+        let socket = daemon.socket.clone();
+        within(OTHER_DEADLINE, move || {
+            list_named(&socket, "", str::to_string)
+        })
+        .flatten()
+        .is_some_and(|(names, _)| !names.iter().any(|name| was_ours(name)))
+    })
 }
 
 /// Where a daemon of this user's may be, whichever cctop started it: under the
@@ -241,24 +280,53 @@ pub(crate) fn split_daemon(name: &str) -> (&str, Option<u32>) {
 /// The socket of the daemon holding `name`, and what it calls it there: this
 /// process's own daemon unless only another has it.
 pub(crate) fn route(name: &str) -> Result<(PathBuf, String), String> {
-    let own = socket()?;
+    route_from(socket()?, others(), name)
+}
+
+/// `work` on the daemon holding `name`, given its socket and what it calls it
+/// there: finding which it is and the work together take [`ANSWER_DEADLINE`]
+/// at most, for a caller on the draw loop.
+pub(crate) fn routed_within<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce(&Path, &str) -> T + Send + 'static,
+) -> Option<T> {
+    // Where the daemons are is asked here, since a test's belong to its thread.
+    // Neither waits for a daemon to answer.
+    let (own, others, name) = (socket().ok()?, others(), name.to_string());
+    within(ANSWER_DEADLINE, move || {
+        let (socket, name) = route_from(own, others, &name).ok()?;
+        Some(work(&socket, &name))
+    })?
+}
+
+/// [`route`], among daemons already found.
+fn route_from(own: PathBuf, others: Vec<Daemon>, name: &str) -> Result<(PathBuf, String), String> {
     if let (bare, Some(pid)) = split_daemon(name) {
         let daemon = daemon_at_pid(pid).ok_or("the cctop daemon holding it is gone")?;
         return Ok((daemon.socket, bare.to_string()));
     }
-    let others = others();
-    if !others.is_empty() && !was_ours(name) && has_session_at(&own, name) {
-        remember(name);
-    }
-    let socket = match others.is_empty() || was_ours(name) {
+    let holds = |socket: &Path| {
+        let (socket, name) = (socket.to_path_buf(), name.to_string());
+        within(OTHER_DEADLINE, move || has_session_at(&socket, &name))
+    };
+    let ours = others.is_empty()
+        || was_ours(name)
+        || match holds(&own) {
+            Some(true) => {
+                remember(name);
+                true
+            }
+            Some(false) => false,
+            // It did not say, and another's of the same name may be some other
+            // agent.
+            None => true,
+        };
+    let socket = match ours {
         true => own,
         false => others
             .into_iter()
             .map(|daemon| daemon.socket)
-            .find(|socket| {
-                let (socket, name) = (socket.clone(), name.to_string());
-                within(OTHER_DEADLINE, move || has_session_at(&socket, &name)) == Some(true)
-            })
+            .find(|socket| holds(socket) == Some(true))
             .unwrap_or(own),
     };
     Ok((socket, name.to_string()))
@@ -500,6 +568,7 @@ fn foreign(var: &std::ffi::OsStr) -> bool {
 /// zombie until cctop exits: a process-table entry for each daemon that ended
 /// while this cctop ran, and nothing else.
 pub fn start() -> Result<(), String> {
+    resettle();
     let socket = socket()?;
     #[cfg(any(test, feature = "test-support"))]
     if TEST_SOCKET.with(|s| s.borrow().is_some()) {
@@ -1719,6 +1788,47 @@ mod tests {
         // A name only the other has is found there by itself.
         assert!(has_session("cctop-lone"));
         TEST_OTHER.with(|o| *o.borrow_mut() = None);
+    }
+
+    /// Neither a key nor a click waits for daemons that do not answer, and a
+    /// name our own could not be asked about is not taken for the other's.
+    #[test]
+    fn a_name_is_looked_for_within_the_draw_loops_deadline() {
+        let sleeper = ["sleep".to_string(), "30".to_string()];
+        let theirs = TestDaemon::new("mux-slow-theirs");
+        new_session("cctop-slow", None, Vec::new(), &sleeper).expect("theirs made");
+        OURS.lock().unwrap().remove("cctop-slow");
+        let other = Daemon {
+            pid: 4242,
+            socket: theirs.socket().to_path_buf(),
+        };
+        let ours = SilentDaemon::new("mux-slow-ours");
+        TEST_OTHER.with(|o| *o.borrow_mut() = Some(other));
+        let started = std::time::Instant::now();
+        let page_up = crossterm::event::KeyCode::PageUp;
+        assert!(!crate::rmux::scroll_key("cctop-slow", page_up));
+        assert!(!crate::rmux::mouse_wanted("cctop-slow"));
+        let took = started.elapsed();
+        let routed = route("cctop-slow").map(|(socket, _)| socket);
+        TEST_OTHER.with(|o| *o.borrow_mut() = None);
+        assert!(took < Duration::from_millis(1500), "waited {took:?}");
+        assert_eq!(routed.as_deref(), Ok(ours.socket()));
+    }
+
+    #[test]
+    fn a_launch_moves_only_from_a_daemon_gone_to_one_with_no_name_of_ours() {
+        let sleeper = ["sleep".to_string(), "30".to_string()];
+        let theirs = TestDaemon::new("mux-successor");
+        new_session("cctop-moved", None, Vec::new(), &sleeper).expect("theirs made");
+        let other = Daemon {
+            pid: 4242,
+            socket: theirs.socket().to_path_buf(),
+        };
+        let gone = Path::new("/nonexistent/s");
+        assert_eq!(successor(gone, vec![other.clone()]), None, "a name of ours");
+        OURS.lock().unwrap().remove("cctop-moved");
+        assert_eq!(successor(theirs.socket(), vec![other.clone()]), None);
+        assert_eq!(successor(gone, vec![other.clone()]), Some(other));
     }
 
     /// After `--update` a running cctop's path reads `… (deleted)`; what
