@@ -42,9 +42,11 @@
 //!   Beside it a second token is minted — the read-only link. It opens every
 //!   page and every GET, and `/api/act/*` answers it 403: read-only is a
 //!   property of the credential, not a claim a request can make about itself.
-//!   `--token-file` keeps both across restarts; see [`tokens`]. The one path
-//!   outside the gate is `GET /metrics`, which carries aggregates and no
-//!   transcript — see [`metrics`] for why a scrape needs no secret.
+//!   `--token-file` keeps both across restarts; see [`tokens`]. Outside the
+//!   gate are `GET /metrics`, which carries aggregates and no transcript — see
+//!   [`metrics`] for why a scrape needs no secret — and the home-screen icons,
+//!   `/icon-192.png` and `/icon-512.png`: fixed images that say nothing about
+//!   this machine beyond that it runs cctop.
 //! - **Nothing destructive.** No route stops an agent, kills a process or
 //!   deletes a transcript. Those stay in the terminal, where the confirmation
 //!   prompt is.
@@ -244,8 +246,11 @@ static SERVICE_WORKER: std::sync::LazyLock<http::Packed> =
 ///
 /// `start_url` carries the token the manifest was asked for with, because an
 /// app on a phone's home screen opens in a cookie jar of its own and would
-/// meet the gate with nothing. It tells the browser nothing new: the request
-/// presented that token. An Access login presents none and gets a bare `/`.
+/// meet the gate with nothing. The browser already holds that token, but an
+/// install can take it further: Chrome on Android has Google's servers build
+/// the app from these fields, `start_url` included. `docs/serve.md` tells the
+/// owner so, and how to avoid it. An Access login presents no token and gets a
+/// bare `/`.
 /// `id` is fixed so a new token is the same app, not a second one.
 ///
 /// Its own route rather than a data: URL in a `<link>` because manifest fetches
@@ -1435,7 +1440,7 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
     }
 
     // Before the route, so a wrong token cannot be used to find out which
-    // routes exist. Every path is behind it, including the ones that only
+    // routes exist. Every other path is behind it, including the ones that only
     // return HTML. Either minted token opens the door; which one it was
     // decides what lies behind it. The cookie is the same credential on its
     // second visit: `?t=` gets a page in once, the page's `Set-Cookie` is what
