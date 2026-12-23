@@ -23,6 +23,10 @@ import { BulkBar } from "./bulk-bar";
 import { searchTranscripts, useTranscriptSearch } from "./use-transcript-search";
 import { useWantingNotifications } from "./use-wanting-notifications";
 
+// How many rows are drawn at once, one chunk more per click: drawing eight
+// hundred is seconds on a phone, on load and again at every filter change.
+const CHUNK = 100;
+
 type Sort = "recent" | "cost" | "tokens" | "context";
 // Every order is descending: each is a "which is the most" question.
 const share = (s: Session) => (s.context?.max ? s.context.used / s.context.max : -1);
@@ -64,6 +68,7 @@ export function DashboardPage() {
   const [find, setFind] = useState<Find | null>(null);
   const [pickedRaw, setPicked] = useState<Set<string>>(new Set());
   const [selId, setSelId] = useState<string | null>(null);
+  const [drawn, setDrawn] = useState(CHUNK);
   const { notify, pushing, toggle: toggleNotify } = useWantingNotifications(sessions);
   const filterRef = useRef<HTMLInputElement>(null);
   const [, navigate] = useLocation();
@@ -123,6 +128,12 @@ export function DashboardPage() {
     }
   };
 
+  // After the render, not in the key handler: the row a key moved to may be one
+  // that same key had drawn.
+  useEffect(() => {
+    if (selId) document.querySelector(`[data-id="${CSS.escape(selId)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [selId]);
+
   // --- keys ------------------------------------------------------------------
   const listed = find ? [] : [...wanting, ...rest];
   useEffect(() => {
@@ -139,9 +150,9 @@ export function DashboardPage() {
         e.preventDefault();
         if (!listed.length) return;
         const at = listed.findIndex((s) => s.session_id === selId);
-        const next = at < 0 ? (dir > 0 ? listed[0] : listed[listed.length - 1]) : listed[Math.min(listed.length - 1, Math.max(0, at + dir))];
-        setSelId(next.session_id);
-        document.querySelector(`[data-id="${CSS.escape(next.session_id)}"]`)?.scrollIntoView({ block: "nearest" });
+        const to = at < 0 ? (dir > 0 ? 0 : listed.length - 1) : Math.min(listed.length - 1, Math.max(0, at + dir));
+        setSelId(listed[to].session_id);
+        setDrawn((n) => Math.max(n, to + 1 - wanting.length));
       };
       if (e.key === "j" || e.key === "ArrowDown") move(1);
       else if (e.key === "k" || e.key === "ArrowUp") move(-1);
@@ -271,7 +282,7 @@ export function DashboardPage() {
                   {all.length ? "Nothing matches that filter." : "No sessions yet."}
                 </div>
               ) : (
-                rest.map((s) => (
+                rest.slice(0, drawn).map((s) => (
                   <SessionRow
                     key={s.session_id}
                     s={s}
@@ -285,6 +296,11 @@ export function DashboardPage() {
                     onPin={togglePin}
                   />
                 ))
+              )}
+              {rest.length > drawn && (
+                <button type="button" onClick={() => setDrawn(drawn + CHUNK)} className="text-muted-foreground hover:text-primary w-full border-t px-4 py-2.5 text-left text-xs">
+                  Show {Math.min(CHUNK, rest.length - drawn)} more sessions — {rest.length - drawn} not drawn
+                </button>
               )}
             </section>
           </>

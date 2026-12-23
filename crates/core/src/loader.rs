@@ -253,21 +253,9 @@ impl Loader {
             let verdict = self.corpus.decide(corpus, now);
             crate::trace::fact("corpus", format!("{verdict:?}"));
             if verdict != fingerprint::Verdict::Recompute
-                && let Some(rows) = &self.walked
+                && let Some(sessions) = self.without_walking(plan)
             {
-                let mut sessions = rows.clone();
-                // Processes are re-read even so. A corpus is unchanged by an
-                // agent *exiting* — the transcript it leaves behind is the file
-                // it had already written — and a monitor that went on showing a
-                // dead process as running would be worse than a slow one.
-                self.attach_processes(&mut sessions);
-                // That sweep can append a row for an agent whose transcript does
-                // not exist yet, and a row with no abbreviated label renders as a
-                // blank cell, so the labels are re-derived here as well.
-                self.abbreviate(&mut sessions);
                 on_discovered(&sessions);
-                self.update_rates(&mut sessions);
-                self.walked = Some(sessions.clone());
                 return sessions;
             }
         }
@@ -316,6 +304,26 @@ impl Loader {
         self.walked = Some(sessions.clone());
 
         sessions
+    }
+
+    /// The last walk's rows with the live ones read again.
+    ///
+    /// Processes too: a corpus is unchanged by an agent *exiting* — the
+    /// transcript it leaves behind is the file it had already written — and a
+    /// monitor that went on showing a dead process as running would be worse
+    /// than a slow one. And the live rows' figures, because a walk is deferred
+    /// precisely while they are being written: the rows as last walked are
+    /// older than what the light refreshes since have shown, and serving those
+    /// sent a busy row's cost and tokens backwards until the next refresh.
+    fn without_walking(&mut self, plan: Plan) -> Option<Vec<Session>> {
+        let mut sessions = self.walked.clone()?;
+        self.refresh_live(plan, &mut sessions);
+        // The refresh can append a row for an agent whose transcript does not
+        // exist yet, and a row with no abbreviated label renders as a blank
+        // cell, so the labels are re-derived here as well.
+        self.abbreviate(&mut sessions);
+        self.walked = Some(sessions.clone());
+        Some(sessions)
     }
 
     /// Shorten every row's working directory against the others, so the labels
@@ -1256,6 +1264,23 @@ mod tests {
         stamp_tabs(&mut rows, &[], |_| unreachable!());
         assert!(!rows[0].in_tab && !rows[1].in_tab);
         assert!(rows[4].in_tab, "a remote row keeps its machine's word");
+    }
+
+    /// A walk put off because a transcript is being written still serves that
+    /// session's figures as they are, not as the last walk left them.
+    #[test]
+    fn a_walk_put_off_reads_the_live_rows_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.jsonl");
+        std::fs::write(&path, r#"{"type":"assistant","timestamp":"2026-12-23T08:00:01Z","message":{"id":"m","role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":42}}}"#).unwrap();
+        let mut row = live_as("live", u32::MAX);
+        row.data_file = Some(path);
+        let mut loader = Loader::new();
+        assert!(loader.without_walking(Plan::Retail).is_none());
+        loader.walked = Some(vec![row]);
+        let rows = loader.without_walking(Plan::Retail).unwrap();
+        let row = rows.iter().find(|s| s.session_id == "live").unwrap();
+        assert_eq!(row.output_tokens, 42);
     }
 
     fn session_with_day(day: &str, amount: f64) -> Session {

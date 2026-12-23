@@ -152,17 +152,27 @@ fn turn_ms(bytes: &[u8]) -> Option<i64> {
 /// which is what liveness wants. A transcript with no turn in its tail
 /// answers with its mtime, so a session is never dated earlier than it was
 /// when this read the files alone.
+///
+/// Last written first, and only until a turn is newer than every write still
+/// to come: a file holds no turn from after it was last written. A session
+/// that ran a few hundred subagents is then one tail, not hundreds.
 fn latest_activity(transcript: &Path) -> (String, String) {
-    let files = transcript_files(transcript);
-    let touched = files
-        .iter()
-        .map(|p| paths::file_mtime_ms(p))
-        .max()
-        .unwrap_or(0);
-    let turn = files.iter().filter_map(|p| last_entry_ms(p, turn_ms)).max();
+    let mut files: Vec<_> = transcript_files(transcript)
+        .into_iter()
+        .map(|p| (paths::file_mtime_ms(&p) as i64, p))
+        .collect();
+    files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    let touched = files.first().map_or(0, |(mtime, _)| *mtime);
+    let mut turn = None;
+    for (mtime, path) in &files {
+        if turn.is_some_and(|t| t >= *mtime) {
+            break;
+        }
+        turn = turn.max(last_entry_ms(path, turn_ms));
+    }
     (
-        ms_to_rfc3339(turn.unwrap_or(touched as i64)),
-        ms_to_rfc3339(touched as i64),
+        ms_to_rfc3339(turn.unwrap_or(touched)),
+        ms_to_rfc3339(touched),
     )
 }
 
@@ -413,5 +423,32 @@ mod tests {
         let row = summarize(&path);
         let _ = std::fs::remove_file(&path);
         assert!(row.is_none());
+    }
+
+    /// A subagent's transcript last written before the newest turn already
+    /// found is not opened: this one claims a turn it cannot hold, and the
+    /// row does not repeat it. Hundreds of them were read per session.
+    #[test]
+    fn a_subagent_last_written_before_the_newest_turn_is_not_read() {
+        let path = transcript("claude-old-subagent", 1, true);
+        let subagents = super::super::subagents_dir(&path);
+        std::fs::create_dir_all(&subagents).unwrap();
+        let agent = subagents.join("agent-a.jsonl");
+        std::fs::write(&agent, r#"{"type":"assistant","timestamp":"2027-01-01T00:00:00Z","message":{"role":"assistant","content":[]}}"#).unwrap();
+        let written = |path: &Path, at: &str| {
+            let at = parse_ts(at).unwrap();
+            let file = std::fs::File::options().append(true).open(path).unwrap();
+            file.set_modified(at.into()).unwrap();
+        };
+        written(&path, "2026-12-23T08:00:02Z");
+        written(&agent, "2026-12-23T07:00:00Z");
+        let (last, _) = latest_activity(&path);
+        // Written after the newest turn, it may hold a newer one and is read.
+        written(&agent, "2027-01-01T00:00:00Z");
+        let (later, _) = latest_activity(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.with_extension(""));
+        assert_eq!(parse_ts(&last), parse_ts("2026-12-23T08:00:01Z"));
+        assert_eq!(parse_ts(&later), parse_ts("2027-01-01T00:00:00Z"));
     }
 }

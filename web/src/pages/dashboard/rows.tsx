@@ -52,6 +52,8 @@ export const SessionRow = memo(function SessionRow({
       data-id={s.session_id}
       className={cn(
         "group relative flex items-start gap-3 border-t px-3 py-2.5 transition-colors first:border-t-0 sm:px-4",
+        // Rows out of view are not laid out until they are scrolled to.
+        "[contain-intrinsic-size:auto_58px] [content-visibility:auto]",
         "hover:bg-primary/[0.05]",
         selected && "bg-primary/10 hover:bg-primary/[0.14]",
         picked && "shadow-[inset_3px_0_0_var(--primary)]",
