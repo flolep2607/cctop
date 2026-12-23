@@ -42,9 +42,12 @@ const NAMES: [&str; 2] = ["opencode", "opencode-cli"];
 static API: LazyLock<Api> = LazyLock::new(detect);
 
 /// The API of the installed OpenCode. A test is told 1, whatever this machine
-/// has.
+/// has, unless it set `tests::INSTALLED`.
 pub fn api() -> Api {
     if crate::under_test() {
+        #[cfg(test)]
+        return tests::INSTALLED.get();
+        #[cfg(not(test))]
         return Api::V1;
     }
     *API
@@ -268,6 +271,33 @@ const TABS_OFF: &str = r#"{"tabs":{"mode":"off"}}"#;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The OpenCode [`api`] finds on this test's thread.
+        pub(super) static INSTALLED: std::cell::Cell<Api> = const { std::cell::Cell::new(Api::V1) };
+    }
+
+    /// The flag and the inline config go together: config on the server every
+    /// session shares would hand them all this tab's `CCTOP_TAB`.
+    #[test]
+    fn an_opencode_two_is_configured_only_on_a_server_of_its_own() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let launched = |a: &[&str]| {
+            let argv = argv(a);
+            (
+                crate::rmux::launch_argv_with(&argv, Some("/bin/cctop"), false),
+                mcp_env(&argv, "/bin/cctop", None).is_some(),
+            )
+        };
+        let (tab, run) = (&["opencode"][..], &["opencode", "run", "hi"][..]);
+        assert_eq!(launched(tab), (argv(tab), true));
+        assert_eq!(launched(run), (argv(run), true));
+        INSTALLED.set(Api::V2);
+        let own = argv(&["opencode", "--standalone"]);
+        assert_eq!(launched(tab), (own, true));
+        assert_eq!(launched(run), (argv(run), false));
+        INSTALLED.set(Api::V1);
+    }
 
     /// cctop's server is added beside the person's own inline servers, and
     /// only for OpenCode.
