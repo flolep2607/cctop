@@ -150,18 +150,43 @@ pub fn extract_context(s: &Session) -> Option<ContextUsage> {
     context_in(&config::cursor_global_dbs(), &s.session_id)
 }
 
+/// Run `query` on `db`, reusing this thread's connection while the file is the
+/// one it was opened on.
+///
+/// A walk asks once per chat, and opening is half of each answer on a Windows
+/// drive. [`open`] says why a connection may not outlive a write there, so one
+/// is dropped as soon as the file's size or mtime moves. Per thread because
+/// SQLite is opened without its mutex.
+fn with_db<T>(db: &Path, query: impl FnOnce(&Connection) -> T) -> Option<T> {
+    type Held = (PathBuf, u64, u64, Connection);
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+    }
+    let meta = std::fs::metadata(db).ok()?;
+    let (mtime, len) = (config::mtime_ms_of(&meta), meta.len());
+    HELD.with_borrow_mut(|held| {
+        if !held
+            .as_ref()
+            .is_some_and(|(p, m, l, _)| p == db && (*m, *l) == (mtime, len))
+        {
+            *held = Some((db.to_path_buf(), mtime, len, open(db).ok()?));
+        }
+        held.as_ref().map(|(.., conn)| query(conn))
+    })
+}
+
 fn context_in(dbs: &[PathBuf], id: &str) -> Option<ContextUsage> {
     dbs.iter().find_map(|db| {
-        let (used, max) = open(db)
-            .ok()?
-            .query_row(
+        let (used, max) = with_db(db, |conn| {
+            conn.query_row(
                 "SELECT json_extract(value, '$.promptTokenBreakdown.totalUsedTokens'), \
                  json_extract(value, '$.promptTokenBreakdown.maxTokens') \
                  FROM cursorDiskKV WHERE key = ?1",
                 [format!("composerData:{id}")],
                 |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
             )
-            .ok()?;
+        })?
+        .ok()?;
         Some(ContextUsage {
             used: used?,
             max: max.filter(|m| *m > 0)?,
@@ -783,6 +808,27 @@ mod tests {
         assert!(context_in(dbs, S).is_none());
         assert!(context_in(dbs, T).is_none());
         assert!(context_in(dbs, Q).is_none());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// The connection kept between lookups is not kept past the file: a
+    /// database that was replaced is read again, as an immutable one written
+    /// to has to be.
+    #[test]
+    fn a_kept_connection_is_dropped_when_the_database_moves() {
+        let tmp = temp_path("cursor-kept");
+        let chat = |used: u32| {
+            format!(r#"{{"promptTokenBreakdown":{{"totalUsedTokens":{used},"maxTokens":200000}}}}"#)
+        };
+        let db = fixture_db(&tmp.join("a"), &[], &[(P, Some(&chat(1)))]);
+        let next = fixture_db(&tmp.join("b"), &[], &[(P, Some(&chat(2)))]);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = std::fs::File::options().append(true).open(&next).unwrap();
+        file.set_modified(later).unwrap();
+        let dbs = std::slice::from_ref(&db);
+        assert_eq!(context_in(dbs, P).unwrap().used, 1);
+        std::fs::rename(&next, &db).unwrap();
+        assert_eq!(context_in(dbs, P).unwrap().used, 2);
         let _ = std::fs::remove_dir_all(tmp);
     }
 
