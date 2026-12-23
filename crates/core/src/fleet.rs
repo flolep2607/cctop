@@ -88,13 +88,17 @@ pub enum Snapshot {
 impl Host {
     /// Parse `[user@]host[:command]`.
     ///
-    /// The separator is the last colon, so an IPv6 target has to be bracketed
-    /// the way ssh already requires. A spec with no colon takes the default
-    /// command, which is the overwhelmingly common case.
+    /// The separator is the last colon, so an IPv6 address has to be bracketed
+    /// — `[::1]`, `me@[::1]:/opt/cctop` — and is handed to ssh without the
+    /// brackets, which it takes for part of the name. A spec with no colon
+    /// takes the default command, which is the overwhelmingly common case.
     pub fn parse(spec: &str) -> Option<Host> {
         let spec = spec.trim();
         if spec.is_empty() {
             return None;
+        }
+        if let Some((target, command)) = bracketed(spec) {
+            return Some(Host { target, command });
         }
         match spec.rsplit_once(':') {
             Some((target, command)) if !target.is_empty() && !command.is_empty() => Some(Host {
@@ -131,7 +135,10 @@ impl Host {
     /// is a name of its own and is not recognised; telling those apart takes
     /// the far cctop saying which machine it is.
     pub fn is_sibling(&self, machine: &str) -> bool {
-        let name = self.target.rsplit_once('@').map_or(&*self.target, |(_, n)| n);
+        let name = self
+            .target
+            .rsplit_once('@')
+            .map_or(&*self.target, |(_, n)| n);
         name.eq_ignore_ascii_case(machine)
     }
 
@@ -140,7 +147,7 @@ impl Host {
         match self.run(&["--json"]) {
             Ok(json) => match parse(&self.target, &json) {
                 Ok(rows) => Snapshot::Rows(rows),
-                Err(why) => Snapshot::Failed(why),
+                Err(why) => Snapshot::Failed(shell_noise(&json).unwrap_or(why)),
             },
             Err(why) => Snapshot::Failed(why),
         }
@@ -315,6 +322,42 @@ impl Host {
     }
 }
 
+/// `[user@][address][:command]` with the address in brackets, as a target and
+/// a command. `None` for any other spec.
+fn bracketed(spec: &str) -> Option<(String, String)> {
+    let at = match spec.starts_with('[') {
+        true => 0,
+        false => spec.find('@')? + 1,
+    };
+    let (address, rest) = spec[at..].strip_prefix('[')?.split_once(']')?;
+    if address.is_empty() {
+        return None;
+    }
+    let command = match rest {
+        "" | ":" => "cctop",
+        _ => rest.strip_prefix(':')?,
+    };
+    Some((format!("{}{address}", &spec[..at]), command.to_string()))
+}
+
+/// The reason `--json` could not be read when it is the login shell's: an rc
+/// file that prints even with no terminal puts its line before cctop's answer.
+///
+/// Said rather than worked around, because everything else read from that host
+/// comes through the same shell and would be broken the same way.
+fn shell_noise(out: &str) -> Option<String> {
+    let first = out.lines().find(|l| !l.trim().is_empty())?;
+    if first.starts_with('[') || !out.lines().any(|l| l.starts_with('[')) {
+        return None;
+    }
+    // Quoted with its control characters escaped: a banner is often coloured.
+    Some(format!(
+        "its login shell printed {:?} before cctop's answer — an rc file there should print \
+         only in an interactive shell",
+        util::truncate(first.trim(), 40)
+    ))
+}
+
 /// What the far side's `cctop --version` came back as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
@@ -352,13 +395,20 @@ pub fn skew(probe: &Probe, local: &str) -> Option<Skew> {
     }
 }
 
+/// How every failure to start ssh on this machine begins.
+pub const NO_SSH: &str = "could not run ssh";
+
 /// Whether an ssh failure says the command is not there, rather than that
 /// the machine is not.
 ///
 /// Read off the remote shell's own words, which every shell spells nearly the
 /// same: bash's `cctop: command not found`, zsh's `command not found: cctop`,
 /// and `No such file or directory` for an absolute path that points nowhere.
+/// Not when it is ssh itself that is not here, which reads the same.
 pub fn is_missing(why: &str) -> bool {
+    if why.starts_with(NO_SSH) {
+        return false;
+    }
     let lower = why.to_ascii_lowercase();
     lower.contains("command not found") || lower.contains("no such file or directory")
 }
@@ -742,6 +792,14 @@ mod tests {
             })
         );
         assert_eq!(Host::parse("   "), None);
+        for (spec, target, command) in [
+            ("[::1]", "::1", "cctop"),
+            ("me@[::1]", "me@::1", "cctop"),
+            ("[::1]:/path/cctop", "::1", "/path/cctop"),
+        ] {
+            let host = Host::parse(spec).expect(spec);
+            assert_eq!((&*host.target, &*host.command), (target, command));
+        }
     }
 
     #[test]
@@ -912,6 +970,10 @@ mod tests {
         ] {
             assert_eq!(probe_from(Err(why.into())), Probe::Missing, "{why}");
         }
+        // Nor is a machine without ssh, which is this one.
+        assert!(!is_missing(
+            "could not run ssh: No such file or directory (os error 2)"
+        ));
         // A host that cannot be reached is not a host without cctop.
         assert!(matches!(
             probe_from(Err(
@@ -1020,5 +1082,11 @@ mod tests {
         assert!(parse("box", "command not found: cctop").is_err());
         assert!(parse("box", "{}").is_err());
         assert!(parse("box", "[]").expect("valid, just empty").is_empty());
+
+        // The shell's greeting is named; anything else keeps its own error.
+        let why = shell_noise("\u{1b}[1mWelcome!\n[]\n").expect("the shell spoke first");
+        assert!(why.contains("Welcome!") && !why.contains('\u{1b}'), "{why}");
+        assert_eq!(shell_noise("command not found: cctop"), None);
+        assert_eq!(shell_noise("[{\"truncated"), None);
     }
 }
