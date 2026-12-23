@@ -91,7 +91,7 @@ pub fn extract(path: &Path) -> SessionData {
 
     // Outcomes live in the database, not the transcript: one query maps each
     // call id to the status its update last reported, so a call still running
-    // (no update row) is not mistaken for a failure.
+    // (no update row, or one that says so) is not mistaken for a failure.
     let statuses = tool_statuses(transcript.session_id.get(), &db_for(Some(path)));
 
     // Tokens attributed to each model across the session's steps. One model is
@@ -163,7 +163,7 @@ pub fn extract(path: &Path) -> SessionData {
             let failed = call_id
                 .as_deref()
                 .and_then(|id| statuses.get(id))
-                .is_some_and(|status| status != "completed");
+                .is_some_and(|status| status == "failed");
             record_call(&mut data, name, &input, ts, call_id, failed);
         }
     }
@@ -548,7 +548,7 @@ mod tests {
     }
 
     /// The ERR column for Devin is the database's word on each call: a
-    /// `failed` update is an error, a `completed` one is not, and the
+    /// `failed` update is an error, one still running is not, and the
     /// transcript is read from `transcripts/` beside the `sessions.db` that
     /// says so.
     #[test]
@@ -560,7 +560,7 @@ mod tests {
             "CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT, \
              tool_call_json TEXT, tool_call_update_json TEXT);
              INSERT INTO tool_call_state VALUES
-               ('test-session', 'call_1', '{}', '{\"status\":\"completed\"}'),
+               ('test-session', 'call_1', '{}', '{\"status\":\"in_progress\"}'),
                ('test-session', 'call_2', '{}', '{\"status\":\"failed\"}');",
         )
         .unwrap();
