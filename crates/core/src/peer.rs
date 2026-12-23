@@ -66,7 +66,7 @@ pub const SKEW_SECS: u64 = 60;
 /// slow end this is sized for.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The most one answer may hold, on the wire and once unpacked.
+/// The most one answer may hold once unpacked.
 const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// How often the account's tunnels are listed again. Machines join and leave
@@ -337,20 +337,19 @@ impl Peer {
             .get(VERSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(fleet::parse_version);
-        // ureq's own limit counts the bytes before they are unpacked, so a few
-        // compressed megabytes could still fill this machine's memory.
-        let mut body = Vec::new();
-        response
+        // The limit is on the unpacked bytes (ureq 3.5.2, the oldest taken), or
+        // a few compressed megabytes could still fill this machine's memory.
+        let body = response
             .body_mut()
             .with_config()
             .limit(ANSWER_LIMIT)
-            .reader()
-            .take(ANSWER_LIMIT + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| format!("{} stopped answering midway ({e})", self.url))?;
-        if body.len() as u64 > ANSWER_LIMIT {
-            return Err(format!("{} answered with too much to read", self.url));
-        }
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => {
+                    format!("{} answered with too much to read", self.url)
+                }
+                e => format!("{} stopped answering midway ({e})", self.url),
+            })?;
         Ok(Answer {
             status,
             content_type,
@@ -700,9 +699,9 @@ impl Upstream {
                 let roots = rustls::RootCertStore {
                     roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
                 };
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
+                let config = rustls::ClientConfig::builder_with_provider(
+                    cctop_tunnel::crypto_provider().into(),
+                )
                 .with_safe_default_protocol_versions()
                 .ok()?
                 .with_root_certificates(roots)

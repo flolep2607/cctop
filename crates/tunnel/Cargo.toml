@@ -55,7 +55,7 @@ http = "1"
 # older rustls of its own. `tls-ring` is the DoT fallback; its roots are set in
 # `cloudflare::edge` from `webpki-roots` rather than by a feature that would
 # pull in an older copy of that crate.
-hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "tls-ring"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "tls-ring"] }
 httparse = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }

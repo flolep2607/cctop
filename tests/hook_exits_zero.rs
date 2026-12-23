@@ -260,3 +260,74 @@ fn a_hook_whose_cctop_has_stopped_accepting_still_returns() {
     drop(listener);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `layers` of the key serde_json's `raw_value` feature keeps for itself, each
+/// holding the next as text: RUSTSEC-2026-0650. Before 1.0.157 every layer was
+/// parsed with a fresh depth limit, so a small file overflowed the stack —
+/// an abort, which no `catch_unwind`, thread or deadline contains.
+///
+/// Quotes and backslashes are `\u` escapes because a plain `\\` doubles with
+/// each layer, and would pass the hook's size cap before it is deep enough.
+fn raw_value_bomb(layers: usize) -> String {
+    let mut nested = "1".to_string();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    nested
+}
+
+/// A tool's arguments are whatever the model wrote, or was talked into writing.
+#[test]
+fn a_payload_crafted_to_overflow_the_parser_exits_zero_and_says_nothing() {
+    let dir = sandbox("bomb");
+    let payload = format!(
+        r#"{{"session_id":"abc","cwd":"/tmp","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}}"#,
+        raw_value_bomb(100)
+    );
+    // Past `MAX_EVENT` the payload is cut, and a cut one proves nothing here.
+    assert!(payload.len() < 256 * 1024, "{} bytes", payload.len());
+    let fired = fire(&dir, "PreToolUse", Some(&payload));
+
+    assert_eq!(fired.code, Some(0), "the hook failed on a crafted payload");
+    assert_eq!(fired.stdout, "", "stdout carried content for the model");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same object in a session file: one bad chat must not take the whole
+/// listing down with it. Gemini's, because its single-object chats are read
+/// whole. Here rather than in core because an abort in a unit test takes every
+/// other test of its binary with it.
+#[test]
+fn a_session_file_crafted_to_overflow_the_parser_does_not_stop_the_listing() {
+    let dir = sandbox("bomb-file");
+    let chats = dir.join("home/.gemini/tmp/project/chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    let chat = |id: &str, args: &str| {
+        let body = format!(
+            r#"{{"sessionId":"{id}","startTime":"2026-05-14T17:34:00.000Z","lastUpdated":"2026-05-14T17:35:00.000Z","messages":[{{"id":"1","type":"user","timestamp":"2026-05-14T17:34:06.028Z","content":"hello"}},{{"id":"2","type":"gemini","timestamp":"2026-05-14T17:34:13.475Z","content":"hi","toolCalls":[{{"name":"read_file","args":{args}}}]}}]}}"#
+        );
+        std::fs::write(
+            chats.join(format!("session-2026-05-14T17-34-{id}.json")),
+            body,
+        )
+        .unwrap();
+    };
+    chat("crafted", &raw_value_bomb(200));
+    chat("ordinary", "{}");
+    // A price table that never goes stale, so the listing asks the network nothing.
+    std::fs::create_dir_all(dir.join("cache/cctop")).unwrap();
+    std::fs::write(
+        dir.join("cache/cctop/litellm-pricing.json"),
+        format!(r#"{{"fetched_at":{},"data":{{}}}}"#, u64::MAX),
+    )
+    .unwrap();
+
+    let out = command(&dir).arg("-j").output().expect("cctop runs");
+    assert_eq!(out.status.code(), Some(0), "the listing failed");
+    let listing = String::from_utf8_lossy(&out.stdout);
+    assert!(listing.contains("ordinary"), "{listing}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
