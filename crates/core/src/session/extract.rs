@@ -436,8 +436,27 @@ fn full_differs(short: &str, full: &str) -> bool {
 /// `newString`, and neither records a `structuredPatch` — so the hunks are the
 /// literal before and after rather than a minimal hunk. That is still the right
 /// thing to put in front of a reader asking what the session changed.
+///
+/// `agy` can put several replacements in one call, as an `Edits` list, and the
+/// call's diff is all of them.
 pub fn edit_delta(input: &Value) -> Option<super::Delta> {
     let mut delta = super::Delta::default();
+    for edit in input
+        .get("Edits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(one) = edit_delta(&serde_json::json!({
+            "old_string": edit.get("Target"),
+            "new_string": edit.get("Replacement"),
+        })) {
+            delta.added += one.added;
+            delta.removed += one.removed;
+            let room = crate::config::MAX_DIFF_LINES - delta.hunks.len();
+            delta.hunks.extend(one.hunks.into_iter().take(room));
+        }
+    }
     let string = |snake: &str, camel: &str| {
         input
             .get(snake)

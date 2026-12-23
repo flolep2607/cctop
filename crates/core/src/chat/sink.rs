@@ -822,22 +822,31 @@ impl Sink {
     /// its text and its calls; each call is answered, in order, by a `GENERIC`
     /// step. `SYSTEM_MESSAGE` steps are the harness prompting the model, not
     /// anything said in the conversation, and are skipped.
-    pub(super) fn antigravity(&mut self, step: &Value) {
-        use crate::session::antigravity::{plain_args, reader_name, str_of};
+    /// `full` says the step came from the untruncated log.
+    pub(super) fn antigravity(&mut self, step: &Value, full: bool) {
+        use crate::session::antigravity::{plain_args, reader_name, step_failed, str_of};
         let ts = str_of(step, "created_at");
         match str_of(step, "type") {
             "USER_INPUT" => {
                 let text = str_of(step, "content");
-                let text = text
-                    .trim()
-                    .strip_prefix("<USER_REQUEST>")
-                    .and_then(|t| t.trim_end().strip_suffix("</USER_REQUEST>"))
-                    .unwrap_or(text);
+                // What follows the closing tag is `agy` telling the model about
+                // the time and its settings. A clipped log can lose the tag.
+                let text = match text.trim().strip_prefix("<USER_REQUEST>") {
+                    Some(t) => t
+                        .rsplit_once("</USER_REQUEST>")
+                        .map_or(t, |(request, _)| request),
+                    None => text,
+                };
                 let mut turn = Turn::new("user", "message", ts);
                 turn.set_text(text.trim(), self.limits.text);
                 self.push(turn);
             }
             "PLANNER_RESPONSE" => {
+                // A turn that failed leaves calls that never ran, and the next
+                // answers belong to this turn's.
+                for id in std::mem::take(&mut self.unanswered) {
+                    self.resolve(&id, Some("not run".to_string()), true, None);
+                }
                 let thinking = str_of(step, "thinking");
                 if !thinking.trim().is_empty() {
                     let mut turn = Turn::new("assistant", "reasoning", ts);
@@ -859,7 +868,7 @@ impl Sink {
                     .enumerate()
                 {
                     let name = str_of(call, "name");
-                    let args = plain_args(call.get("args"));
+                    let args = plain_args(call.get("args"), full);
                     let mut tool = call_tool(reader_name(name), &args, Outcome::Running);
                     tool.name = name.to_string();
                     let id = format!("{index}.{k}");
@@ -871,16 +880,20 @@ impl Sink {
                 let Some(id) = self.unanswered.pop_front() else {
                     return;
                 };
-                let failed = matches!(str_of(step, "status"), "ERROR" | "INVALID");
                 let body = match str_of(step, "error") {
                     "" => str_of(step, "content"),
                     error => error,
                 };
-                self.resolve(&id, Some(body.to_string()), failed, None);
+                self.resolve(&id, Some(body.to_string()), step_failed(step), None);
             }
             "ERROR_MESSAGE" => {
+                // An API error often has no `content`, only the `error`.
+                let body = match str_of(step, "content") {
+                    "" => str_of(step, "error"),
+                    content => content,
+                };
                 let mut turn = Turn::new("system", "message", ts);
-                turn.set_text(str_of(step, "content"), self.limits.text);
+                turn.set_text(body, self.limits.text);
                 self.push(turn);
             }
             _ => {}
@@ -1133,7 +1146,13 @@ fn call_tool(name: &str, args: &Value, outcome: Outcome) -> ToolUse {
 fn edits_file(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "edit" | "write" | "replace" | "multiedit" | "str_replace" | "str_replace_editor"
+        "edit"
+            | "write"
+            | "write_file"
+            | "replace"
+            | "multiedit"
+            | "str_replace"
+            | "str_replace_editor"
     )
 }
 
@@ -1778,14 +1797,14 @@ mod tests {
     fn an_antigravity_exchange_reads_the_same_way() {
         let mut sink = Sink::default();
         for line in [
-            r#"{"step_index":0,"type":"USER_INPUT","created_at":"t","content":"<USER_REQUEST>\nfix it\n</USER_REQUEST>"}"#,
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"t","content":"<USER_REQUEST>\nfix it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"}"#,
             r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"t","thinking":"look first","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git status\""}},{"name":"edit_file","args":{"Path":"\"a.rs\"","Target":"\"a\"","Replacement":"\"b\""}}]}"#,
             r#"{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"t","content":"clean"}"#,
             r#"{"step_index":3,"type":"GENERIC","status":"ERROR","created_at":"t","error":"target content not found"}"#,
             r#"{"step_index":4,"type":"SYSTEM_MESSAGE","created_at":"t","content":"harness prompt"}"#,
             r#"{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"t","content":"done","tool_calls":[{"name":"read_file","args":{"Path":"\"b.rs\""}}]}"#,
         ] {
-            sink.antigravity(&serde_json::from_str(line).unwrap());
+            sink.antigravity(&serde_json::from_str(line).unwrap(), false);
         }
         let chat = sink.finish();
         assert_eq!(chat.turns.len(), 4, "the system prompt is not a turn");
@@ -1803,6 +1822,37 @@ mod tests {
         assert_eq!((calls[1].added, calls[1].removed), (1, 1));
         // Nothing has answered the last call yet.
         assert!(chat.turns[3].tools[0].result.is_none());
+    }
+
+    /// A turn that failed leaves a call that never ran: it says so, and the next
+    /// answer goes to the call that did. An API error is shown though it has
+    /// only an `error`, a non-zero exit is a failure, and a written file and a
+    /// list of edits are diffs.
+    #[test]
+    fn an_antigravity_failure_is_shown_where_it_happened() {
+        let mut sink = Sink::default();
+        for line in [
+            r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"ERROR","tool_calls":[{"name":"run_command","args":{"CommandLine":"never"}}]}"#,
+            r#"{"step_index":1,"type":"ERROR_MESSAGE","error":"503 overloaded"}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"false"}},{"name":"write_file","args":{"Path":"a","Content":"{\n}"}},{"name":"edit_file","args":{"Path":"a","Edits":[{"Target":"a","Replacement":"b"},{"Target":"c","Replacement":"d"}]}}]}"#,
+            r#"{"step_index":3,"type":"GENERIC","status":"DONE","exit_code":1,"content":"out"}"#,
+        ] {
+            sink.antigravity(&serde_json::from_str(line).unwrap(), true);
+        }
+        let chat = sink.finish();
+        let never = &chat.turns[0].tools[0];
+        assert_eq!(
+            (never.result.as_deref(), never.failed),
+            (Some("not run"), true)
+        );
+        assert_eq!(chat.turns[1].text, "503 overloaded");
+        let calls = &chat.turns[2].tools;
+        assert_eq!(
+            (calls[0].result.as_deref(), calls[0].failed),
+            (Some("out"), true)
+        );
+        assert_eq!((calls[1].added, calls[1].removed), (2, 0));
+        assert_eq!(calls[2].diff, ["-a", "+b", "-c", "+d"]);
     }
 
     /// A Pi exchange: a person's turn is a bare string, an agent's is blocks,
