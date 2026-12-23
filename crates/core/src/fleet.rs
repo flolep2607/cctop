@@ -468,6 +468,51 @@ impl Handshake {
     }
 }
 
+/// Leave one row for a session two machines reported.
+///
+/// It happens when one machine is reached under two names — an ssh alias and
+/// its Cloudflare sibling — and when two hold the same transcript, as synced
+/// homes do. Counted twice it doubles the totals, and a page that tells rows
+/// apart by id shows one of them in both places.
+///
+/// The running one is kept first, since the others are copies nothing writes
+/// to; then this machine's own, a sibling's over an ssh host's (`is_ssh`
+/// names those), because it can be acted on, and the newest. Two rows of this
+/// machine's are never touched: the loader decided on those.
+pub fn dedupe(rows: &mut Vec<Session>, is_ssh: impl Fn(&str) -> bool) {
+    let mut best: HashMap<(Provider, &str), &Session> = HashMap::new();
+    let rank = |s: &Session| {
+        let ssh = s.remote.as_ref().is_some_and(|r| is_ssh(&r.host));
+        (s.is_running(), s.remote.is_none(), !ssh)
+    };
+    let host = |s: &Session| s.remote.as_ref().map(|r| r.host.clone());
+    for s in rows.iter() {
+        best.entry((s.provider, s.session_id.as_str()))
+            .and_modify(|held| {
+                // The host last, so equals do not swap places with the order
+                // the machines happened to be read in.
+                let newer = (rank(s), &s.last_active, host(held))
+                    > (rank(held), &held.last_active, host(s));
+                if newer {
+                    *held = s;
+                }
+            })
+            .or_insert(s);
+    }
+    if best.len() == rows.len() {
+        return;
+    }
+    let keep: Vec<bool> = rows
+        .iter()
+        .map(|s| {
+            let held = best[&(s.provider, s.session_id.as_str())];
+            std::ptr::eq(held, s) || (s.remote.is_none() && held.remote.is_none())
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(true));
+}
+
 /// Turn one host's `--json` output into rows.
 ///
 /// Deliberately field-by-field off a `Value` rather than a derived
@@ -730,6 +775,58 @@ mod tests {
             })
         );
         assert_eq!(Host::parse("   "), None);
+    }
+
+    #[test]
+    fn a_session_two_machines_report_is_one_row() {
+        let row = |id: &str, host: Option<&str>, running: bool, at: &str| {
+            let mut s = Session::new(Provider::Claude, id.into());
+            s.inferred_running = running;
+            s.last_active = at.into();
+            s.remote = host.map(|host| Remote {
+                host: host.into(),
+                ..Default::default()
+            });
+            s
+        };
+        let left = |mut rows: Vec<Session>| -> Vec<Option<String>> {
+            dedupe(&mut rows, |host| host.starts_with("ssh"));
+            rows.into_iter().map(|s| s.remote.map(|r| r.host)).collect()
+        };
+        let some = |host: &str| Some(host.to_string());
+        // This machine's own over a copy of it.
+        let own = row("a", None, false, "1");
+        assert_eq!(left(vec![row("a", Some("box"), false, "2"), own]), [None]);
+        // But not a stopped copy here over the one that is running there.
+        let copy = row("a", None, false, "2");
+        assert_eq!(
+            left(vec![copy, row("a", Some("box"), true, "1")]),
+            [some("box")]
+        );
+        // The sibling can be acted on, the ssh host only read.
+        assert_eq!(
+            left(vec![
+                row("a", Some("ssh-box"), true, "2"),
+                row("a", Some("box"), true, "1"),
+            ]),
+            [some("box")]
+        );
+        // Equals settle the same way whichever came first.
+        let (x, y) = (
+            row("a", Some("ssh-x"), true, "1"),
+            row("a", Some("ssh-y"), true, "1"),
+        );
+        assert_eq!(left(vec![x.clone(), y.clone()]), [some("ssh-x")]);
+        assert_eq!(left(vec![y, x]), [some("ssh-x")]);
+        // Different sessions, and two rows of this machine's, are left alone.
+        assert_eq!(
+            left(vec![
+                row("a", None, true, "1"),
+                row("a", None, false, "1"),
+                row("b", Some("box"), true, "1"),
+            ]),
+            [None, None, some("box")]
+        );
     }
 
     /// A far side in Auckland and one in UTC, ten minutes apart: compared as

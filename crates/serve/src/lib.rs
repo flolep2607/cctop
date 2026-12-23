@@ -1992,18 +1992,15 @@ fn launch_offer(sessions: &[Session], agents: &[String]) -> serde_json::Value {
 
 /// The table document with this machine's own rows only.
 fn own_rows(snapshot: &Snapshot, store: &cctop_core::cache::Store) -> String {
-    let remote: std::collections::HashSet<&str> = snapshot
-        .sessions
-        .iter()
-        .filter(|s| s.remote.is_some())
-        .map(|s| s.session_id.as_str())
-        .collect();
+    // By each row's own machine and not by its id, which another machine's row
+    // may share: `rows` is `sessions`, rendered one for one.
     let rows: Vec<&str> = snapshot
         .built(store)
         .rows
         .iter()
-        .filter(|(id, _)| !remote.contains(id.as_str()))
-        .map(|(_, row)| row.as_str())
+        .zip(&snapshot.sessions)
+        .filter(|(_, s)| s.remote.is_none())
+        .map(|((_, row), _)| row.as_str())
         .collect();
     format!("[{}]", rows.join(","))
 }

@@ -318,6 +318,7 @@ pub(crate) fn publish(
         }
         Err(_) => (local.to_vec(), Vec::new()),
     };
+    fleet::dedupe(&mut sessions, |host| shared.hosts.contains_key(host));
     // Newest first, so the page never has to decide what order means. Remote
     // rows arrive on their own schedule and would otherwise land wherever the
     // merge happened to put them.
