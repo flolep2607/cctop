@@ -944,6 +944,10 @@ fn event_loop(
         for tab in &mut app.tabs {
             drawn |= tab.pump();
         }
+        let mut panes = app.tabs.iter_mut().flat_map(|tab| &mut tab.panes);
+        if panes.any(|pane| pane.view.take_refused()) {
+            app.set_status("The agent is not reading its input, so some of it was dropped");
+        }
         drawn |= app.pump_preview();
         // After the pump, so the verdict is about what was just drawn. A row
         // that the screen moves is restamped here rather than on the next walk,

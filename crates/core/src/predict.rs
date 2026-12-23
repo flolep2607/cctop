@@ -193,7 +193,7 @@ impl Predictor {
         if self.shadow.screen().size() == (rows, cols) {
             return Vec::new();
         }
-        self.shadow.screen_mut().set_size(rows, cols);
+        crate::attach::resize_screen(&mut self.shadow, rows, cols);
         self.forget()
     }
 

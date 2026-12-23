@@ -171,7 +171,7 @@ impl Letterbox {
             self.window = window;
         }
         let (cols, rows) = self.window;
-        self.parser.screen_mut().set_size(rows, cols);
+        crate::attach::resize_screen(&mut self.parser, rows, cols);
         self.shown = None;
         true
     }

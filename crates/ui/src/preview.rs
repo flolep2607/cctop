@@ -163,7 +163,7 @@ impl Capture {
         let parser = self
             .parser
             .get_or_insert_with(|| vt100::Parser::new(capture.rows, capture.cols, 0));
-        parser.screen_mut().set_size(capture.rows, capture.cols);
+        cctop_core::attach::resize_screen(parser, capture.rows, capture.cols);
         parser.process(b"\x1b[0m\x1b[H\x1b[2J");
         parser.process(&capture.bytes);
         match capture.cursor {
