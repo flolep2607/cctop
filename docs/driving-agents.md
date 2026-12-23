@@ -146,6 +146,10 @@ shell, and it starts on a pty cctop owns and draws in the window.
 
 ![A new tab: the agent, its model, permissions and worktree, and the command it will run](assets/frames/launch_options.png)
 
+OpenCode's *bypass all* is its `--auto`, under which anything its configuration
+denies is still denied. OpenCode 2 takes no model on its command line, so the
+line for one is there for OpenCode 1 only.
+
 The launcher says where the agent will start, and `c` makes that line editable:
 type or paste a path, `~` included, `Enter` to take it and `Esc` to keep the one
 it had. An empty field means the directory cctop itself was started in. A path
@@ -541,7 +545,7 @@ dir = "~/src/app"
 harness = "claude"             # claude, codex, devin, opencode or agy
 prompt = "Bump outdated dependencies, run the tests, and stop before committing"
 # account = "work"             # one of this machine's accounts for that harness
-# model = "sonnet"             # claude, codex and opencode take one
+# model = "sonnet"             # claude, codex and OpenCode 1 take one
 # enabled = false              # keep it written down, but off
 ```
 

@@ -2005,7 +2005,10 @@ pub fn config(session: &Session) -> Vec<Line<'static>> {
                 "── MCP ──".to_string(),
                 theme::title(),
             )));
-            lines.extend(mcp_from_config(&config, "mcp", "user"));
+            for (path, scope) in cctop_core::access::opencode_configs(&session.label_source) {
+                let servers = cctop_core::access::mcp_from_opencode(&path, scope);
+                lines.extend(servers.into_iter().map(mcp_line));
+            }
         }
         Provider::Pi => {
             lines.push(Line::from(Span::styled(
