@@ -479,10 +479,10 @@ impl Settings {
 
     pub fn parse(text: &str) -> Settings {
         let mut out = Settings::default();
-        let doc = match text.parse::<toml_edit::DocumentMut>() {
+        let doc = match crate::quota::parse_toml(&crate::config::CONFIG_FILE, text) {
             Ok(doc) => doc,
             Err(e) => {
-                out.problems.push(format!("not valid TOML: {e}"));
+                out.problems.push(e.to_string());
                 // Every other setting falls back to its default, but this one's
                 // default sends something: a typo elsewhere in the file must not
                 // undo someone's opt-out.
@@ -1415,6 +1415,16 @@ mod tests {
         std::fs::write(&path, "[broken").unwrap();
         assert!(write(&path, "keys", "quit", Some("x".into())).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken");
+    }
+
+    /// The settings page shows it, and the line that does not parse may well be
+    /// the one holding a token.
+    #[test]
+    fn a_broken_config_is_reported_without_quoting_it() {
+        let s = Settings::parse("[accounts.work]\ntoken = sk-made-up-0123\n");
+        assert_eq!(s.problems.len(), 1);
+        assert!(s.problems[0].contains("line 2"), "{:?}", s.problems);
+        assert!(!s.problems[0].contains("made-up"), "{:?}", s.problems);
     }
 
     #[test]
