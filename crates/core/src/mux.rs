@@ -54,6 +54,12 @@ pub(crate) fn dir_in(runtime: &Path) -> PathBuf {
 ///
 /// Where this process starts agents. One it only finds may be in the user's
 /// other daemon: see [`others`] and [`route`].
+///
+/// A login's cctop and one whose environment names no runtime directory would
+/// each start a daemon the other never looks in, so both use the one already
+/// running: the login's if both are, as the place an older cctop looks. Settled
+/// by the first daemon found, since one coming or going later must not change
+/// what this process's names mean; until there is one, no name means anything.
 pub fn socket() -> Result<PathBuf, String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(socket) = TEST_SOCKET.with(|socket| socket.borrow().clone()) {
@@ -63,24 +69,32 @@ pub fn socket() -> Result<PathBuf, String> {
     if crate::under_test() {
         return checked(own);
     }
-    // A cctop whose environment names no runtime directory would start its
-    // agents in a daemon under the cache that a login's cctop never looks at.
-    // With the login's daemon there, they go in that one. Decided once: a
-    // daemon coming or going must not change what this process's names mean.
-    static JOINED: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
-        (crate::config::runtime_base() == crate::config::cache_base())
-            .then(|| Daemon::at(standard(&crate::config::login_runtime())))
-            .flatten()
-            .map(|daemon| daemon.socket)
-    });
+    static JOINED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let usual = usual();
+    if JOINED.get().is_none()
+        && usual.contains(&own)
+        && let Some(daemon) = usual.into_iter().find_map(Daemon::at)
+    {
+        let _ = JOINED.set(daemon.socket);
+    }
     // Unless a logout has taken the directory since.
     match JOINED
-        .as_ref()
+        .get()
         .filter(|s| s.parent().is_some_and(Path::exists))
     {
         Some(joined) => checked(joined.clone()),
         None => checked(own),
     }
+}
+
+/// Where a daemon of this user's may be, whichever cctop started it: under the
+/// login's runtime directory, or the cache.
+fn usual() -> Vec<PathBuf> {
+    crate::config::login_runtime()
+        .into_iter()
+        .chain([crate::config::cache_base()])
+        .map(|dir| standard(&dir))
+        .collect()
 }
 
 /// The socket under a runtime directory.
@@ -127,15 +141,13 @@ impl Daemon {
     }
 
     /// [`list_all_panes`] of this daemon, its sessions called what [`route`]
-    /// finds them by when a name is in `taken`.
-    pub(crate) fn panes(&self, format: &str, taken: &[String]) -> Option<String> {
-        let (daemon, format, taken) = (self.clone(), format.to_string(), taken.to_vec());
+    /// finds them by when a name is one of [`OURS`].
+    pub(crate) fn panes(&self, format: &str) -> Option<String> {
+        let (daemon, format) = (self.clone(), format.to_string());
         within(OTHER_DEADLINE, move || {
-            list_named(&daemon.socket, &format, |name| {
-                match taken.iter().any(|t| t == name) {
-                    true => format!("{name}@{}", daemon.pid),
-                    false => name.to_string(),
-                }
+            list_named(&daemon.socket, &format, |name| match was_ours(name) {
+                true => format!("{name}@{}", daemon.pid),
+                false => name.to_string(),
             })
         })?
         .map(|(_, listing)| listing)
@@ -144,6 +156,11 @@ impl Daemon {
 
 /// The daemon running as `pid`, by the `--socket` on its command line.
 pub(crate) fn daemon_at_pid(pid: u32) -> Option<Daemon> {
+    // Asked before connecting: a fixture's cctop has no business on the socket
+    // of the daemon its developer works in, nor has a test run in one's tab.
+    if crate::under_test() || !crate::config::same_home(pid) {
+        return None;
+    }
     let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let mut args = line.split(|b| *b == 0).skip(1);
     if (args.next(), args.next(), args.next()) != (Some(b"mux"), Some(b"daemon"), Some(b"--socket"))
@@ -161,8 +178,8 @@ pub(crate) fn daemon_at_pid(pid: u32) -> Option<Daemon> {
     Daemon::at(socket).filter(|daemon| daemon.pid == pid)
 }
 
-/// This user's daemon in the other of the two usual places, when it is
-/// running: under the login's runtime directory, or the cache.
+/// This user's daemon in the other of the two [`usual`] places, when it is
+/// running.
 ///
 /// Two run side by side when one cctop was started in a login and another by
 /// something with no `$XDG_RUNTIME_DIR`. Each holds agents the person has open,
@@ -171,13 +188,14 @@ pub(crate) fn daemon_at_pid(pid: u32) -> Option<Daemon> {
 /// None for a cctop pointed at a runtime directory of its own, which is how a
 /// test or an experiment asks to be left alone.
 fn others() -> Vec<Daemon> {
+    #[cfg(test)]
+    if let Some(other) = TEST_OTHER.with(|other| other.borrow().clone()) {
+        return vec![other];
+    }
     if crate::under_test() {
         return Vec::new();
     }
-    let usual = [
-        standard(&crate::config::login_runtime()),
-        standard(&crate::config::cache_base()),
-    ];
+    let usual = usual();
     match socket() {
         Ok(own) if usual.contains(&own) => usual
             .into_iter()
@@ -186,6 +204,26 @@ fn others() -> Vec<Daemon> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Every name this process has known a session of its own daemon by.
+///
+/// Such a name is never looked for in [`others`]: two daemons hand out the same
+/// `cctop-claude`, and once ours had ended, the kill or the keystrokes meant
+/// for it would have gone to the other's.
+static OURS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn remember(name: &str) {
+    OURS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name.to_string());
+}
+
+fn was_ours(name: &str) -> bool {
+    OURS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(name)
 }
 
 /// A session's name, and the pid of the daemon holding it when the name says.
@@ -209,7 +247,10 @@ pub(crate) fn route(name: &str) -> Result<(PathBuf, String), String> {
         return Ok((daemon.socket, bare.to_string()));
     }
     let others = others();
-    let socket = match others.is_empty() || has_session_at(&own, name) {
+    if !others.is_empty() && !was_ours(name) && has_session_at(&own, name) {
+        remember(name);
+    }
+    let socket = match others.is_empty() || was_ours(name) {
         true => own,
         false => others
             .into_iter()
@@ -676,7 +717,9 @@ pub fn new_session(
         client_environment: None,
         skip_environment_update: false,
     };
-    ask(Request::NewSessionExt(Box::new(request))).map(drop)
+    ask(Request::NewSessionExt(Box::new(request)))?;
+    remember(name);
+    Ok(())
 }
 
 /// End a session, and the agent in it.
@@ -758,13 +801,16 @@ fn panes_of(
 /// here is drawn beside the tab of that name.
 pub fn list_all_panes(format: &str) -> Option<String> {
     let own = list_named(&socket().ok()?, format, str::to_string);
+    if let Some((names, _)) = &own {
+        names.iter().for_each(|name| remember(name));
+    }
     let others = others();
     if others.is_empty() {
         return own.map(|(_, listing)| listing);
     }
-    let (names, mut out) = own.unwrap_or_default();
+    let (_, mut out) = own.unwrap_or_default();
     for daemon in others {
-        out.push_str(&daemon.panes(format, &names).unwrap_or_default());
+        out.push_str(&daemon.panes(format).unwrap_or_default());
     }
     Some(out)
 }
@@ -1356,6 +1402,9 @@ pub fn status() -> Option<Status> {
 thread_local! {
     /// The socket of this thread's [`TestDaemon`], while one is held.
     static TEST_SOCKET: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// What [`others`] finds on this thread.
+    #[cfg(test)]
+    static TEST_OTHER: std::cell::RefCell<Option<Daemon>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A daemon of a test's own: a private runtime directory, and cctop's daemon
@@ -1641,6 +1690,35 @@ mod tests {
         assert_eq!(size.split_whitespace().count(), 2, "{size}");
         kill_session("cctop-t").expect("killed");
         assert!(!has_session("cctop-t"));
+    }
+
+    /// Both daemons hold a `cctop-twin`. Once ours has ended, the name must not
+    /// come to mean the other's: a second kill would end somebody's agent.
+    #[test]
+    fn a_name_of_ours_never_becomes_the_other_daemons() {
+        let sleeper = ["sleep".to_string(), "30".to_string()];
+        let theirs = TestDaemon::new("mux-twin-theirs");
+        new_session("cctop-twin", None, Vec::new(), &sleeper).expect("theirs made");
+        new_session("cctop-lone", None, Vec::new(), &sleeper).expect("lone made");
+        OURS.lock().unwrap().remove("cctop-lone");
+        let other = Daemon {
+            pid: 4242,
+            socket: theirs.socket().to_path_buf(),
+        };
+        let _ours = TestDaemon::new("mux-twin-ours");
+        new_session("cctop-twin", None, Vec::new(), &sleeper).expect("ours made");
+        TEST_OTHER.with(|o| *o.borrow_mut() = Some(other));
+
+        let names = || list_all_panes("#{session_name}").unwrap_or_default();
+        assert_eq!(names(), "cctop-twin\ncctop-lone\ncctop-twin@4242\n");
+        assert!(pane_target("cctop-twin@4242:0.0").is_some());
+        kill_session("cctop-twin").expect("ours killed");
+        assert!(!has_session("cctop-twin"));
+        assert!(kill_session("cctop-twin").is_err());
+        assert!(has_session_at(theirs.socket(), "cctop-twin"));
+        // A name only the other has is found there by itself.
+        assert!(has_session("cctop-lone"));
+        TEST_OTHER.with(|o| *o.borrow_mut() = None);
     }
 
     /// After `--update` a running cctop's path reads `… (deleted)`; what

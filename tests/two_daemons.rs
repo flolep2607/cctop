@@ -31,9 +31,9 @@ enum From {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(name: &str) -> World {
         // Short: a socket path has to fit in 107 bytes.
-        let dir = std::env::temp_dir().join(format!("c2d-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("c2{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["home/.cache", "run", "bin", "work"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
@@ -167,9 +167,23 @@ impl Drop for World {
     }
 }
 
+/// Neither kind of cctop starts a second daemon beside the other's.
+#[test]
+fn a_new_agent_joins_the_daemon_already_running() {
+    let mut w = World::new("j");
+    w.agent(From::Service, "mux attach --create cctop-first --", "first");
+    w.agent(From::Login, "mux attach --create cctop-second --", "second");
+    let held = w.cctop(From::Alone("home/.cache"), &["mux", "ls"]);
+    assert!(
+        held.contains("cctop-first") && held.contains("cctop-second"),
+        "{held}"
+    );
+    assert!(!w.dir.join("run/cctop/mux").exists());
+}
+
 #[test]
 fn an_agent_is_opened_wherever_its_cctop_keeps_its_sockets() {
-    let mut w = World::new();
+    let mut w = World::new("d");
     let create = "mux attach --create cctop-claude --";
     let cached = w.agent(From::Alone("home/.cache"), create, "cached");
     let login = w.agent(From::Alone("run"), create, "login");

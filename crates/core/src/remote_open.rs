@@ -860,6 +860,11 @@ pub fn login_shell(passwd: Option<String>, env: Option<String>) -> Vec<String> {
 
 /// This user's shell, as their passwd entry names it.
 fn passwd_shell() -> Option<String> {
+    passwd(|entry| entry.pw_shell)
+}
+
+/// One text field of this user's passwd entry.
+pub(crate) fn passwd(field: impl Fn(&libc::passwd) -> *mut libc::c_char) -> Option<String> {
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut found: *mut libc::passwd = std::ptr::null_mut();
     let mut buf = vec![0 as libc::c_char; 16 * 1024];
@@ -874,12 +879,12 @@ fn passwd_shell() -> Option<String> {
             &mut found,
         )
     };
-    if rc != 0 || found.is_null() || entry.pw_shell.is_null() {
+    if rc != 0 || found.is_null() || field(&entry).is_null() {
         return None;
     }
-    // SAFETY: a non-null `pw_shell` is a NUL-terminated string inside `buf`.
-    let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) };
-    shell.to_str().ok().map(str::to_string)
+    // SAFETY: a non-null field is a NUL-terminated string inside `buf`.
+    let text = unsafe { std::ffi::CStr::from_ptr(field(&entry)) };
+    text.to_str().ok().map(str::to_string)
 }
 
 /// How often the bridge says something when the terminal says nothing.

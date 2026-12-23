@@ -39,16 +39,28 @@ pub fn runtime_base() -> PathBuf {
 }
 
 /// `/run/user/<uid>`, where a login's cctop keeps its sockets whether or not
-/// this process's environment says so.
+/// this process's environment says so. None under a `$HOME` that is not the
+/// login's: a fixture's throwaway one must not lead to the live agents there.
 ///
 /// The variable stands in for it in a test of the binary, whose user is the
 /// developer and whose real one holds their live agents.
-pub(crate) fn login_runtime() -> PathBuf {
+pub(crate) fn login_runtime() -> Option<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(dir) = std::env::var_os("CCTOP_TEST_LOGIN_RUNTIME") {
-        return dir.into();
+        return Some(dir.into());
     }
-    PathBuf::from(format!("/run/user/{}", euid()))
+    static AT_HOME: LazyLock<bool> = LazyLock::new(|| {
+        let login = crate::remote_open::passwd(|entry| entry.pw_dir);
+        is_login_home(dirs::home_dir(), login.map(PathBuf::from))
+    });
+    AT_HOME.then(|| PathBuf::from(format!("/run/user/{}", euid())))
+}
+
+/// Whether `home` is the one the login has. A passwd entry that cannot be read
+/// says nothing: the static binary finds none for a domain account, and
+/// [`same_home`] still judges what answers there.
+fn is_login_home(home: Option<PathBuf>, login: Option<PathBuf>) -> bool {
+    login.is_none() || home == login
 }
 
 pub(crate) fn euid() -> u32 {
@@ -86,7 +98,8 @@ pub(crate) fn runtimes_of(pid: u32) -> Vec<PathBuf> {
     crate::drive::value_of(pid, "XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .into_iter()
-        .chain([login_runtime(), cache_base()])
+        .chain(login_runtime())
+        .chain([cache_base()])
         .filter(|dir| *dir != own && private_to(dir, euid()))
         .collect()
 }
@@ -465,6 +478,14 @@ mod tests {
         if super::euid() != 0 {
             assert_eq!(runtimes_of(1), Vec::<PathBuf>::new());
         }
+    }
+
+    #[test]
+    fn a_throwaway_home_is_never_led_to_the_logins_sockets() {
+        let home = |path: &str| Some(PathBuf::from(path));
+        assert!(!is_login_home(home("/tmp/fixture"), home("/home/me")));
+        assert!(is_login_home(home("/home/me"), home("/home/me/")));
+        assert!(is_login_home(home("/home/me"), None));
     }
 
     /// The cache every writer below `CACHE_DIR` uses is not the developer's.

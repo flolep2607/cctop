@@ -1801,7 +1801,7 @@ pub fn holding(pid: u32) -> Option<String> {
         // its command line says where it listens.
         let above = crate::hook::ancestors_of(pid);
         let daemon = above.iter().find_map(|&p| crate::mux::daemon_at_pid(p))?;
-        let listing = daemon.panes("#{pane_pid} #{session_name}", &[])?;
+        let listing = daemon.panes("#{pane_pid} #{session_name}")?;
         listing.lines().find_map(|line| {
             let (pane, name) = line.split_once(' ')?;
             let pane: u32 = pane.parse().ok()?;
