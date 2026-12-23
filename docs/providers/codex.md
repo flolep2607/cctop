@@ -13,6 +13,10 @@ Codex files rollouts under `YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`, but
 discovery uses `config::rglob(root, ".jsonl")` — any depth, any name — so a
 layout change costs nothing.
 
+`$CODEX_HOME/archived_sessions/` is read the same way: `codex archive` moves a
+rollout there, and its cost and its text still count. Nothing marks the row as
+archived; resuming it says to run `codex unarchive <id>` first, as Codex would.
+
 Files are sorted by *filename*, not path, before anything is read: the rollout
 name carries its timestamp, and sorting by path would order by whose home the
 file sits in first.
@@ -40,6 +44,16 @@ The session id is the trailing UUID of the filename
 ordering matters: **a forked rollout carries a second `session_meta` naming the
 session it was forked from**, and letting a later one win would give the file
 another session's identity.
+
+## Subagents
+
+Codex writes a subagent as a rollout of its own, in the same tree as every
+session. Its first `session_meta` names the parent (`parent_thread_id`) and the
+agent (`agent_nickname`, `agent_path`); the second is the parent's own. None of
+it is documented by Codex, so all of it is optional. A subagent whose parent is
+on disk has no row: `extract` adds its tokens, cost and tool calls to the parent and
+lists it there, and the cache, search, conversation view and delete all reach it
+through `transcript_files`. One whose parent is gone keeps its own row.
 
 ## Traps
 
@@ -100,8 +114,9 @@ what is used, `info.model_context_window` for the ceiling, falling back to
 `config::CODEX_DEFAULT_CTX` (258,400). Codex is the only harness that states its
 own window size, which is why nothing here has to consult a table.
 
-No compaction accounting: the rollout does not say when the window was
-reclaimed, so `compacted` is always false and the CTX% chart has no markers.
+Compactions are counted from the top-level `compacted` records, not from the
+`context_compacted` event that usually accompanies one. Only the count is kept:
+`ContextUsage::compacted` stays false and the CTX% chart has no markers.
 
 ## Liveness
 
@@ -112,6 +127,13 @@ so an unmatched Codex PID falls through to the working-directory match, walking
 *ancestors* to find one: the worker is often a child of `codex-linux-sandbox`
 and has no useful cwd, while the parent carries the managed workspace in
 `--command-cwd` or `--sandbox-policy-cwd`.
+
+One background app-server can run every session (`daemon_auto_start`, on by
+default in 0.157). It is no session's process: `codex_daemons` reads its pid
+from `$CODEX_HOME/app-server-daemon/` and leaves it out of attribution, so no
+row shows its CPU or offers to stop it, and each session attaches to its own
+TUI instead. A turn running there with no TUI attached shows as not running,
+and stopping a TUI may leave its turn going.
 
 If that still finds nothing, the PID is dropped rather than turned into a row.
 Every other provider gets a synthetic "running, no transcript" row for an

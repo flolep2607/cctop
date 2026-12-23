@@ -641,7 +641,8 @@ pub(super) fn signal_of(event: &str, notification: &str) -> Option<Signal> {
         // credit — and the prompt is the user's again either way. Told apart
         // from `Stop` only in that it is the one Claude Code fires instead,
         // never as well, so a turn that dies this way has no other ending.
-        "Stop" | "StopFailure" | "agent-turn-complete" | "AfterAgent" | "stop"
+        // `Interrupt` is Codex's name for a turn the person stopped with Esc.
+        "Stop" | "StopFailure" | "Interrupt" | "agent-turn-complete" | "AfterAgent" | "stop"
         | "session.idle" => Some(Signal::Idle),
         // Several different facts share this event; which one is in the payload.
         "Notification" => notification_signal(notification),
@@ -907,6 +908,7 @@ mod tests {
             Some(Signal::Idle),
             "the turn is over, badly, and the prompt is the user's again"
         );
+        assert_eq!(signal_of("Interrupt", ""), Some(Signal::Idle));
         for event in ["PostToolUseFailure", "StopFailure"] {
             assert!(
                 CLAUDE_EVENTS.contains(&event),

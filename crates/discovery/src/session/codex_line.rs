@@ -41,6 +41,14 @@ pub struct Payload<'a> {
     pub timestamp: Str<'a>,
     #[serde(borrow)]
     pub cwd: Str<'a>,
+    /// `session_meta` of a subagent: the session that spawned it, and what the
+    /// agent was called. Seen since 0.147, documented nowhere.
+    #[serde(borrow)]
+    pub parent_thread_id: Str<'a>,
+    #[serde(borrow)]
+    pub agent_nickname: Str<'a>,
+    #[serde(borrow)]
+    pub agent_path: Str<'a>,
     /// `turn_context`: the model, and how hard it was asked to think, under
     /// either of the two names Codex has used.
     #[serde(borrow)]

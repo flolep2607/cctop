@@ -4,7 +4,8 @@ use super::codex_line::{self, Line, Payload, TokenUsage};
 use super::extract;
 use super::lenient::{Lenient, Object, Str};
 use super::{
-    CodexRates, ContextUsage, Costs, Metrics, ModelBreakdown, Session, SessionData, Tokens,
+    CodexRates, ContextUsage, Costs, Metrics, ModelBreakdown, Session, SessionData, Subagent,
+    SubagentStatus, Tokens,
 };
 use crate::config::CODEX_DEFAULT_CTX;
 use crate::pricing;
@@ -338,7 +339,13 @@ fn normalise_exec_tool(name: String, mut args: Value) -> (String, Value) {
 pub fn list_sessions() -> Vec<Session> {
     // In parallel, which is why core asks per file rather than calling
     // `found::list`: discovery itself carries no thread pool.
-    found::rollouts()
+    let files = found::rollouts();
+    // Every head before any row, since a subagent's says which row it is part
+    // of; the reads are kept, so this is where the parallelism is worth most.
+    files.par_iter().for_each(|f| {
+        found::collect_static(f);
+    });
+    found::without_subagents(files)
         .into_par_iter()
         .map(|path| {
             let mut s = Session::from_found(found::discover(path));
@@ -366,8 +373,177 @@ struct RawBucket {
     output: u64,
 }
 
-/// Parse a Codex rollout into cost, token, and activity data.
+/// Parse a Codex session into cost, token, and activity data, its subagents'
+/// rollouts folded in: they have no rows of their own to be counted on.
 pub fn extract(path: &Path) -> SessionData {
+    let mut data = extract_one(path);
+    if data.error.is_none() {
+        for file in &super::transcript_files(path)[1..] {
+            fold_subagent(&mut data, file);
+        }
+    }
+    data
+}
+
+/// Add the subagent whose rollout is `file` to its session's figures and list.
+/// Its tool calls carry its id as their origin, as they do for Claude.
+///
+/// One that will not read costs its own figures, not the session's.
+fn fold_subagent(data: &mut SessionData, file: &Path) {
+    let child = extract_one(file);
+    if child.error.is_some() {
+        return;
+    }
+    add_usage(
+        &mut data.tokens,
+        &mut data.costs,
+        &child.tokens,
+        &child.costs,
+    );
+    for theirs in child.model_breakdown {
+        match data
+            .model_breakdown
+            .iter_mut()
+            .find(|m| m.model == theirs.model)
+        {
+            Some(ours) => {
+                add_usage(
+                    &mut ours.tokens,
+                    &mut ours.costs,
+                    &theirs.tokens,
+                    &theirs.costs,
+                );
+                ours.total += theirs.total;
+            }
+            None => data.model_breakdown.push(theirs),
+        }
+    }
+    for model in child.models {
+        if !data.models.contains(&model) {
+            data.models.push(model);
+        }
+    }
+    for (ours, theirs) in [
+        (&mut data.costs_by_day, &child.costs_by_day),
+        (&mut data.costs_by_hour, &child.costs_by_hour),
+    ] {
+        let ours = Arc::make_mut(ours);
+        for (key, models) in theirs.iter() {
+            for (model, cost) in models {
+                *ours
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(model.clone())
+                    .or_default() += cost;
+            }
+        }
+    }
+    for (ours, theirs) in [
+        (&mut data.tokens_by_day, child.tokens_by_day),
+        (&mut data.tokens_by_hour, child.tokens_by_hour),
+    ] {
+        for (key, models) in theirs {
+            for (model, tokens) in models {
+                *ours
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(model)
+                    .or_default() += tokens;
+            }
+        }
+    }
+    for (minute, cost) in child.costs_by_minute {
+        *data.costs_by_minute.entry(minute).or_default() += cost;
+    }
+    data.rates = data.rates.take().or(child.rates);
+
+    let head = found::collect_static(file);
+    let touched = crate::config::file_mtime_ms(file) as i64;
+    let quiet_at = touched + super::claude::SUBAGENT_QUIET_MS;
+    let running = util::now_ms() < quiet_at;
+    if running {
+        // Nothing is written when it stops, so the clock has to ask again.
+        data.recheck_at_ms = Some(data.recheck_at_ms.map_or(quiet_at, |at| at.min(quiet_at)));
+    }
+    let tool_count = child.metrics.tool_count;
+    add_calls(&mut data.metrics, child.metrics, &head.session_id);
+    data.subagents.push(Subagent {
+        agent_id: head.session_id,
+        agent_type: head.agent_nickname,
+        description: head
+            .agent_path
+            .strip_prefix("/root/")
+            .unwrap_or(&head.agent_path)
+            .to_string(),
+        model: child.last_model,
+        duration_ms: util::parse_ts(&head.started_at)
+            .map_or(0, |t| (touched - t.timestamp_millis()).max(0)),
+        started_at: Some(head.started_at).filter(|t| !t.is_empty()),
+        last_active: Some(util::ms_to_rfc3339(touched)),
+        status: match running {
+            true => SubagentStatus::Running,
+            false => SubagentStatus::Done,
+        },
+        cost: child.costs.total,
+        tool_count,
+        tokens: child.tokens.all_input() + child.tokens.output,
+        ..Default::default()
+    });
+}
+
+/// Add a subagent's calls to its session's. Without them no row would say which
+/// files it wrote, and a collision over one would go unseen.
+fn add_calls(ours: &mut Metrics, theirs: Metrics, agent_id: &str) {
+    ours.tool_count += theirs.tool_count;
+    ours.tool_errors += theirs.tool_errors;
+    ours.lines_added += theirs.lines_added;
+    ours.lines_removed += theirs.lines_removed;
+    ours.mcp_tool_count += theirs.mcp_tool_count;
+    for (name, count) in theirs.tools {
+        *ours.tools.entry(name).or_default() += count;
+    }
+    for name in theirs.mcp_tools {
+        if !ours.mcp_tools.contains(&name) {
+            ours.mcp_tools.push(name);
+        }
+    }
+    let mut seen = ours.web_searches.iter().cloned().collect();
+    for query in &theirs.web_searches {
+        extract::note_web(
+            &mut ours.web_searches,
+            &mut ours.web_search_count,
+            &mut seen,
+            query,
+        );
+    }
+    for (name, mut calls) in theirs.tool_details {
+        for call in &mut calls {
+            call.origin = Some(agent_id.to_string());
+        }
+        let list = ours.tool_details.entry(name).or_default();
+        list.append(&mut calls);
+        // By time before the cap, which keeps the tail as the newest.
+        list.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let excess = list.len().saturating_sub(crate::config::MAX_TOOL_DETAILS);
+        list.drain(..excess);
+    }
+}
+
+fn add_usage(tokens: &mut Tokens, costs: &mut Costs, t: &Tokens, c: &Costs) {
+    tokens.input += t.input;
+    tokens.input_total += t.input_total;
+    tokens.cached_input += t.cached_input;
+    tokens.output += t.output;
+    tokens.reasoning_output += t.reasoning_output;
+    tokens.total += t.total;
+    costs.input += c.input;
+    costs.cached_input += c.cached_input;
+    costs.output += c.output;
+    costs.total += c.total;
+}
+
+/// Parse one rollout, and nothing it spawned.
+fn extract_one(path: &Path) -> SessionData {
     let mut model = String::new();
     let mut reasoning_effort: Option<String> = None;
     let mut totals = Tokens::default();
@@ -388,6 +564,7 @@ pub fn extract(path: &Path) -> SessionData {
     let mut result_ts: HashMap<String, String> = HashMap::new();
     let mut failed_calls: HashSet<String> = HashSet::new();
     let mut ultracode_at: Option<String> = None;
+    let mut compactions = 0;
 
     let read = codex_line::for_each(path, |item| {
         let item_type = item.kind.or_empty();
@@ -413,6 +590,12 @@ pub fn extract(path: &Path) -> SessionData {
         };
         if typed.iter().any(|t| super::says_ultracode(t)) {
             super::latest(&mut ultracode_at, ts);
+        }
+
+        // Not the `context_compacted` event beside it, which some versions
+        // leave out.
+        if item_type == "compacted" {
+            compactions += 1;
         }
 
         if item_type == "turn_context"
@@ -625,6 +808,7 @@ pub fn extract(path: &Path) -> SessionData {
             last_model: model.clone(),
             reasoning_effort,
             ultracode_at,
+            compactions,
             models: if model.is_empty() {
                 vec![]
             } else {
@@ -677,6 +861,7 @@ pub fn extract(path: &Path) -> SessionData {
         last_model: model.clone(),
         reasoning_effort,
         ultracode_at,
+        compactions,
         models: vec![model.clone()],
         model_breakdown: vec![ModelBreakdown {
             model: model.clone(),
@@ -781,8 +966,18 @@ pub fn extract_last_tool(session: &Session) -> String {
     String::new()
 }
 
-/// A Codex session is its one rollout file.
-pub use super::delete_transcript as delete;
+/// Delete a session: its rollout, and those of the subagents its row counted,
+/// which would otherwise come back as rows of their own. Codex's own delete
+/// takes them too. The parent last, so a failure leaves a row to retry from.
+pub fn delete(session: &Session) -> std::io::Result<()> {
+    let Some(main) = &session.data_file else {
+        return Ok(());
+    };
+    super::transcript_files(main)
+        .iter()
+        .rev()
+        .try_for_each(std::fs::remove_file)
+}
 
 #[cfg(test)]
 mod tests {
@@ -790,6 +985,140 @@ mod tests {
     use crate::pricing::Provider;
     use cctop_discovery::session::codex::turn_ms;
     use serde_json::json;
+
+    /// A session is its rollout and its subagents': their spend is in its
+    /// totals, each is listed under it, and each can be opened and goes when
+    /// the session does.
+    #[test]
+    fn a_subagents_rollout_is_part_of_its_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = "0b000000-0000-4000-8000-000000000001";
+        let child = "0b000000-0000-4000-8000-000000000002";
+        let write = |id: &str, meta: Value| {
+            let path = dir
+                .path()
+                .join(format!("rollout-2026-08-20T03-18-17-{id}.jsonl"));
+            let lines = [
+                json!({"timestamp": "2026-08-20T03:18:17Z", "type": "session_meta", "payload": meta}),
+                json!({"timestamp": "2026-08-20T03:18:18Z", "type": "turn_context", "payload": {"model": "gpt-5.2"}}),
+                json!({"timestamp": "2026-08-20T03:18:19Z", "type": "event_msg", "payload": {
+                    "type": "token_count",
+                    "info": {"last_token_usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}},
+                }}),
+                json!({"timestamp": "2026-08-20T03:18:20Z", "type": "response_item", "payload": {
+                    "type": "custom_tool_call", "name": "apply_patch", "call_id": "c",
+                    "input": format!("*** Begin Patch\n*** Update File: {id}.rs\n+x\n*** End Patch"),
+                }}),
+                json!({"timestamp": "2026-08-20T03:18:21Z", "type": "response_item", "payload": {
+                    "type": "custom_tool_call_output", "call_id": "c",
+                    "output": json!({"output": "", "metadata": {"exit_code": 1}}).to_string(),
+                }}),
+                json!({"timestamp": "2026-08-20T03:18:22Z", "type": "response_item", "payload": {
+                    "type": "web_search_call", "action": {"query": id},
+                }}),
+            ];
+            std::fs::write(&path, lines.map(|l| format!("{l}\n")).concat()).expect("rollout");
+            path
+        };
+        let main = write(parent, json!({"id": parent, "cwd": "/w"}));
+        let alone = extract(&main);
+        let sub = write(
+            child,
+            json!({"id": child, "cwd": "/w", "timestamp": "2026-08-20T03:18:17Z",
+                "parent_thread_id": parent, "agent_nickname": "Hume", "agent_path": "/root/review"}),
+        );
+        let mut session = Session::new(Provider::Codex, parent.into());
+        session.data_file = Some(main.clone());
+        std::fs::File::options()
+            .write(true)
+            .open(&main)
+            .and_then(|f| f.set_modified(std::time::UNIX_EPOCH))
+            .expect("mtime");
+
+        // What a walk does first.
+        assert_eq!(
+            found::without_subagents(vec![main.clone(), sub.clone()]),
+            std::slice::from_ref(&main)
+        );
+        // The parent's own file stands still while the agent writes.
+        assert_eq!(
+            crate::session::effective_mtime_ms(&session),
+            crate::config::file_mtime_ms(&sub)
+        );
+        let mut data = extract(&main);
+        assert_eq!(data.tokens.total, 2 * alone.tokens.total);
+        assert!(alone.costs.total > 0.0);
+        assert!((data.costs.total - 2.0 * alone.costs.total).abs() < 1e-9);
+        let by_day: f64 = data.costs_by_day.values().flat_map(|m| m.values()).sum();
+        assert!((by_day - data.costs.total).abs() < 1e-9);
+        assert_eq!(data.model_breakdown.len(), 1);
+        let [agent] = data.subagents.as_slice() else {
+            panic!("{:?}", data.subagents);
+        };
+        assert_eq!(
+            (
+                agent.agent_id.as_str(),
+                agent.agent_type.as_str(),
+                agent.description.as_str()
+            ),
+            (child, "Hume", "review")
+        );
+        // Written just now, so it is running until it goes quiet.
+        assert_eq!(agent.status, SubagentStatus::Running);
+        assert!(data.recheck_at_ms.is_some());
+
+        // What it did counts too, each call credited to whoever made it.
+        let (all, own) = (&data.metrics, &alone.metrics);
+        assert_eq!((own.tool_errors, own.lines_added), (1, 1));
+        assert_eq!(all.tool_count, 2 * own.tool_count);
+        assert_eq!(all.tool_errors, 2 * own.tool_errors);
+        assert_eq!(all.lines_added, 2 * own.lines_added);
+        assert_eq!(all.web_searches, [parent, child]);
+        let origins: Vec<_> = all.tool_details["apply_patch"]
+            .iter()
+            .map(|d| d.origin.as_deref())
+            .collect();
+        assert_eq!(origins, [None, Some(child)]);
+        data.finalize();
+        let theirs = format!("{child}.rs");
+        assert!(
+            data.recent_writes.contains(&theirs),
+            "{:?}",
+            data.recent_writes
+        );
+
+        // Neither file has the watcher walking for a row still to come.
+        assert!(!session.accounts_for(&sub));
+        session.subagents = data.subagents.clone();
+        assert!(session.accounts_for(&main) && session.accounts_for(&sub));
+        assert_eq!(
+            session.subagent_stand_in(child).unwrap().data_file,
+            Some(sub.clone())
+        );
+        delete(&session).expect("deleted");
+        assert!(!main.exists() && !sub.exists());
+    }
+
+    /// A compaction is counted from its own record, once, whether or not the
+    /// event that announces it is there too.
+    #[test]
+    fn a_compaction_is_counted_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"timestamp":"t","type":"compacted","payload":{"message":""}}"#,
+                "\n",
+                r#"{"timestamp":"t","type":"event_msg","payload":{"type":"context_compacted"}}"#,
+                "\n",
+                r#"{"timestamp":"t","type":"compacted","payload":{"message":""}}"#,
+                "\n",
+            ),
+        )
+        .expect("rollout");
+        assert_eq!(extract(&path).compactions, 2);
+    }
 
     /// "Last" is the newest message, tool call or reasoning in the rollout. The
     /// token tallies and turn contexts after it, and Codex's own `developer`

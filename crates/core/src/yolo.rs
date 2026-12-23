@@ -51,8 +51,9 @@
 //! presses, through the same [`crate::actions::answer`], with every guard that
 //! has: only while the row says it is asking, never at a question with
 //! choices, never at a harness whose menu cctop has not driven, never at a row
-//! from another machine. Codex is answered this way always; whether it honours
-//! a decision from a hook has not been verified.
+//! from another machine. Codex is answered this way always: it documents the
+//! same decision from a hook, but one background server can run every Codex
+//! session, so the process half of the hook's match would not name one.
 //!
 //! For Claude it is only a fallback, for a hook that did not answer — a Claude
 //! Code too old to take the decision, hooks not reinstalled since an upgrade.

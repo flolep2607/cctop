@@ -463,6 +463,9 @@ pub fn effort_switch(text: &str) -> Option<bool> {
 /// every `.jsonl` still does, as it always has. A workflow can run hundreds of
 /// agents, and before this every one of them was missing from the session's
 /// spend, its subagent list, and the mtime that says it is still working.
+///
+/// Codex keeps a subagent's rollout among the sessions themselves, wherever
+/// the day it started put it: see [`codex::subagent_rollouts`].
 pub fn transcript_files(main: &Path) -> Vec<PathBuf> {
     let mut files = vec![main.to_path_buf()];
     let subagents_dir = subagents_dir(main);
@@ -478,6 +481,7 @@ pub fn transcript_files(main: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    files.extend(codex::subagent_rollouts(main));
     files
 }
 

@@ -124,7 +124,8 @@ pub(super) const CURSOR_EVENTS: &[&str] = &[
 /// Codex one. What it does not have is the pair of failure events: Codex's
 /// `PostToolUse` fires for a command that exited non-zero as well as one that
 /// succeeded, and a turn that dies has no second ending, so nothing here needs
-/// to close those out.
+/// to close those out. A turn stopped with Esc does have one, `Interrupt`; a
+/// Codex too old to know it, or any other name here, ignores the entry.
 ///
 /// `notify` stays installed alongside. It says only that a turn finished, but it
 /// says it without being trusted first, and until somebody has run `/hooks`
@@ -139,7 +140,9 @@ const CODEX_EVENTS: &[&str] = &[
     "SessionEnd",
     "PreCompact",
     "PostCompact",
+    "SubagentStart",
     "SubagentStop",
+    "Interrupt",
 ];
 
 /// The same list for the Antigravity CLI, which borrowed the names and not the
@@ -472,9 +475,10 @@ impl Harness {
                     },
                     shape: Shape::Nested,
                     events: CODEX_EVENTS,
-                    // ponytail: Codex keeps the key press. Its hooks take
-                    // Claude Code's shape, but whether it honours a decision
-                    // from one has not been checked against it.
+                    // ponytail: Codex keeps the key press. It documents the
+                    // same `allow` answer, but `cctop yolo-hook` also matches
+                    // the agent process, and one background server can run
+                    // every Codex session, so that would not tell them apart.
                     deciding: &[],
                 };
                 match project {
