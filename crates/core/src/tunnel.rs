@@ -213,7 +213,7 @@ pub fn start_while(
         Want::Quick => None,
     };
     let protocol = protocol();
-    let mut fallback = None;
+    let mut failed = None;
     if let Some(account) = account {
         let mut tries = 1;
         let opened = loop {
@@ -247,7 +247,7 @@ pub fn start_while(
                     runtime,
                 });
             }
-            Err(e) => fallback = Some(e.why),
+            Err(e) => failed = Some(e),
         }
     }
 
@@ -255,15 +255,8 @@ pub fn start_while(
     // second QUIC connection for masking a single-POP reconnect, and the page
     // reports a gap of its own anyway.
     let quick = Quick::new().with_protocol(protocol);
-    let opened = unless_stopped(&runtime, running, quick.open(Routes::new(port))).and_then(|r| {
-        r.map_err(|e| Failed {
-            transient: e.is_transient(),
-            why: match &fallback {
-                Some(why) => format!("{why}, and a quick tunnel failed too: {e}"),
-                None => e.to_string(),
-            },
-        })
-    });
+    let opened = unless_stopped(&runtime, running, quick.open(Routes::new(port)))
+        .and_then(|r| r.map_err(|e| no_quick_either(&e, failed.as_ref())));
     let handle = match opened {
         Ok(handle) => handle,
         Err(e) => {
@@ -276,12 +269,33 @@ pub fn start_while(
     Ok(Tunnel {
         url: handle.url().to_string(),
         kind: Kind::Quick,
-        fallback,
+        fallback: failed.map(|e| e.why),
         _shares: None,
         handle: Some(handle),
         _lock: None,
         runtime,
     })
+}
+
+/// Why there is no tunnel at all: the quick one's failure, after the account's
+/// when there is one.
+///
+/// Worth another try if either is. And whatever the quick tunnel's API
+/// answered is: a rate limit passes, and a page of HTML or a bad certificate
+/// is a captive portal's as often as Cloudflare's. That is judged here and not
+/// in `is_transient`, which the request's own quick retries go by — those
+/// would hammer a rate limit, where a later dial does not.
+fn no_quick_either(quick: &cctop_tunnel::Error, account: Option<&Failed>) -> Failed {
+    use cctop_tunnel::Error::{Api, ApiBusiness, ApiNonJson};
+    Failed {
+        transient: quick.is_transient()
+            || matches!(quick, Api(_) | ApiBusiness(_) | ApiNonJson { .. })
+            || account.is_some_and(|e| e.transient),
+        why: match account {
+            Some(e) => format!("{e}, and a quick tunnel failed too: {quick}"),
+            None => quick.to_string(),
+        },
+    }
 }
 
 /// How often the account's tunnel is tried before a quick one stands in.
@@ -1279,6 +1293,31 @@ fn edit_config(path: &Path, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> a
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// An account that failed on the network is worth dialling again whatever
+    /// became of the quick tunnel, and so is an API that is rate limiting.
+    #[test]
+    fn no_tunnel_at_all_is_retried_when_either_could_come_up() {
+        use cctop_tunnel::Error;
+        let account = |transient| Failed {
+            why: "account".into(),
+            transient,
+        };
+        let dead = Error::Refused("no".into());
+        assert!(no_quick_either(&dead, Some(&account(true))).transient);
+        assert!(!no_quick_either(&dead, Some(&account(false))).transient);
+        assert!(!no_quick_either(&dead, None).transient);
+
+        let limited = Error::ApiNonJson {
+            status: 429,
+            body_snippet: "slow down".into(),
+        };
+        assert!(
+            !limited.is_transient(),
+            "the request itself would hammer it"
+        );
+        assert!(no_quick_either(&limited, None).transient);
+    }
 
     /// A live end whose goodbye takes the runtime a few turns to say.
     struct Slow(std::sync::Arc<AtomicBool>);
