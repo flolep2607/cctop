@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "//": "oxlint stays on 1.86: by 1.99 it turns on react/refs and react/set-state-in-effect, which flag conversation.tsx, and --deny-warnings makes that fatal. Fix those hooks, then move it.",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && vite build --config vite.sw.config.ts",
@@ -31,7 +32,7 @@
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.7",
     "@vitejs/plugin-react": "^6.1.1",
-    "oxlint": "^1.81.0",
+    "oxlint": "~1.86.0",
     "shadcn": "^4.21.4",
     "tailwindcss": "^4.3.3",
     "typescript": "~6.0.2",

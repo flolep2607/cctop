@@ -1,0 +1,27 @@
+# Known vulnerabilities in what cctop ships: the crates in Cargo.lock and the
+# packages built into the web page. Weekly rather than on pull requests, because
+# an advisory arrives on its own schedule and should not fail a change that has
+# nothing to do with it. `.cargo/audit.toml` lists the ones passed over, and why.
+name: Audit
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+      # Even when the crates have failed, so one report does not hide the other.
+      - if: ${{ !cancelled() }}
+        run: npm audit --omit=dev --package-lock-only
+        working-directory: web

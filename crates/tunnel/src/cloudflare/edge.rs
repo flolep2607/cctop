@@ -9,7 +9,6 @@
 //! edge.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
@@ -123,13 +122,11 @@ fn build_dot_resolver() -> Result<TokioResolver, Error> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    opts.tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Discovery(format!("DoT TLS config: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    opts.tls_config = rustls::ClientConfig::builder_with_provider(crate::crypto_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Discovery(format!("DoT TLS config: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(builder.build())
 }
 

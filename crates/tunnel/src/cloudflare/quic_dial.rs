@@ -121,7 +121,7 @@ pub(crate) fn build_endpoint(edge: &EdgeSource) -> Result<Endpoint, Error> {
 pub(crate) fn install_crypto_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::crypto_provider().install_default();
     });
 }
 
@@ -172,7 +172,9 @@ pub(crate) fn edge_roots(edge: &EdgeSource) -> Result<RootCertStore, Error> {
 }
 
 fn finish_client_config(roots: RootCertStore) -> Result<ClientConfig, Error> {
-    let mut tls = RustlsClientConfig::builder()
+    let mut tls = RustlsClientConfig::builder_with_provider(crate::crypto_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Internal(format!("edge TLS config: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
