@@ -1,0 +1,258 @@
+#### Models
+
+# Models & pricing
+
+Grok Build supports frontier models from Anthropic, Google, SpaceXSI, and more. Grok Build is sold as part of [The X Subscription](/x-subscription/overview), one subscription for Grok, Grok Build, and X. Paid plans include a weekly pool of usage for included models, shared across Grok and Grok Build. Third-party models aren't included; on Premium and above you can use them at API list price, paid from prepaid credit.
+
+> [!NOTE]
+>
+> On Pro, Pro+, Ultra, Start, or a Teams Standard or Premium seat? Those are [legacy plans](/build/agents-window/account/pricing/legacy-cursor-plans). They keep working as they are, with two monthly usage pools and on-demand usage.
+
+## Plans
+
+| Plan | Included usage | Third-party models |
+| :--- | :--- | :--- |
+| **Free** | Limited | Not available |
+| **Plus** | Base | Not available |
+| **Premium** | 4x Plus | API list price, from prepaid credit |
+| **Super** | 15x Plus | API list price, from prepaid credit |
+| **Ultra** | 50x Plus | API list price, from prepaid credit |
+| **Teams** | Matches the seat's tier | API list price plus the [Grok Build Token Rate](#grok-build-token-rate) on eligible models |
+| **Enterprise** | Pooled | API list price plus the Grok Build Token Rate on eligible models |
+
+See [The X Subscription pricing](/x-subscription/pricing) for monthly and annual prices, which exclude tax.
+
+* **Free.** Agent and Chat with limited usage.
+* **Plus.** Agent with Grok Build's own models (Grok 4.7, Grok 4.6, Grok 4.5, and Composer 2.5) at fixed settings: Fast is off, effort is medium, and Grok 4.7 uses the 256k context window. Also Grok Chat, Voice, Imagine, Build, and Grok API access. No Auto, Cloud Agents, Automations, Bugbot, Origin, third-party models, or your own API keys.
+* **Premium.** Everything in Plus, with 4x the usage. Adds Cloud Agents and Automations, code hosting on [Origin](/build/agents-window/origin), code review with [Bugbot](/build/agents-window/bugbot), third-party models at API list price, and Grok Bot.
+* **Super.** Everything in Premium, with 15x Plus usage and priority model access at peak times.
+* **Ultra.** Everything in Super, with 50x Plus usage and earliest access to new products and models.
+
+Premium suits new Agent users, Super suits daily Agent users, and Ultra suits power users running several agents or Automations. See [grok.com/pricing](https://grok.com/pricing) for the full feature comparison, including Grok and X benefits.
+
+## Included usage
+
+Each paid plan includes one pool of usage for included models. The pool is shared across everything on your subscription: Agent in the editor, the Grok Build TUI, Cloud Agents, Grok Bot, and the Grok apps. It refreshes weekly, so one heavy day doesn't use up your month.
+
+Different models draw from the pool at different rates. Your remaining usage and next reset date are shown in your editor settings and under **Usage** at [grok.com/dashboard](https://grok.com/dashboard).
+
+### Included models
+
+The pool covers Grok 4.7, Grok 4.6, Grok 4.5, and Composer 2.5. On Teams and Enterprise plans, [Grok Build Router](/build/agents-window/cursor-router) picks among included models and third-party models for each Balance or Intelligence request based on your optimization mode; a third-party route bills as [third-party usage](#third-party-models).
+
+* Composer 2.5 (SpaceXSI): input $0.5/M, cache write -, cache read $0.2/M, output $2.5/M
+
+* Composer 2.5 (Fast) (SpaceXSI): input $3/M, cache write -, cache read $0.5/M, output $15/M
+
+* Grok 4.5 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M
+
+* Grok 4.5 (Fast) (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $18/M
+
+* Grok 4.6 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M
+
+* Grok 4.6 (Fast) (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M
+
+* Grok 4.7 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M
+
+* Grok 4.7 (Fast) (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M
+
+* Grok 4.7 500k (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M
+
+* Grok 4.7 500k (Fast) (SpaceXSI): input $6/M, cache write -, cache read $1.5/M, output $18/M
+
+These rates apply when you buy additional usage beyond the weekly pool.
+
+## Third-party models
+
+Third-party models like Claude and Gemini aren't part of the included pool. On Premium and above, they're available in Grok Build at the model's API list price from the first request, paid from your [prepaid credit](#top-ups-and-spending-caps). Plus and Free don't include third-party models.
+
+### Model pricing
+
+All prices are per million tokens:
+
+* Claude Fable 5.2 (Anthropic): input $8/M, cache write $10/M, cache read $0.2/M, output $40/M
+
+* Claude Haiku 5.5 (Anthropic): input $0.1/M, cache write $0.125/M, cache read $0.01/M, output $0.5/M
+
+* Claude Opus 5.5 (Anthropic): input $4/M, cache write $5/M, cache read $0.2/M, output $20/M
+
+* Claude Opus 5.6 (Anthropic): input $4/M, cache write $5/M, cache read $0.2/M, output $20/M
+
+* Claude Sonnet 5.5 (Anthropic): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
+
+* Claude Sonnet 5.6 (Anthropic): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
+
+* Gemini 3.1 Pro (Google): input $2/M, cache write -, cache read $0.2/M, output $12/M
+
+* Gemini 3.8 Flash (Google): input $0.75/M, cache write -, cache read $0.075/M, output $3.75/M
+
+* Gemini 4 Argon (Google): input $4/M, cache write -, cache read $0.2/M, output $20/M
+
+* Gemini 4 Carbon (Google): input $4/M, cache write -, cache read $0.2/M, output $20/M
+
+* Gemini 4 Hydrogen (Google): input $1.5/M, cache write -, cache read $0.075/M, output $7.5/M
+
+* Gemini 4 Neon (Google): input $3/M, cache write -, cache read $0.15/M, output $15/M
+
+* Gemini Helium (Google): input $1.5/M, cache write -, cache read $0.075/M, output $7.5/M
+
+* GPT-6 Astra (OpenAI): input $10/M, cache write $12.5/M, cache read $1/M, output $50/M
+
+* GPT-6 Luna (OpenAI): input $0.1/M, cache write $0.125/M, cache read $0.01/M, output $0.5/M
+
+* GPT-6 Sol (OpenAI): input $2/M, cache write $2.5/M, cache read $0.2/M, output $10/M
+
+* GPT-6.1 Sol (OpenAI): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
+
+* GPT-6.1 Terra (OpenAI): input $1/M, cache write $1.25/M, cache read $0.05/M, output $5/M
+
+* GPT-6.2 Astra (OpenAI): input $8/M, cache write $10/M, cache read $0.4/M, output $40/M
+
+* GPT-6.2 Sol (OpenAI): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
+
+* GPT-6.3 Astra (OpenAI): input $8/M, cache write $10/M, cache read $0.4/M, output $40/M
+
+* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free
+
+* Muse Wonder (Meta): input $4/M, cache write -, cache read $0.2/M, output $20/M
+
+Opting in to regional data residency incurs a 10% uplift on Model pricing for eligible Models. See [Privacy and Data Governance](/build/agents-window/enterprise/privacy-and-data-governance) for details on supported regions, Models, functions and data residency policies.
+
+### Older models
+
+These third-party models no longer appear in the model list. Some are retired, and some you can still pick in the model picker. A model you can still pick bills at these rates, the same way as the models above. All prices are per million tokens:
+
+* Amazon Ergo (Amazon): input $1.1/M, cache write -, cache read $0.033/M, output $3.3/M
+
+* Claude 4 Sonnet (Anthropic): input $3/M, cache write $3.75/M, cache read $0.3/M, output $15/M
+
+* Claude 4 Sonnet 1M (Anthropic): input $6/M, cache write $7.5/M, cache read $0.6/M, output $22.5/M
+
+* Claude 4.5 Haiku (Anthropic): input $1/M, cache write $1.25/M, cache read $0.1/M, output $5/M
+
+* Claude 4.5 Opus (Anthropic): input $5/M, cache write $6.25/M, cache read $0.5/M, output $25/M
+
+* Claude 4.5 Sonnet (Anthropic): input $3/M, cache write $3.75/M, cache read $0.3/M, output $15/M
+
+* Claude 4.6 Opus (Anthropic): input $5/M, cache write $6.25/M, cache read $0.5/M, output $25/M
+
+* Claude 4.6 Sonnet (Anthropic): input $3/M, cache write $3.75/M, cache read $0.3/M, output $15/M
+
+* Claude 4.7 Opus (Anthropic): input $5/M, cache write $6.25/M, cache read $0.5/M, output $25/M
+
+* Claude Fable 5 (Anthropic): input $10/M, cache write $12.5/M, cache read $1/M, output $50/M
+
+* Claude Fable 5.1 (Anthropic): input $10/M, cache write $12.5/M, cache read $0.25/M, output $50/M
+
+* Claude Opus 4.7 (fast mode) (Anthropic): input $30/M, cache write $37.5/M, cache read $3/M, output $150/M
+
+* Claude Opus 4.8 (Anthropic): input $5/M, cache write $6.25/M, cache read $0.5/M, output $25/M
+
+* Claude Opus 5 (Anthropic): input $5/M, cache write $6.25/M, cache read $0.5/M, output $25/M
+
+* Claude Sonnet 5 (Anthropic): input $2/M, cache write $2.5/M, cache read $0.2/M, output $10/M
+
+* DeepSeek V4.1 Flash 1017 (DeepSeek): input $0.3/M, cache write -, cache read $0.006/M, output $1.2/M
+
+* Gemini 2.5 Flash (Google): input $0.3/M, cache write -, cache read $0.03/M, output $2.5/M
+
+* Gemini 3 Flash (Google): input $0.5/M, cache write -, cache read $0.05/M, output $3/M
+
+* Gemini 3 Pro (Google): input $2/M, cache write -, cache read $0.2/M, output $12/M
+
+* Gemini 3 Pro Image Preview (Google): input $2/M, cache write -, cache read $0.2/M, output $12/M
+
+* Gemini 3.5 Flash (Google): input $1.5/M, cache write -, cache read $0.15/M, output $9/M
+
+* Gemini 3.5 Flash Lite (Google): input $0.3/M, cache write -, cache read $0.03/M, output $2.5/M
+
+* Gemini 3.6 Flash (Google): input $1.5/M, cache write -, cache read $0.15/M, output $7.5/M
+
+* Gemini 3.7 Flash (Google): input $0.75/M, cache write -, cache read $0.075/M, output $3.75/M
+
+* GLM 5.2 (Z.ai): input $1.4/M, cache write -, cache read $0.26/M, output $4.4/M
+
+* GLM 5.3 (Z.ai): input $1.4/M, cache write -, cache read $0.26/M, output $4.4/M
+
+* GLM 5.3 Flash (Z.ai): input $0.15/M, cache write -, cache read $0.029/M, output $0.5/M
+
+* Kimi K2.7 Code (Moonshot): input $0.95/M, cache write -, cache read $0.19/M, output $4/M
+
+* Kimi K3 (Moonshot): input $3/M, cache write -, cache read $0.3/M, output $15/M
+
+* Muse Spark 1.3 (Meta): input $1.25/M, cache write -, cache read $0.15/M, output $4.25/M
+
+## Top-ups and spending caps
+
+Top-ups add prepaid credit to your subscription. Credit pays for two kinds of additional usage:
+
+* **Third-party models** in Grok Build, from the first request, at API list price.
+* **included models beyond your weekly pool**, at the rates in the table above.
+
+Buy credit when you choose, or turn on **Auto Top-up** to refill when your balance drops below a threshold you set. A **monthly additional usage limit** caps how much paid additional usage you can consume each month, regardless of how much credit you hold. Manage all three under **Additional usage credits** at [grok.com/dashboard/billing](https://grok.com/dashboard/billing). On Teams, admins manage a shared prepaid balance and one cap for the whole team.
+
+### What happens when I reach my limit?
+
+When your weekly pool runs out, you can:
+
+* **Wait for the reset.** Your pool refreshes weekly.
+* **Use prepaid credit.** Keep working at the same per-model rates with top-ups or Auto Top-up.
+* **Upgrade your plan.** Move to a higher tier for a larger weekly pool.
+
+Requests are never downgraded in quality or speed. See [Usage and limits](/build/agents-window/help/models-and-usage/usage-limits) for how to check usage and what the limit notification means.
+
+## Teams
+
+Teams are priced per seat. Each member gets a Premium, Super, or Ultra seat at the same price and with the same weekly usage as the matching individual plan, and you can mix seat tiers on one team. Plus isn't available for teams.
+
+Team plans add centralized billing and administration, a team marketplace for internal rules, skills, and plugins, usage analytics, team-wide privacy mode enforcement, custom Chat data retention, and SAML/OIDC SSO. Enterprise adds pooled usage across Grok and Grok Build, invoicing, SCIM, granular spend controls, and advanced security controls.
+
+Grok Build recommends Teams for any customer that is happy self-serving and [Enterprise](https://cursor.com/contact-sales?source=docs-models-pricing) for customers that need priority support, pooled usage, invoicing, SCIM, or advanced security controls. Learn more about [Team pricing](/build/agents-window/account/teams/pricing).
+
+## Grok Build token rate
+
+On Teams and Enterprise plans, eligible third-party model requests include a Grok Build Token Rate of $0.25 per million tokens. This rate applies on top of model API pricing for additional usage and BYOK usage. Individual plans don't pay it.
+
+The rate applies when you select an eligible third-party model directly, and when Grok Build Router (Balance or Intelligence) routes to one. It applies to input tokens, output tokens, and cached tokens.
+
+The Grok Build Token Rate does not apply to included models, including Grok and Composer, or to Cost mode requests.
+
+The Grok Build Token Rate also does not apply to third-party models whose cache-read price is strictly below $0.10 per million tokens across every pricing tier. This exemption also applies when you use your own API key.
+
+## Auto modes
+
+Auto has three modes: Cost, Balance, and Intelligence. See [Grok Build Router](/build/agents-window/cursor-router) for how these modes work.
+
+Cost mode (classic Auto) bills as an included-model request and draws from your weekly pool whatever model serves it. On Teams and Enterprise with Grok Build Router on, Balance and Intelligence bill at the routed model's list price: a route to an included model draws from the weekly pool, and a route to a third-party model is third-party usage paid from prepaid credit. Individual plans have Cost mode only. See [Model pricing](#model-pricing) for per-model rates. On Teams and Enterprise, a Balance or Intelligence route to a third-party model also incurs the [Grok Build Token Rate](#grok-build-token-rate) unless its cache-read price is strictly below $0.10 per million tokens across every pricing tier. Cost mode does not.
+
+## Legacy plans
+
+Hobby, Start, Pro, Pro+, Ultra, and Teams Standard and Premium seats continue for existing customers. They include two monthly usage pools, Included Models and Other Models, and use on-demand usage instead of top-ups. See [Legacy plans](/build/agents-window/account/pricing/legacy-cursor-plans) for how they work and how they map to The X Subscription.
+
+## Legacy request-based pricing
+
+### Max mode
+
+Max Mode is available only on legacy request-based plans. It extends a model's context window beyond the default limit and is billed at the model's API rate plus 20%. See [Max Mode on legacy plans](/build/agents-window/help/ai-features/max-mode) for details.
+
+## FAQ
+
+**Is my weekly pool shared with Grok?**
+
+Yes. Grok Chat, Imagine, Voice, Grok Bot, and Grok Build all draw from the same weekly pool for included models. Usage rates vary by product. The Grok API is billed separately and doesn't draw from the pool.
+
+**Can I use third-party models on Plus?**
+
+No. Plus includes Grok Build's own models only (Grok 4.7, Grok 4.6, Grok 4.5, and Composer 2.5), at fixed settings. Upgrade to Premium or higher to use third-party models, billed at API list price from prepaid credit, and to choose Fast mode and effort levels.
+
+**Which models skip the Grok Build Token Rate?**
+
+On Teams and Enterprise, third-party models whose cache-read price is strictly below $0.10 per million tokens across every pricing tier are exempt, including when you use your own API key. included models and Cost mode requests are also exempt. Individual plans don't pay the rate.
+
+**Where are models hosted?**
+
+Models are hosted by the model provider, a trusted partner, or Grok Build. See the list of [sub-processors](https://trust.cursor.com/subprocessors) for details.
+
+**Where can I find pricing terms?**
+
+For enterprise pricing details, billing terms, and fee calculations, see the [Pricing Policy](https://cursor.com/terms/pricing).

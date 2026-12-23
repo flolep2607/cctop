@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://code.claude.com/docs/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://code.claude.com/docs/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -13,6 +21,8 @@ Claude Code provides analytics dashboards to help organizations understand devel
 | Claude for Teams / Enterprise | [claude.ai/analytics/claude-code](https://claude.ai/analytics/claude-code) | Usage metrics, contribution metrics with GitHub integration, leaderboard, data export | [Details](#access-analytics-for-team-and-enterprise) |
 | API (Claude Console) | [platform.claude.com/claude-code](https://platform.claude.com/claude-code) | Usage metrics, spend tracking, team insights | [Details](#access-analytics-for-api-customers) |
 
+Code Review has its own dashboard. For review activity and spend, see [View usage](https://code.claude.com/docs/en/code-review-costs.md#view-usage).
+
 ## Access analytics for Team and Enterprise
 
 Navigate to [claude.ai/analytics/claude-code](https://claude.ai/analytics/claude-code). Admins and Owners can view the dashboard.
@@ -21,90 +31,71 @@ The Team and Enterprise dashboard includes:
 
 * **Usage metrics**: lines of code accepted, suggestion accept rate, daily active users and sessions
 * **Contribution metrics**: PRs and lines of code shipped with Claude Code assistance, with [GitHub integration](#enable-contribution-metrics)
-* **Leaderboard**: top contributors ranked by Claude Code usage
+* **Leaderboard**: top contributors by pull requests or lines of code
 * **Data export**: download contribution data as CSV for custom reporting
 
-For per-user token counts and cost estimates, configure [OpenTelemetry export](/docs/en/monitoring-usage), or export the [spend report](https://support.claude.com/en/articles/12883420-view-usage-analytics-for-team-and-enterprise-plans) from your organization's analytics settings, which lists token usage and estimated usage-credit spend per user and per model.
+For per-user token counts and cost estimates, configure [OpenTelemetry export](https://code.claude.com/docs/en/monitoring-usage.md), or export the [spend report](https://support.claude.com/en/articles/12883420-view-usage-analytics-for-team-and-enterprise-plans) from your organization's analytics settings, which lists token usage and estimated usage-credit spend per user and per model.
 
 ### Enable contribution metrics
 
-<Note>
-  Contribution metrics are in public beta and available on Claude for Teams and Claude for Enterprise plans. These metrics only cover users within your claude.ai organization. Usage through the Claude Console API or third-party integrations is not included.
-</Note>
+> [!NOTE]
+>
+> Contribution metrics are in public beta and available on Claude for Teams and Claude for Enterprise plans. These metrics only cover users within your claude.ai organization. Usage through the Claude Console API or third-party integrations is not included.
 
 Usage and adoption data is available for all Claude for Teams and Claude for Enterprise accounts. Contribution metrics require additional setup to connect your GitHub organization.
 
 You need the Owner role to configure analytics settings. A GitHub admin must install the GitHub app.
 
-<Warning>
-  Contribution metrics are not available for organizations with [Zero Data Retention](/docs/en/zero-data-retention) enabled. The analytics dashboard will show usage metrics only.
-</Warning>
+> [!WARNING]
+>
+> Contribution metrics are not available for organizations with [Zero Data Retention](https://code.claude.com/docs/en/zero-data-retention.md) enabled. The analytics dashboard will show usage metrics only.
 
-<Steps>
-  <Step title="Install the GitHub app">
-    A GitHub admin installs the Claude GitHub app on your organization's GitHub account at [github.com/apps/claude](https://github.com/apps/claude).
-  </Step>
+**1. Install the GitHub app**
 
-  <Step title="Enable Claude Code analytics">
-    A Claude Owner navigates to [claude.ai/admin-settings/claude-code](https://claude.ai/admin-settings/claude-code) and enables the Claude Code analytics feature.
-  </Step>
+A GitHub admin installs the Claude GitHub app on your organization's GitHub account at [github.com/apps/claude](https://github.com/apps/claude).
 
-  <Step title="Enable GitHub analytics">
-    On the same page, enable the "GitHub analytics" toggle.
-  </Step>
+**2. Enable Claude Code analytics**
 
-  <Step title="Authenticate with GitHub">
-    Complete the GitHub authentication flow and select which GitHub organizations to include in the analysis.
-  </Step>
-</Steps>
+A Claude Owner navigates to [claude.ai/admin-settings/claude-code](https://claude.ai/admin-settings/claude-code) and enables the Claude Code analytics feature.
 
-Data typically appears within 24 hours after enabling, with daily updates. If no data appears, you may see one of these messages:
+**3. Enable GitHub analytics**
 
-* **"GitHub app required"**: install the GitHub app to view contribution metrics
-* **"Data processing in progress"**: check back in a few days and confirm the GitHub app is installed if data doesn't appear
+On the same page, enable the "GitHub analytics" toggle.
 
-Contribution metrics support GitHub Cloud and GitHub Enterprise Server.
+**4. Authenticate with GitHub**
+
+Complete the GitHub authentication flow and select which GitHub organizations to include in the analysis.
+
+Data typically appears within 24 hours after enabling, with daily updates. If you see a "Data processing in progress" message, check back in a few days. If data still doesn't appear, ask a GitHub admin to confirm that the Claude GitHub app is installed.
+
+Contribution metrics cover repositories hosted on github.com. For repositories on [GitHub Enterprise Server](https://code.claude.com/docs/en/github-enterprise-server.md), the analytics dashboard shows usage metrics only.
 
 ### Review summary metrics
 
-<Note>
-  These metrics are deliberately conservative and represent an underestimate of Claude Code's actual impact. Only lines and PRs where there is high confidence in Claude Code's involvement are counted.
-</Note>
+> [!NOTE]
+>
+> These metrics are deliberately conservative and represent an underestimate of Claude Code's actual impact. Only lines and PRs where there is high confidence in Claude Code's involvement are counted.
 
-The dashboard displays these summary metrics at the top:
+The dashboard displays these summary metrics:
 
-* **PRs with CC**: total count of merged pull requests that contain at least one line of code written with Claude Code
-* **Lines of code with CC**: total lines of code across all merged PRs that were written with Claude Code assistance. Only "effective lines" are counted: lines with more than 3 characters after normalization, excluding empty lines and lines with only brackets or trivial punctuation.
-* **PRs with Claude Code (%)**: percentage of all merged PRs that contain Claude Code-assisted code
+* **PRs with Claude Code**: merged pull requests that contain at least one line of code written with Claude Code. One card shows the count, and one shows the share of all merged PRs
+* **LOC with Claude Code**: total lines of code (LOC) across all merged PRs that were written with Claude Code assistance. Only "effective lines" are counted: lines with more than 3 characters after normalization.
 * **Suggestion accept rate**: percentage of times users accept Claude Code's code editing suggestions, including Edit, Write, and NotebookEdit tool usage
-* **Lines of code accepted**: total lines of code written by Claude Code that users have accepted in their sessions. This excludes rejected suggestions and does not track subsequent deletions.
+* **Lines of code accepted**: total lines of code that Claude Code's Edit and Write tools added or removed in accepted edits. This excludes rejected suggestions, and lines deleted later don't reduce the total.
 
 ### Explore the charts
 
 The dashboard includes several charts to visualize trends over time.
 
-#### Track adoption
-
-The Adoption chart shows daily usage trends:
-
-* **users**: daily active users
-* **sessions**: number of active Claude Code sessions per day
-
 #### Measure PRs per user
 
-This chart displays individual developer activity over time:
-
-* **PRs per user**: total number of PRs merged per day divided by daily active users
-* **users**: daily active users
+**Total PRs per user** is the number of PRs merged per day divided by daily active users.
 
 Use this to understand how individual productivity changes as Claude Code adoption increases.
 
 #### View pull requests breakdown
 
-The Pull requests chart shows a daily breakdown of merged PRs:
-
-* **PRs with CC**: pull requests containing Claude Code-assisted code
-* **PRs without CC**: pull requests without Claude Code-assisted code
+The **PRs with Claude Code** chart compares each day's merged PRs with Claude Code to **All PRs**.
 
 Toggle to **Lines of code** view to see the same breakdown by lines of code rather than PR count.
 
@@ -131,8 +122,6 @@ When a pull request is merged:
 4. Metrics are calculated for AI-assisted lines and total lines
 
 Before comparison, lines are normalized: whitespace is trimmed, multiple spaces are collapsed, quotes are standardized, and text is converted to lowercase.
-
-Merged pull requests containing Claude Code-assisted lines are labeled as `claude-code-assisted` in GitHub.
 
 #### Time window
 
@@ -162,7 +151,7 @@ Use contribution metrics to demonstrate ROI, identify adoption patterns, and fin
 
 #### Monitor adoption
 
-Track the Adoption chart and user counts to identify:
+Track the **Users** and **Sessions** charts to identify:
 
 * Active users who can share best practices
 * Overall adoption trends across your organization
@@ -173,7 +162,7 @@ Track the Adoption chart and user counts to identify:
 Contribution metrics help answer "Is this tool worth the investment?" with data from your own codebase:
 
 * Track changes in PRs per user over time as adoption increases
-* Compare PRs and lines of code shipped with vs. without Claude Code
+* Compare PRs and lines of code shipped with Claude Code to all PRs and lines of code
 * Use alongside [DORA metrics](https://dora.dev/), sprint velocity, or other engineering KPIs to understand changes from adopting Claude Code
 
 #### Identify power users
@@ -188,37 +177,35 @@ The Leaderboard helps you find team members with high Claude Code adoption who c
 
 On the Enterprise plan, the [Claude Enterprise Analytics API](https://platform.claude.com/docs/en/api/admin/analytics) returns per-user engagement, usage, and cost reports for your organization across Claude surfaces, including Claude Code. A Primary Owner creates a key with the `read:analytics` scope at [claude.ai/analytics/api-keys](https://claude.ai/analytics/api-keys). The API is not available on the Teams plan.
 
-To query contribution data through GitHub instead, search for PRs labeled with `claude-code-assisted`.
-
 ## Access analytics for API customers
 
-API customers using the Claude Console can access analytics at [platform.claude.com/claude-code](https://platform.claude.com/claude-code). You need the UsageView permission to access the dashboard, which is granted to Developer, Billing, Admin, Owner, and Primary Owner roles. To pull the same daily per-user metrics programmatically, use the [Claude Code Analytics API](https://platform.claude.com/docs/en/build-with-claude/claude-code-analytics-api) with an Admin API key.
+API customers using the Claude Console can access analytics at [platform.claude.com/claude-code](https://platform.claude.com/claude-code). The Developer, Billing, Admin, Owner, and Primary Owner roles can open the dashboard. To pull daily per-user metrics programmatically, use the [Claude Code Analytics API](https://platform.claude.com/docs/en/build-with-claude/claude-code-analytics-api) with an Admin API key.
 
-<Note>
-  Contribution metrics with GitHub integration are not currently available for API customers. The Console dashboard shows usage and spend metrics only.
-</Note>
+> [!NOTE]
+>
+> Contribution metrics with GitHub integration are not currently available for API customers. The Console dashboard shows usage and spend metrics only.
 
 The Console dashboard displays:
 
-* **Lines of code accepted**: total lines of code written by Claude Code that users have accepted in their sessions. This excludes rejected suggestions and does not track subsequent deletions.
+* **Lines of code accepted**: total lines of code that Claude Code's Edit and Write tools added or removed in accepted edits. This excludes rejected suggestions, and lines deleted later don't reduce the total.
 * **Suggestion accept rate**: percentage of times users accept code editing tool usage, including Edit, Write, and NotebookEdit tools.
-* **Activity**: daily active users and sessions shown on a chart.
-* **Spend**: daily API costs in dollars alongside user count.
+* **Active users** and **Sessions**: daily counts of active users and Claude Code sessions.
+* **Spend**: daily API costs in dollars.
 
 ### View team insights
 
-The team insights table shows per-user metrics:
+The team insights table shows these per-user columns for the date range you select at the top of the dashboard, by default the last 30 days:
 
-* **Members**: all users who have authenticated to Claude Code. API key users display by key identifier, OAuth users display by email address.
-* **Spend this month**: per-user total API costs for the current month.
-* **Lines this month**: per-user total of accepted code lines for the current month.
+* **Members**: users and API keys with reported Claude Code usage in that range. API key users display by key name, and OAuth users by email address.
+* **Spend**: per-user total API costs.
+* **Lines accepted**: per-user total of lines that the Edit and Write tools added or removed in accepted edits.
 
-<Note>
-  Spend figures in the Console dashboard are estimates for analytics purposes. For actual costs, refer to your billing page.
-</Note>
+> [!NOTE]
+>
+> Spend figures in the Console dashboard are estimates for analytics purposes. For actual costs, refer to the [Cost page](https://platform.claude.com/cost).
 
 ## Related resources
 
-* [Monitoring with OpenTelemetry](/docs/en/monitoring-usage): export real-time metrics and events to your observability stack
-* [Manage costs effectively](/docs/en/costs): set spend limits and optimize token usage
-* [Permissions](/docs/en/permissions): configure roles and permissions
+* [Monitoring with OpenTelemetry](https://code.claude.com/docs/en/monitoring-usage.md): export real-time metrics and events to your observability stack
+* [Manage costs effectively](https://code.claude.com/docs/en/costs.md): set spend limits and optimize token usage
+* [Permissions](https://code.claude.com/docs/en/permissions.md): configure roles and permissions
