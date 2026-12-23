@@ -464,6 +464,10 @@ mod tests {
                 .env("XDG_RUNTIME_DIR", &theirs)
                 .spawn()
                 .unwrap();
+            // A process just started reads as having no environment for a moment.
+            assert!(crate::test_wait::waits_for(|| {
+                crate::drive::value_of(agent.id(), "HOME").is_some()
+            }));
             let dirs = runtimes_of(agent.id());
             let _ = agent.kill();
             let _ = agent.wait();
