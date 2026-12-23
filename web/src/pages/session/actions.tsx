@@ -50,6 +50,21 @@ export function Actions({
     copyText(reportMarkdown(r))
       .then(() => toast.success("Copied this report as markdown"))
       .catch((e) => toast.error("Copy failed: " + String(e?.message || e)));
+  const handoffs = (className?: string) =>
+    targets.map((t) => (
+      <DropdownMenuItem
+        key={t.label}
+        className={className}
+        onSelect={() => run("handoff", { agent: t.agent, account: t.account ?? "" }, "Handoff")}
+      >
+        <span>{t.agent}</span>
+        {/* Named whenever there is one, as the terminal's picker does: it is
+            the half of the pair that says whose subscription is spent. */}
+        {t.account && (
+          <span className="text-muted-foreground ml-auto pl-4 text-xs whitespace-nowrap">as {t.account}</span>
+        )}
+      </DropdownMenuItem>
+    ));
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {CAN_ACT && (
@@ -68,7 +83,7 @@ export function Actions({
         </Tooltip>
       )}
       {CAN_ACT && (
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => run("resume", {}, "Resume")} title="Start this session's harness back up on this transcript">
+        <Button variant="outline" size="sm" className="phone:hidden" disabled={busy} onClick={() => run("resume", {}, "Resume")} title="Start this session's harness back up on this transcript">
           <Play />
           {running ? "Reattach" : "Resume"}
         </Button>
@@ -76,7 +91,7 @@ export function Actions({
       {CAN_ACT && targets.length > 0 && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm" disabled={busy}>
+            <Button variant="outline" size="sm" className="phone:hidden" disabled={busy}>
               <Forward />
               Hand off
               <ChevronDown />
@@ -84,19 +99,7 @@ export function Actions({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-60">
             <DropdownMenuLabel className="text-muted-foreground text-xs font-normal">Hand this session to another agent or account</DropdownMenuLabel>
-            {targets.map((t) => (
-              <DropdownMenuItem
-                key={t.label}
-                onSelect={() => run("handoff", { agent: t.agent, account: t.account ?? "" }, "Handoff")}
-              >
-                <span>{t.agent}</span>
-                {/* Named whenever there is one, as the terminal's picker does: it is
-                    the half of the pair that says whose subscription is spent. */}
-                {t.account && (
-                  <span className="text-muted-foreground ml-auto pl-4 text-xs whitespace-nowrap">as {t.account}</span>
-                )}
-              </DropdownMenuItem>
-            ))}
+            {handoffs()}
           </DropdownMenuContent>
         </DropdownMenu>
       )}
@@ -107,6 +110,18 @@ export function Actions({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-64">
+          {/* A phone's one row holds the terminal and this menu; the other
+              two actions are at the top of it there. */}
+          {CAN_ACT && (
+            <DropdownMenuItem className="desk:hidden" disabled={busy} onSelect={() => run("resume", {}, "Resume")}>
+              <Play /> {running ? "Reattach" : "Resume"}
+            </DropdownMenuItem>
+          )}
+          {CAN_ACT && targets.length > 0 && (
+            <DropdownMenuLabel className="text-muted-foreground text-xs font-normal desk:hidden">Hand off to</DropdownMenuLabel>
+          )}
+          {CAN_ACT && handoffs("desk:hidden")}
+          {CAN_ACT && <DropdownMenuSeparator className="desk:hidden" />}
           <DropdownMenuItem onSelect={copyMd}>
             <Copy /> Copy report as markdown
           </DropdownMenuItem>
@@ -139,7 +154,7 @@ export function Actions({
         </DropdownMenuContent>
       </DropdownMenu>
       {r.cost && (
-        <Badge variant="outline" className="font-mono font-normal">
+        <Badge variant="outline" className="font-mono font-normal phone:hidden">
           {costLabel(r.cost)}
         </Badge>
       )}

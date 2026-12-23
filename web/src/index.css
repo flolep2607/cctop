@@ -21,6 +21,14 @@
 }
 
 @custom-variant dark (&:is(.dark *));
+/* `short` is a phone on its side: plenty of width, no height to stack rows in.
+   `phone` is one held either way, and `desk` is everything else. */
+@custom-variant short (@media (max-height: 30rem) and (width >= 40rem));
+@custom-variant phone {
+  @media (width < 40rem) { @slot; }
+  @media (max-height: 30rem) { @slot; }
+}
+@custom-variant desk (@media (width >= 40rem) and (min-height: 30.01rem));
 
 @theme inline {
     --font-heading: var(--font-sans);
@@ -212,6 +220,13 @@
 [data-density="compact"] .turn { @apply py-1.5; }
 [data-density="compact"] .md { @apply text-[13px]; }
 [data-density="compact"] .md > * + * { @apply mt-1.5; }
+
+/* Typing an answer on a phone: the keyboard leaves half a screen, and a prompt
+   waiting above the box would push the box itself off it. The tabs and the
+   find bar give their rows up until the box is left. */
+@media (width < 40rem) and (pointer: coarse) {
+  main:has([data-composer] input:focus) [data-yields] { display: none; }
+}
 
 /* A tile whose agent is waiting on you breathes, so it is seen across the grid. */
 @keyframes ask {

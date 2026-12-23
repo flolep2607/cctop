@@ -26,7 +26,7 @@ export function AppShell({ children, right, live }: { children: ReactNode; right
   const [pathname, navigate] = useLocation();
   const current = (p: string) => (p === "/" ? pathname === "/" : pathname.startsWith(p));
   return (
-    <div className="flex h-dvh flex-col">
+    <div className="flex h-[var(--app-h,100dvh)] flex-col">
       <header className="bg-background/80 supports-backdrop-filter:backdrop-blur flex h-12 shrink-0 items-center gap-1 border-b px-3 sm:gap-3 sm:px-4">
         <Link
           href="/"

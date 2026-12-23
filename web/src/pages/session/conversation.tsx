@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ChevronDown, ChevronUp, ChevronsDownUp, ChevronsUpDown, Rows3, Rows4, Search } from "lucide-react";
+import { ArrowDown, ChevronDown, ChevronUp, ChevronsDownUp, ChevronsUpDown, ListFilter, Rows3, Rows4, Search } from "lucide-react";
 import { toast } from "sonner";
 import { OPENING_QUERY, withToken } from "@/lib/config";
 import { copyText } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
@@ -250,10 +251,15 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
   const unsupported = meta && !meta.supported;
   const fresh = base !== null ? turns.filter((t) => t.seq > base).length : 0;
 
+  // One line on a phone: the match arrows while there is a search, the
+  // toggles as icons while there is not.
+  const walk = q ? "" : "max-sm:hidden";
+  const toggles = q ? "max-sm:hidden" : "";
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* The find bar and the conversation-wide toggles. */}
-      <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
+      <div data-yields="" className="flex flex-wrap items-center gap-2 px-4 pb-2">
         <div className="relative min-w-40 flex-1">
           <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
           <Input
@@ -273,7 +279,7 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
               }
             }}
             placeholder="Find in the conversation…"
-            className="h-8 pl-8"
+            className="h-8 pl-8 pointer-coarse:h-11"
             aria-label="Find in the conversation"
           />
         </div>
@@ -283,17 +289,17 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
             {earlier > 0 && " · earlier not searched"}
           </span>
         )}
-        <Button variant="outline" size="icon-sm" disabled={!hits.length} onClick={() => seek(-1)} aria-label="Previous match">
+        <Button variant="outline" size="icon-sm" className={walk} disabled={!hits.length} onClick={() => seek(-1)} aria-label="Previous match">
           <ChevronUp />
         </Button>
-        <Button variant="outline" size="icon-sm" disabled={!hits.length} onClick={() => seek(1)} aria-label="Next match">
+        <Button variant="outline" size="icon-sm" className={walk} disabled={!hits.length} onClick={() => seek(1)} aria-label="Next match">
           <ChevronDown />
         </Button>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="outline" size="sm" onClick={() => setOpenTools(!openTools)} aria-pressed={openTools}>
+            <Button variant="outline" size="sm" className={toggles} onClick={() => setOpenTools(!openTools)} aria-pressed={openTools}>
               {openTools ? <ChevronsDownUp /> : <ChevronsUpDown />}
-              Tools
+              <span className="max-sm:sr-only">Tools</span>
             </Button>
           </TooltipTrigger>
           <TooltipContent>{openTools ? "Close" : "Open"} every tool call <Kbd>t</Kbd></TooltipContent>
@@ -303,6 +309,7 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
             <Button
               variant="outline"
               size="icon-sm"
+              className="max-sm:hidden"
               onClick={() => setDensity(density === "compact" ? "comfortable" : "compact")}
               aria-label={"Density: " + density}
             >
@@ -311,9 +318,20 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
           </TooltipTrigger>
           <TooltipContent>Density: {density}</TooltipContent>
         </Tooltip>
+        <Button
+          variant="outline"
+          size="icon-sm"
+          className={cn("aria-pressed:bg-muted sm:hidden", toggles)}
+          onClick={() => setScope(scope === "main" ? "everything" : "main")}
+          aria-pressed={scope === "main"}
+          aria-label="Main agent only"
+        >
+          <ListFilter />
+        </Button>
         <Tooltip>
           <TooltipTrigger asChild>
             <ToggleGroup
+              className="max-sm:hidden"
               type="single"
               variant="outline"
               size="sm"
