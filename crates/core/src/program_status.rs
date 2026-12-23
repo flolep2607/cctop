@@ -156,6 +156,11 @@ mod tests {
             read(&["blocked", "question", "claude-code"]),
             Some((Signal::NeedsInput, true))
         );
+        // A sign-in menu, where Allow would pick whichever way in is first.
+        assert_eq!(
+            read(&["blocked", "auth", "claude-code"]),
+            Some((Signal::NeedsInput, true))
+        );
         for done in ["idle", "done", "error"] {
             assert_eq!(read(&[done, "", ""]), Some((Signal::Idle, false)), "{done}");
         }
