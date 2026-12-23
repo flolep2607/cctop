@@ -79,13 +79,13 @@ pub const MAX_DEPTH: u32 = 2;
 /// ([`opening_argv`](crate::handoff::opening_argv)). Typing the prompt into a
 /// harness that takes none would race its start-up, which
 /// [`actions`](crate::actions)' handoff documents.
-pub const SPAWNABLE: [&str; 4] = ["claude", "codex", "devin", "opencode"];
+pub const SPAWNABLE: [&str; 5] = ["claude", "codex", "devin", "opencode", "agy"];
 
 /// Flags that start a harness with more permission than its own default.
 ///
 /// [`escalates`] refuses an argv carrying any of them. Nothing in [`plan`]
 /// adds one; the list is what stops a later edit from doing so quietly.
-const ESCALATING: [&str; 9] = [
+const ESCALATING: [&str; 10] = [
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
     "--permission-mode",
@@ -95,6 +95,7 @@ const ESCALATING: [&str; 9] = [
     "--sandbox",
     "--ask-for-approval",
     "--approval-mode",
+    "--mode",
 ];
 
 /// Whether `[settings] mcp_drive = true`.
@@ -588,7 +589,7 @@ mod tests {
                 plan.argv
                     .iter()
                     .filter(|a| a.starts_with('-'))
-                    .all(|a| a == "--" || a == "--prompt"),
+                    .all(|a| matches!(a.as_str(), "--" | "--prompt" | "--prompt-interactive")),
                 "{harness}: {:?}",
                 plan.argv
             );
@@ -596,8 +597,9 @@ mod tests {
         for bypass in crate::launch_opts::permissions_for("claude")
             .iter()
             .chain(crate::launch_opts::permissions_for("codex"))
+            .chain(crate::launch_opts::permissions_for("agy"))
         {
-            for agent in ["claude", "codex"] {
+            for agent in ["claude", "codex", "agy"] {
                 let options = crate::launch_opts::Options {
                     model: None,
                     permissions: *bypass,
