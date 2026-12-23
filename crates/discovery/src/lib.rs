@@ -80,6 +80,8 @@ mod agents;
 // Hidden, like every module below: public for cctop-core, which is another
 // crate, and shaped by cctop's needs rather than by this crate's interface.
 #[doc(hidden)]
+pub mod archive;
+#[doc(hidden)]
 pub mod mounts;
 #[doc(hidden)]
 pub mod paths;

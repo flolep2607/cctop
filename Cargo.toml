@@ -223,6 +223,16 @@ base64 = "0.22"
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 hkdf = "0.12.4"
 tar = "0.4.46"
+# `cctop archive`: finished subagents' transcripts compressed, and packed once
+# their conversation is gone. A C library, already built the way ring is, about
+# 710 KB of the binary; the pure Rust encoders stop at a fraction of the ratio.
+# Without the default features: no legacy formats, no dictionary builder.
+zstd = { version = "0.14.3", default-features = false }
+# And the images in them, which zstd cannot make smaller, as lossy WebP. The
+# `image` crate only writes the lossless kind. A C library again, its encoder
+# alone linked, about 480 KB; the decoder that checks it is `image`'s own, in
+# Rust, and already there.
+libwebp-sys = { version = "0.14.5", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 # How many colours the terminal can show, read from the environment the way
 # `TERM`/`COLORTERM`/`FORCE_COLOR` conventions intend, and the 256→16 table the

@@ -330,6 +330,10 @@ pub struct Session {
     /// sessions. A row that knows it is a copy can be hidden from a list, or
     /// shown as a continuation of the row it came from.
     pub converted_from: Option<crate::convert::Provenance>,
+    /// The conversation is gone and this is its subagents, read from the
+    /// archive (see [`crate::archive`]): what they spent and said still counts,
+    /// and there is nothing to resume.
+    pub leftover: bool,
 
     /// Absolute paths this session has written recently, newest first.
     ///
@@ -619,6 +623,7 @@ impl Session {
             permission: None,
             yolo: None,
             converted_from: None,
+            leftover: false,
             recent_writes: Vec::new(),
             stuck: Default::default(),
             recent_minutes: Vec::new(),
@@ -767,7 +772,8 @@ impl Session {
         // A `_pid_` id names a process, not a conversation — proc::collect
         // mints it precisely because no transcript claimed the agent — so
         // there is nothing here for `--resume` to find.
-        if self.process_only() {
+        // Nor in a conversation of which only the subagents are left.
+        if self.process_only() || self.leftover {
             return None;
         }
         // Gemini resumes by the id inside the chat, not by the row's.
@@ -2559,7 +2565,9 @@ fn supersedes(a: &Session, b: &Session) -> bool {
 }
 
 // Moved to `cctop-discovery`, whose Claude lister dates a row by them.
-pub use cctop_discovery::session::{subagents_dir, transcript_files, workflow_run_dirs};
+pub use cctop_discovery::session::{
+    conversation_files, subagents_dir, transcript_files, workflow_run_dirs,
+};
 
 /// The transcript of subagent `agent_id` under the session at `main`: the file
 /// is named after the agent, or for Codex ends in its id.

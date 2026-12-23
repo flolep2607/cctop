@@ -1166,10 +1166,11 @@ pub fn rglob(dir: &Path, ext: &str) -> Vec<PathBuf> {
 }
 
 /// Modification time in milliseconds since the Unix epoch, or 0 if unavailable.
+/// A subagent's transcript that was archived still has the one it had.
 pub fn file_mtime_ms(p: &Path) -> u64 {
     match std::fs::metadata(p) {
         Ok(meta) => mtime_ms_of(&meta),
-        Err(_) => 0,
+        Err(_) => crate::archive::modified(p).map_or(0, ms_of),
     }
 }
 
@@ -1182,11 +1183,12 @@ pub fn file_mtime_ms(p: &Path) -> u64 {
 /// [`file_mtime_ms`]'s, kept here so a caller holding a `Metadata` reads the
 /// time exactly as one that went looking for it would.
 pub fn mtime_ms_of(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    meta.modified().map_or(0, ms_of)
+}
+
+fn ms_of(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]

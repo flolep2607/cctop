@@ -341,6 +341,9 @@ pub fn resume(session: &Session) -> Result<Done, Failed> {
             "no transcript claims this process — there is nothing to resume".into(),
         ));
     }
+    if session.leftover {
+        return Err((409, crate::archive::LEFTOVER.into()));
+    }
     // Moved to another machine and running there: a resume here would be a
     // second agent on one conversation, just further apart.
     if let Some(moved) = crate::migrate::moved_to(session.provider, &session.session_id) {
@@ -385,9 +388,11 @@ pub fn resume(session: &Session) -> Result<Done, Failed> {
                 .into(),
         ));
     }
+    let warning = crate::archive::restore_for_resume(session);
     launch(&argv, &name, session.work_dir().as_deref())?;
+    let warning = warning.map(|w| format!(" ({w})")).unwrap_or_default();
     Ok(Done {
-        message: format!("Resumed — attach with `cctop mux attach {name}`"),
+        message: format!("Resumed — attach with `cctop mux attach {name}`{warning}"),
         rmux: Some(name),
     })
 }

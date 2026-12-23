@@ -113,17 +113,17 @@ pub struct Fingerprint {
 
 impl Fingerprint {
     pub fn of(path: &Path) -> Option<Fingerprint> {
-        let meta = std::fs::metadata(path).ok()?;
-        let modified = meta
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        Some(Fingerprint {
-            len: meta.len(),
-            modified,
-        })
+        let mut print = Fingerprint {
+            len: 0,
+            modified: 0,
+        };
+        for file in crate::session::conversation_files(path) {
+            let (modified, len) = cctop_discovery::archive::stat(&file)?;
+            let modified = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+            print.len += len;
+            print.modified = print.modified.max(modified.as_secs());
+        }
+        Some(print)
     }
 }
 
@@ -141,7 +141,7 @@ pub fn chunks_of(path: &Path) -> Vec<String> {
         return Vec::new();
     }
     let mut pieces: Vec<String> = Vec::new();
-    let _ = crate::session::extract::for_each_jsonl(path, |item| {
+    let mut read = |item: &Value| {
         let Some(message) = spoken(item) else {
             return;
         };
@@ -171,7 +171,10 @@ pub fn chunks_of(path: &Path) -> Vec<String> {
             }
             _ => {}
         }
-    });
+    };
+    for file in crate::session::conversation_files(path) {
+        let _ = crate::session::extract::for_each_jsonl(&file, &mut read);
+    }
     gather(pieces)
 }
 

@@ -188,7 +188,7 @@ impl Worked {
             running: self.running,
         }];
         for (file, running) in &self.transcripts {
-            let at = mtime(file).unwrap_or_default();
+            let at = (crate::config::file_mtime_ms(file) / 1000) as i64;
             seats.extend(visited(file).into_iter().map(|dir| Seat {
                 dir: real(&dir),
                 at,
@@ -212,9 +212,7 @@ fn visited(transcript: &Path) -> Vec<PathBuf> {
     static SEEN: LazyLock<Mutex<HashMap<PathBuf, Read>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let lock = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let stamp = std::fs::metadata(transcript)
-        .and_then(|m| m.modified())
-        .ok();
+    let stamp = cctop_discovery::archive::stat(transcript).map(|(modified, _)| modified);
     if let Some((at, dirs)) = lock().get(transcript)
         && *at == stamp
     {
@@ -241,6 +239,7 @@ pub fn worked(sessions: &[Session]) -> Vec<Worked> {
     sessions
         .iter()
         .filter(|s| s.remote.is_none() && s.owner.is_none() && s.sandbox.is_none())
+        .filter(|s| !s.leftover)
         .filter(|s| s.label_source.starts_with('/'))
         .map(|s| Worked {
             key: s.key(),

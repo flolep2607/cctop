@@ -235,6 +235,10 @@ package is left to whatever installed it.
 - **Recall.** [`cctop recall "<query>"`](docs/integrations.md) finds what past
   sessions said about something; `cctop --install-mcp` gives the agents the
   same.
+- **Disk space.** `cctop archive` compresses the transcripts of finished Claude
+  Code subagents to about a sixth and goes on counting, searching and showing
+  them. It says what it would do until you add `--yes`; images lose some quality
+  for good unless you add `--keep-images`. `cctop archive restore` puts them back.
 
 > [!NOTE]
 > Costs are estimates: tokens times published per-token rates. Subscription

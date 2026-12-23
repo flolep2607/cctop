@@ -44,7 +44,9 @@ crossterm.workspace = true
 dirs.workspace = true
 flate2.workspace = true
 hkdf.workspace = true
+image.workspace = true
 libc.workspace = true
+libwebp-sys.workspace = true
 notify.workspace = true
 percent-encoding.workspace = true
 ratatui.workspace = true
@@ -75,6 +77,7 @@ ureq.workspace = true
 uuid.workspace = true
 vt100.workspace = true
 webpki-roots.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 # The export tests read the markdown back as markdown.

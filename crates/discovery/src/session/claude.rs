@@ -168,7 +168,12 @@ fn latest_activity(transcript: &Path) -> (String, String) {
         if turn.is_some_and(|t| t >= *mtime) {
             break;
         }
-        turn = turn.max(last_entry_ms(path, turn_ms));
+        turn = turn.max(match last_entry_ms(path, turn_ms) {
+            // An archived one answers with its mtime: looking for its last turn
+            // would decompress it whole, each time cctop starts.
+            None if !path.exists() => Some(*mtime).filter(|ms| *ms > 0),
+            turn => turn,
+        });
     }
     (
         ms_to_rfc3339(turn.unwrap_or(touched)),
@@ -208,6 +213,27 @@ pub fn summarize(transcript: &Path) -> Option<Discovered> {
     s.launch_id = statics.launch_id;
     s.data_file = Some(transcript.to_path_buf());
     s.title = custom_title.or(statics.ai_title);
+    Some(s)
+}
+
+/// The row of a conversation that is gone, from the archived subagents it left
+/// behind. Dated by the first one read: opening them all would decompress the
+/// whole pack for a column.
+pub fn summarize_leftover(main: &Path) -> Option<Discovered> {
+    let files = transcript_files(main);
+    let statics = collect_static(files.get(1)?);
+    let (last_active, touched_at) = latest_activity(main);
+    let mut s = Discovered::new(
+        Provider::Claude,
+        main.file_stem()?.to_string_lossy().into_owned(),
+    );
+    s.started_at = statics.started_at;
+    s.last_active = last_active;
+    s.touched_at = touched_at;
+    s.model = statics.model;
+    s.label_source = statics.cwd;
+    s.data_file = Some(main.to_path_buf());
+    s.title = Some("Archived subagents of a deleted conversation".into());
     Some(s)
 }
 
