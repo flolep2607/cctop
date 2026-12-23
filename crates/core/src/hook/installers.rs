@@ -1042,6 +1042,9 @@ fn wanted(api: crate::opencode::Api) -> Vec<&'static str> {
             "session.created",
             "session.deleted",
             "session.compacted",
+            "session.execution.succeeded",
+            "session.compaction.started",
+            "form?.list",
             "permission.asked",
             "permission.replied",
             "execute.before",
@@ -1727,17 +1730,35 @@ mod tests {
         for event in wanted(crate::opencode::Api::V2) {
             assert!(text.contains(event), "the plugin registers no {event}");
         }
-        // The stream carries four of them; the asking and the tool moments come
-        // from the API and the hooks, which is why they are not in this set.
-        let streamed = text
-            .split("const STREAMED = new Set([")
+        // 2 announces a turn's end and a compaction under names of its own.
+        // Each is reported under one the hook already reads, or it is dropped
+        // at the other end.
+        let streamed: Vec<(&str, &str)> = text
+            .split("const STREAMED = new Map([")
             .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .unwrap_or_default();
-        assert_eq!(
-            streamed,
-            r#""session.idle","session.created","session.deleted","session.compacted""#
-        );
+            .and_then(|rest| rest.split("\n])").next())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("[\"")?
+                    .strip_suffix("\"],")?
+                    .split_once("\", \"")
+            })
+            .collect();
+        for (from, to) in [
+            ("session.execution.succeeded", Signal::Idle),
+            ("session.execution.failed", Signal::Idle),
+            ("session.execution.interrupted", Signal::Idle),
+            ("session.compaction.started", Signal::Compacting),
+            ("session.compaction.ended", Signal::Busy),
+            ("session.compaction.failed", Signal::Busy),
+        ] {
+            let name = streamed.iter().find(|(f, _)| *f == from).map(|(_, t)| *t);
+            assert_eq!(signal_of(name.unwrap_or_default(), ""), Some(to), "{from}");
+        }
+        // A question is a form, which the permission list does not hold.
+        assert!(text.contains("ctx.session?.form?.list"));
     }
 
     /// The one line that is per-install, and the one way the file can come out
