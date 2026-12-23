@@ -160,10 +160,11 @@ impl Capture {
         if self.last.as_ref() == Some(&capture) {
             return false;
         }
+        let (rows, cols) = cctop_core::attach::screen_size(capture.rows, capture.cols);
         let parser = self
             .parser
-            .get_or_insert_with(|| vt100::Parser::new(capture.rows, capture.cols, 0));
-        cctop_core::attach::resize_screen(parser, capture.rows, capture.cols);
+            .get_or_insert_with(|| vt100::Parser::new(rows, cols, 0));
+        cctop_core::attach::resize_screen(parser, rows, cols);
         parser.process(b"\x1b[0m\x1b[H\x1b[2J");
         parser.process(&capture.bytes);
         match capture.cursor {

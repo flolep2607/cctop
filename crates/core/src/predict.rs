@@ -163,6 +163,7 @@ pub struct Predictor {
 
 impl Predictor {
     pub fn new(mode: Mode, rows: u16, cols: u16) -> Predictor {
+        let (rows, cols) = crate::attach::screen_size(rows, cols);
         Predictor {
             mode,
             shadow: vt100::Parser::new(rows, cols, 0),
@@ -190,7 +191,7 @@ impl Predictor {
     /// The terminal may have been resized, which the far side redraws for:
     /// if it was, every guess is off. Returns what to write.
     pub fn resize(&mut self, rows: u16, cols: u16) -> Vec<u8> {
-        if self.shadow.screen().size() == (rows, cols) {
+        if self.shadow.screen().size() == crate::attach::screen_size(rows, cols) {
             return Vec::new();
         }
         crate::attach::resize_screen(&mut self.shadow, rows, cols);

@@ -249,7 +249,8 @@ fn capture(target: &str) -> Option<Vec<String>> {
 /// A [`crate::rmux::Capture`] replayed into a parser of its own size, then read
 /// back as rows — the same shape an attached pane's screen comes in.
 fn replay(capture: &crate::rmux::Capture) -> Vec<String> {
-    let mut parser = vt100::Parser::new(capture.rows, capture.cols, 0);
+    let (rows, cols) = crate::attach::screen_size(capture.rows, capture.cols);
+    let mut parser = vt100::Parser::new(rows, cols, 0);
     parser.process(&capture.bytes);
     parser.screen().rows(0, capture.cols).collect()
 }

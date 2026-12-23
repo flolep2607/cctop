@@ -291,6 +291,15 @@ pub mod frame {
     }
 }
 
+/// The size to give a vt100 screen for `rows`×`cols`: never under 2×2.
+///
+/// vt100 0.16 panics below that. A line that wraps in a single row counts its
+/// way to row -1, and a wide character never fits a single column. A row or a
+/// column too many is only never drawn.
+pub fn screen_size(rows: u16, cols: u16) -> (u16, u16) {
+    (rows.max(2), cols.max(2))
+}
+
 /// Resize `parser`'s screen, which must never be done with `set_size` alone.
 ///
 /// vt100 0.16 cuts a row without looking at what it cut: a double-width
@@ -307,7 +316,7 @@ pub mod frame {
 /// ponytail: in origin mode the cursor cannot leave the scroll region, so an
 /// orphan on a row outside it is missed. Nothing cctop hosts draws that way.
 pub fn resize_screen<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>, rows: u16, cols: u16) {
-    let (rows, cols) = (rows.max(1), cols.max(1));
+    let (rows, cols) = screen_size(rows, cols);
     let shrinks = cols < parser.screen().size().1;
     parser.screen_mut().set_size(rows, cols);
     if !shrinks {
@@ -1177,6 +1186,7 @@ pub fn attach(pid: u32) -> Option<Attach> {
         hangup.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     let closer = stream.try_clone().ok()?;
+    let (rows, cols) = screen_size(size.1, size.0);
     Some(Attach {
         input: Box::new(NoWait(stream)),
         unsent: Vec::new(),
@@ -1189,7 +1199,7 @@ pub fn attach(pid: u32) -> Option<Attach> {
         size,
         requested: (0, 0),
         assume_extended: false,
-        parser: vt100::Parser::new_with_callbacks(size.1, size.0, SCROLLBACK, Signals::default()),
+        parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Signals::default()),
         cast: None,
     })
 }
@@ -2019,6 +2029,20 @@ mod tests {
                     parser.process(after.as_bytes());
                 }
             }
+        }
+    }
+
+    /// Regression: vt100 panics on a wrap in a one-row screen and on a wide
+    /// character in a one-column one, which a short terminal's panes can be.
+    #[test]
+    fn a_screen_of_one_row_or_one_column_takes_any_text() {
+        for (rows, cols) in [(1, 10), (5, 1), (1, 1), (0, 0)] {
+            let text = "hello world hello world \u{4e16}\u{754c}\u{4e16}\u{754c}";
+            let mut shrunk = vt100::Parser::new(24, 80, 0);
+            resize_screen(&mut shrunk, rows, cols);
+            shrunk.process(text.as_bytes());
+            let (rows, cols) = screen_size(rows, cols);
+            vt100::Parser::new(rows, cols, 0).process(text.as_bytes());
         }
     }
 

@@ -136,8 +136,9 @@ impl Letterbox {
     /// A client of `client`'s size, taken to hold the window until told
     /// otherwise — which is what attaching makes it.
     pub fn new(client: Size) -> Letterbox {
+        let (rows, cols) = crate::attach::screen_size(client.1, client.0);
         Letterbox {
-            parser: vt100::Parser::new_with_callbacks(client.1, client.0, 0, Echo::default()),
+            parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Echo::default()),
             client,
             window: client,
             shown: None,
@@ -234,6 +235,7 @@ impl Letterbox {
             false => b"\x1b[?25l",
         });
         frame.extend(screen.input_mode_formatted());
+        let (rows, cols) = crate::attach::screen_size(rows, cols);
         let mut view = vt100::Parser::new(rows, cols, 0);
         view.process(&frame);
         let next = view.screen().clone();
