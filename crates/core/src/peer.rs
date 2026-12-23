@@ -1174,22 +1174,23 @@ pub fn fleet() -> Result<(Vec<Arc<Peer>>, Vec<Skipped>), FleetError> {
     discover(&api, &account_id, own.as_deref(), &[]).map_err(|e| FleetError::List(e.to_string()))
 }
 
-/// What to say about each of `held` that a new listing no longer `found`:
-/// `None` for one that left the account, and why for one that is still on it
-/// and could only not be read this time — whose rows are not to be dropped.
-fn departed(
-    held: &[Arc<Peer>],
-    found: &[Arc<Peer>],
-    skipped: &[Skipped],
-) -> Vec<(String, Option<Snapshot>)> {
-    held.iter()
-        .filter(|p| !found.iter().any(|f| f.machine == p.machine))
-        .map(|p| {
-            let unread = skipped.iter().find(|s| machine_of(&s.name) == p.machine);
-            let why = unread.map(|s| Snapshot::Failed(s.why.clone()));
-            (p.machine.clone(), why)
-        })
-        .collect()
+/// The machines of `held` that a new listing shows have left the account.
+///
+/// One still on it that could only not be read this time joins `found` as it
+/// was: it goes on being polled where it last answered, so its rows are kept
+/// fresh or known to be stale, and a later listing can still say it has gone.
+fn departed(held: &[Arc<Peer>], found: &mut Vec<Arc<Peer>>, skipped: &[Skipped]) -> Vec<String> {
+    let mut gone = Vec::new();
+    for peer in held {
+        if found.iter().any(|f| f.machine == peer.machine) {
+            continue;
+        }
+        match skipped.iter().any(|s| machine_of(&s.name) == peer.machine) {
+            true => found.push(Arc::clone(peer)),
+            false => gone.push(peer.machine.clone()),
+        }
+    }
+    gone
 }
 
 /// Find and poll this account's other cctops on a thread of their own, for as
@@ -1220,9 +1221,9 @@ pub fn spawn(mut report: impl FnMut(&str, Option<Snapshot>) -> bool + Send + 'st
                 if listed.is_none_or(|at| at.elapsed() >= REDISCOVER) {
                     let held = KNOWN.lock().map(|k| k.clone()).unwrap_or_default();
                     match discover(&api, &account_id, own.as_deref(), &held) {
-                        Ok((found, skipped)) => {
-                            for (machine, last) in departed(&held, &found, &skipped) {
-                                if !report(&machine, last) {
+                        Ok((mut found, skipped)) => {
+                            for machine in departed(&held, &mut found, &skipped) {
+                                if !report(&machine, None) {
                                     return;
                                 }
                             }
@@ -1293,7 +1294,8 @@ mod tests {
     }
 
     /// A renamed tunnel's old name goes; one whose ingress Cloudflare would
-    /// not read this minute is a machine still there.
+    /// not read this minute is a machine still there — and still held, so the
+    /// listing it is missing from can say it went.
     #[test]
     fn only_a_machine_off_the_account_is_reported_gone() {
         let peer = |name: &str| Arc::new(Peer::fixed(name, "http://127.0.0.1:1", SECRET));
@@ -1302,10 +1304,13 @@ mod tests {
             name: format!("{TUNNEL_PREFIX}unread"),
             why: "its ingress could not be read".into(),
         }];
-        let said = departed(&held, &[peer("kept"), peer("new")], &skipped);
-        assert_eq!(said.len(), 2);
-        assert!(matches!(&said[0], (m, None) if m == "renamed"));
-        assert!(matches!(&said[1], (m, Some(Snapshot::Failed(_))) if m == "unread"));
+        let mut second = vec![peer("kept"), peer("new")];
+        assert_eq!(departed(&held, &mut second, &skipped), ["renamed"]);
+        assert!(second.iter().any(|p| Arc::ptr_eq(p, &held[2])));
+
+        let mut third = vec![peer("kept"), peer("new")];
+        assert_eq!(departed(&second, &mut third, &[]), ["unread"]);
+        assert_eq!(third.len(), 2);
     }
 
     #[test]
