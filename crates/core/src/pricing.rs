@@ -246,6 +246,15 @@ fn digest_rates(entries: &HashMap<String, LitellmEntry>) -> u64 {
             // `None` and `Some(0.0)` mean different things to the pricer, so
             // they must digest differently too.
             entry.cache_creation_input_token_cost.unwrap_or(f64::NAN),
+            entry
+                .input_cost_per_token_above_100k_tokens
+                .unwrap_or(f64::NAN),
+            entry
+                .output_cost_per_token_above_100k_tokens
+                .unwrap_or(f64::NAN),
+            entry
+                .cache_read_input_token_cost_above_100k_tokens
+                .unwrap_or(f64::NAN),
         ] {
             mix(&mut hash, &rate.to_bits().to_le_bytes());
         }
@@ -945,6 +954,17 @@ mod tests {
         assert_ne!(before, digest_rates(&table(&[("gpt-x", 1.0), ("z", 1.0)])));
         // …and renaming one, so rates cannot migrate between models unnoticed.
         assert_ne!(before, digest_rates(&table(&[("gpt-y", 1.0)])));
+        // …and a long-prompt rate alone, which prices requests just the same.
+        let tiers: [fn(&mut LitellmEntry) -> &mut Option<f64>; 3] = [
+            |e| &mut e.input_cost_per_token_above_100k_tokens,
+            |e| &mut e.output_cost_per_token_above_100k_tokens,
+            |e| &mut e.cache_read_input_token_cost_above_100k_tokens,
+        ];
+        for tier in tiers {
+            let mut long = table(&[("gpt-x", 1.0)]);
+            *tier(long.get_mut("gpt-x").unwrap()) = Some(2.0);
+            assert_ne!(before, digest_rates(&long));
+        }
     }
 
     /// `HashMap` iteration order is not the table's identity. Without sorting,
