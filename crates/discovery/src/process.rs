@@ -703,11 +703,39 @@ impl Collector {
             .collect();
         let hook_claimed = hook_claims(sessions, &self.claims, &agent_pids);
 
+        let registries: Vec<std::path::PathBuf> = crate::paths::claude_projects_roots()
+            .iter()
+            .filter_map(|projects| Some(projects.parent()?.join("sessions")))
+            .collect();
+        // In a session with no transcript to show yet. The directory's other
+        // sessions are certainly not it, so these skip the match by directory.
+        let mut unlisted: HashSet<u32> = HashSet::new();
+
         for snap in &candidates {
             let pid = snap.pid;
             let Some(provider) = provider_of(snap) else {
                 continue;
             };
+
+            if provider == crate::Provider::Claude
+                && let Some(id) = registered_session(pid, &registries)
+            {
+                let listed = sessions.iter().find(|s| {
+                    s.provider == provider && s.session_id == id && s.owner == snap.owner
+                });
+                if let Some(session) = listed {
+                    found.push(Attribution {
+                        pid,
+                        key: session.key(),
+                        argv: snap.args.clone(),
+                        rule: "Claude Code's own record of the session this process is in",
+                        matched: id,
+                    });
+                    claim_root(&mut roots, session.key(), pid);
+                    continue;
+                }
+                unlisted.insert(pid);
+            }
 
             // Ahead of every rule below, all of which infer what this one was
             // told.
@@ -844,7 +872,8 @@ impl Collector {
             pids.sort_by_key(|pid| (procs.get(pid).map_or(0, |s| s.start_time), *pid));
 
             let start_of = |pid: &u32| procs.get(pid).map_or(0, |s| s.start_time);
-            let mut unclaimed: Vec<u32> = Vec::new();
+            let mut unclaimed: Vec<u32> =
+                pids.extract_if(.., |pid| unlisted.contains(pid)).collect();
             match cwd_index.get(&(provider, owner.as_deref(), cwd.as_str())) {
                 Some(candidates) if !cwd.is_empty() => {
                     let earliest = pids.first().map_or(0, start_of);
@@ -870,7 +899,7 @@ impl Collector {
                         claim_root(&mut roots, session.key(), *pid);
                     }
                 }
-                _ => unclaimed = pids,
+                _ => unclaimed.extend(pids),
             }
 
             // Whatever is left has no transcript that can own it.
@@ -1091,6 +1120,25 @@ fn hook_claims(
     claimed
 }
 
+/// The session Claude Code says `pid` is in, from the `sessions/<pid>.json` it
+/// keeps in its config directory for as long as it runs, and rewrites when a
+/// `/clear` or a resume moves the process to another transcript.
+///
+/// Nothing cleans up after one that was killed, so a file whose `procStart` is
+/// not this process's is about an earlier holder of the pid. `None` as well
+/// from versions that do not write it; every rule below is for those.
+fn registered_session(pid: u32, dirs: &[std::path::PathBuf]) -> Option<String> {
+    let started = start_time(pid)?.to_string();
+    dirs.iter().find_map(|dir| {
+        let text = std::fs::read(dir.join(format!("{pid}.json"))).ok()?;
+        let entry: serde_json::Value = serde_json::from_slice(&text).ok()?;
+        if entry.get("procStart")?.as_str()? != started {
+            return None;
+        }
+        Some(entry.get("sessionId")?.as_str()?.to_string())
+    })
+}
+
 /// The session a `--resume <uuid>` process belongs to.
 ///
 /// Not the session called `uuid`, which is the trap this exists to avoid. A
@@ -1166,6 +1214,32 @@ mod tests {
     }
 
     const UUID: &str = "7026d578-8cba-4880-b464-9700f1b77b71";
+
+    /// A record left by an earlier process under the same pid names a session
+    /// this one is not in.
+    #[test]
+    fn claudes_own_record_counts_only_for_the_process_it_was_written_by() {
+        let me = std::process::id();
+        let dir = std::env::temp_dir().join(format!("cctop-registry-{me}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{me}.json"));
+        let dirs = [dir.clone()];
+        let write = |start: u64| {
+            let entry = format!(r#"{{"pid":{me},"sessionId":"{UUID}","procStart":"{start}"}}"#);
+            std::fs::write(&file, entry).unwrap();
+        };
+        let started = start_time(me).unwrap();
+        write(started);
+        let own = registered_session(me, &dirs);
+        write(started + 1);
+        let reused = registered_session(me, &dirs);
+        std::fs::write(&file, "{").unwrap();
+        let torn = registered_session(me, &dirs);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(own.as_deref(), Some(UUID));
+        assert_eq!(reused, None);
+        assert_eq!(torn, None);
+    }
 
     /// The owner is read off `/proc`, and a process that is gone has none.
     /// pid 1 is root's on any machine the suite runs on.

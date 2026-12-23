@@ -176,6 +176,19 @@ impl Loader {
         self.load_progressive(plan, true, |_| {}, |_| {})
     }
 
+    /// One session and the process running it, without reading any transcript
+    /// through.
+    ///
+    /// For a caller with somebody waiting on a single row: [`Self::load`] reads
+    /// and prices every transcript of every agent on the machine, which on a
+    /// cold cache is minutes. This lists one provider's, and costs, context and
+    /// last tool are left unread.
+    pub fn find(&mut self, provider: Provider, id: &str) -> Option<Session> {
+        let mut sessions = session::list_for(provider);
+        self.attach_processes(&mut sessions);
+        sessions.into_iter().find(|s| s.session_id == id)
+    }
+
     /// Discover sessions first, then report each fully annotated row as soon as
     /// its transcript finishes loading. Callbacks run on the loader worker and
     /// Rayon threads respectively, so they must stay cheap and non-blocking.
