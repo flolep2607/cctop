@@ -673,18 +673,19 @@ mod tests {
         );
     }
 
-    /// The same id here and on `box`, as a move leaves it, with the cursor on
-    /// the row `on` names and one walk since it was put there.
+    /// The same id here and on `box`, with the cursor on the row `on` names and
+    /// one walk since it was put there. A pid, because a session's own id on
+    /// two machines is folded into one row (`fleet::dedupe`).
     fn one_id_on_two_machines(on: Option<&str>) -> (App, std::sync::mpsc::Receiver<Request>) {
         let (tx, rx) = channel();
         let mut app = App::new(Plan::Retail, tx);
-        let mut away = session("moved", false, "/far/work");
+        let mut away = session("_pid_42", false, "/far/work");
         away.remote = Some(cctop_core::session::Remote {
             host: "box".into(),
             ..Default::default()
         });
         app.remotes.insert("box".into(), vec![away]);
-        let here = || vec![session("moved", false, "/here/work")];
+        let here = || vec![session("_pid_42", false, "/here/work")];
         app.sessions = here();
         app.merge_remotes();
         assert_eq!(app.visible.len(), 2);
