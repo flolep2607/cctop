@@ -21,8 +21,16 @@
 /// [`permissions_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum Permissions {
-    /// The harness's own default: it asks.
+    /// Whatever the harness starts in by itself: its own default, or the one
+    /// its settings name. No flag is passed, since an explicit one would
+    /// override those settings.
+    ///
+    /// Apart from [`Permissions::Ask`] because it is not the same promise:
+    /// Claude Code's default is auto mode since 2.1.283.
     #[default]
+    Default,
+    /// It asks before anything it is not already allowed to do. Claude Code's
+    /// `default` mode.
     Ask,
     /// Edits go through; commands still ask. Claude Code's `acceptEdits`.
     AcceptEdits,
@@ -30,8 +38,9 @@ pub enum Permissions {
     Plan,
     /// It may not write at all. Codex's read-only sandbox.
     ReadOnly,
-    /// It works in its workspace without asking, sandboxed. Codex's
-    /// `--full-auto`.
+    /// It works without asking, and something else keeps it in bounds: Claude
+    /// Code's `auto`, where a model reviews each action, or Codex's
+    /// `--full-auto`, which sandboxes it to its workspace.
     Auto,
     /// Nothing is asked and nothing is sandboxed: YOLO.
     Bypass,
@@ -42,7 +51,11 @@ impl Permissions {
     /// another machine's cctop parses it.
     pub fn word(self) -> &'static str {
         match self {
-            Permissions::Ask => "ask",
+            // `ask` has always been sent for "no flag", and a sibling's older
+            // cctop knows no other word for it; so the setting that really
+            // asks is the one with the new word.
+            Permissions::Default => "ask",
+            Permissions::Ask => "ask-first",
             Permissions::AcceptEdits => "accept-edits",
             Permissions::Plan => "plan",
             Permissions::ReadOnly => "read-only",
@@ -53,6 +66,7 @@ impl Permissions {
 
     pub fn parse(word: &str) -> Option<Permissions> {
         [
+            Permissions::Default,
             Permissions::Ask,
             Permissions::AcceptEdits,
             Permissions::Plan,
@@ -67,11 +81,12 @@ impl Permissions {
     /// What the launcher calls it.
     pub fn label(self) -> &'static str {
         match self {
+            Permissions::Default => "agent's default",
             Permissions::Ask => "ask first",
             Permissions::AcceptEdits => "accept edits",
             Permissions::Plan => "plan only",
             Permissions::ReadOnly => "read-only",
-            Permissions::Auto => "auto, sandboxed",
+            Permissions::Auto => "auto",
             Permissions::Bypass => "bypass all (YOLO)",
         }
     }
@@ -82,8 +97,8 @@ impl Permissions {
 pub fn permissions_for(agent: &str) -> &'static [Permissions] {
     use Permissions::*;
     match agent {
-        "claude" => &[Ask, AcceptEdits, Plan, Bypass],
-        "codex" => &[Ask, ReadOnly, Auto, Bypass],
+        "claude" => &[Default, Ask, AcceptEdits, Plan, Auto, Bypass],
+        "codex" => &[Default, ReadOnly, Auto, Bypass],
         _ => &[],
     }
 }
@@ -93,8 +108,12 @@ pub fn permissions_for(agent: &str) -> &'static [Permissions] {
 fn permission_flags(agent: &str, permissions: Permissions) -> &'static [&'static str] {
     use Permissions::*;
     match (agent, permissions) {
+        // `default` rather than its newer name `manual`, which versions before
+        // 2.1.200 refuse.
+        ("claude", Ask) => &["--permission-mode", "default"],
         ("claude", AcceptEdits) => &["--permission-mode", "acceptEdits"],
         ("claude", Plan) => &["--permission-mode", "plan"],
+        ("claude", Auto) => &["--permission-mode", "auto"],
         ("claude", Bypass) => &["--dangerously-skip-permissions"],
         ("codex", ReadOnly) => &["--sandbox", "read-only"],
         ("codex", Auto) => &["--full-auto"],
@@ -112,7 +131,7 @@ pub fn takes_model(agent: &str) -> bool {
 /// anything a transcript recorded: they do not go stale.
 pub fn model_aliases(agent: &str) -> &'static [&'static str] {
     match agent {
-        "claude" => &["opus", "sonnet", "haiku"],
+        "claude" => &["opus", "sonnet", "haiku", "fable"],
         _ => &[],
     }
 }
@@ -169,7 +188,8 @@ pub struct Options {
 
 impl Options {
     /// Settings as a request names them, in words: a model, and a
-    /// permission setting by [`Permissions::parse`]'s word, `None` for ask.
+    /// permission setting by [`Permissions::parse`]'s word, `None` for the
+    /// harness's default.
     /// One parse for every door a launch comes through — the web's
     /// `/api/launch` and the `cctop://` route alike.
     ///
@@ -178,7 +198,7 @@ impl Options {
         let permissions = match permissions {
             Some(word) => Permissions::parse(word)
                 .ok_or_else(|| format!("{word:?} is not a permission setting"))?,
-            None => Permissions::Ask,
+            None => Permissions::Default,
         };
         Ok(Options {
             model: model.map(str::to_string),
@@ -187,7 +207,7 @@ impl Options {
     }
 
     pub fn is_default(&self) -> bool {
-        self.model.is_none() && self.permissions == Permissions::Ask
+        self.model.is_none() && self.permissions == Permissions::Default
     }
 
     /// The flags that start `agent` with these settings, or why it cannot be.
@@ -208,7 +228,7 @@ impl Options {
             }
             flags.extend(["--model".to_string(), model.clone()]);
         }
-        if self.permissions != Permissions::Ask {
+        if self.permissions != Permissions::Default {
             if !permissions_for(agent).contains(&self.permissions) {
                 return Err(format!(
                     "{agent} has no {} mode cctop can start it in",
@@ -230,7 +250,7 @@ impl Options {
         if let Some(model) = &self.model {
             parts.push(crate::util::short_model(model));
         }
-        if self.permissions != Permissions::Ask {
+        if self.permissions != Permissions::Default {
             parts.push(match self.permissions {
                 Permissions::Bypass => "YOLO".to_string(),
                 p => p.word().to_string(),
@@ -246,7 +266,7 @@ impl Options {
         if let Some(model) = &self.model {
             args.extend(["--model".to_string(), model.clone()]);
         }
-        if self.permissions != Permissions::Ask {
+        if self.permissions != Permissions::Default {
             args.extend([
                 "--permissions".to_string(),
                 self.permissions.word().to_string(),
@@ -298,11 +318,25 @@ mod tests {
             opts(None, Permissions::Bypass).flags("codex"),
             Ok(vec!["--dangerously-bypass-approvals-and-sandbox".into()])
         );
-        assert_eq!(opts(None, Permissions::Ask).flags("devin"), Ok(vec![]));
+        assert_eq!(opts(None, Permissions::Default).flags("devin"), Ok(vec![]));
+        // "ask first" is said out loud: Claude Code's own default is auto mode.
+        assert_eq!(
+            opts(None, Permissions::Ask).flags("claude"),
+            Ok(vec!["--permission-mode".into(), "default".into()])
+        );
+        assert_eq!(
+            opts(None, Permissions::Auto).flags("claude"),
+            Ok(vec!["--permission-mode".into(), "auto".into()])
+        );
+        assert_eq!(opts(None, Permissions::Default).flags("claude"), Ok(vec![]));
         // A setting a harness does not have is refused, never dropped.
         assert!(opts(None, Permissions::Plan).flags("codex").is_err());
         assert!(opts(None, Permissions::Bypass).flags("opencode").is_err());
-        assert!(opts(Some("opus"), Permissions::Ask).flags("devin").is_err());
+        assert!(
+            opts(Some("opus"), Permissions::Default)
+                .flags("devin")
+                .is_err()
+        );
     }
 
     #[test]
@@ -355,6 +389,8 @@ mod tests {
                 assert_eq!(Permissions::parse(p.word()), Some(*p));
             }
         }
-        assert_eq!(permissions_for("claude")[0], Permissions::Ask);
+        assert_eq!(permissions_for("claude")[0], Permissions::Default);
+        // What every other version of cctop sends for a plain launch.
+        assert_eq!(Permissions::parse("ask"), Some(Permissions::Default));
     }
 }
