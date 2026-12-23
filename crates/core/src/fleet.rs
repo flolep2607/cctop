@@ -222,11 +222,27 @@ impl Host {
     /// options — the flag differs, the transport does not.
     pub fn run(&self, args: &[&str]) -> Result<String, String> {
         let argv = self.ssh_argv(args);
-        let out = Command::new(&argv[0])
-            .args(&argv[1..])
-            .output()
-            .map_err(|e| format!("could not run ssh: {e}"))?;
+        let out = Command::new(&argv[0]).args(&argv[1..]).output();
+        self.answer(out)
+    }
 
+    /// [`Host::run`] for a read someone is waiting on, given up on after
+    /// `limit`: ssh notices a dead link by itself, but not a live one whose far
+    /// command never finishes.
+    pub fn run_within(&self, args: &[&str], limit: std::time::Duration) -> Result<String, String> {
+        let argv = self.ssh_argv(args);
+        let mut ssh = Command::new(&argv[0]);
+        match crate::util::output_within(ssh.args(&argv[1..]), limit) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(format!("no answer within {} s", limit.as_secs()))
+            }
+            out => self.answer(out),
+        }
+    }
+
+    /// What a finished ssh came back with: the far command's stdout, or why not.
+    fn answer(&self, out: std::io::Result<std::process::Output>) -> Result<String, String> {
+        let out = out.map_err(|e| format!("could not run ssh: {e}"))?;
         if !out.status.success() {
             // ssh's own diagnostics are on stderr and are almost always the
             // actual answer ("Permission denied", "command not found"), so they

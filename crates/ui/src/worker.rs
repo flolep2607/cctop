@@ -608,21 +608,27 @@ pub(super) fn spawn_worker(
                     // refresh, forever.
                     let first_load = !sent_initial_discovery;
                     sent_initial_discovery = true;
-                    let sessions = loader.load_progressive(
-                        plan,
-                        // Only the first table has someone waiting for it.
-                        first_load,
-                        |sessions| {
-                            if first_load {
-                                let _ = tx.send(Response::Discovered(sessions.to_vec()));
-                            }
-                        },
-                        |session| {
-                            if first_load {
-                                let _ = tx.send(Response::Annotated(Box::new(session.clone())));
-                            }
-                        },
-                    );
+                    let walked = survive(|| {
+                        loader.load_progressive(
+                            plan,
+                            // Only the first table has someone waiting for it.
+                            first_load,
+                            |sessions| {
+                                if first_load {
+                                    let _ = tx.send(Response::Discovered(sessions.to_vec()));
+                                }
+                            },
+                            |session| {
+                                if first_load {
+                                    let _ = tx.send(Response::Annotated(Box::new(session.clone())));
+                                }
+                            },
+                        )
+                    });
+                    let Some(sessions) = walked else {
+                        let _ = tx.send(nothing_moved(&live_rows));
+                        continue;
+                    };
                     let stats = cctop_core::loader::compute_stats(&sessions);
                     // The light path needs its own copy to carry forward; one clone
                     // per full walk replaces one per refresh.
@@ -638,11 +644,13 @@ pub(super) fn spawn_worker(
                     loader.set_hook_claims(claims);
                 }
                 Request::RefreshLive => {
-                    if live_rows.is_empty() {
-                        // Nothing walked yet, so there is nothing to update.
+                    // With no rows too: an answer is what lets the UI ask again,
+                    // and on a machine with no sessions yet this is what finds
+                    // the first one.
+                    let Some(moved) = survive(|| loader.refresh_live(plan, &mut live_rows)) else {
+                        let _ = tx.send(nothing_moved(&live_rows));
                         continue;
-                    }
-                    let moved = loader.refresh_live(plan, &mut live_rows);
+                    };
                     let stats = cctop_core::loader::compute_stats(&live_rows);
                     if tx
                         .send(Response::LiveRows(Box::new((moved, stats))))
@@ -667,7 +675,8 @@ pub(super) fn spawn_worker(
                     // diff takes a moment, and the refresh queued behind it
                     // should not.
                     let tx = tx.clone();
-                    loader.gently_spawn(move || {
+                    let remote = matches!(from, super::diffview::From::Remote { .. });
+                    let job = move || {
                         let result = match from {
                             super::diffview::From::Checkout { root, base } => {
                                 cctop_core::diff_file::read(&root, &base, &path, untracked)
@@ -691,13 +700,17 @@ pub(super) fn spawn_worker(
                             result,
                             colours,
                         });
-                    });
+                    };
+                    match remote {
+                        true => loader.remotely_spawn(job),
+                        false => loader.gently_spawn(job),
+                    }
                 }
                 Request::Data(session, Some(far)) => {
                     // The transcript is a file on the other machine: the cctop
                     // there parses it, and only the result crosses.
                     let tx = tx.clone();
-                    loader.gently_spawn(move || {
+                    loader.remotely_spawn(move || {
                         let _ = tx.send(match far.reach.data(&far.id, far.agent.as_deref()) {
                             Ok(data) => Response::Data(session.key(), Arc::new(data)),
                             // The likeliest failure is a cctop over there
@@ -744,7 +757,8 @@ pub(super) fn spawn_worker(
                 } => {
                     let store = loader.store_shared();
                     let tx = tx.clone();
-                    loader.gently_spawn(move || {
+                    let remote = reach.is_some();
+                    let job = move || {
                         let answer = match reach {
                             None => {
                                 let data = store.session_data_fresh(&session);
@@ -768,7 +782,11 @@ pub(super) fn spawn_worker(
                             },
                         };
                         let _ = tx.send(Response::Sidebar { key, answer });
-                    });
+                    };
+                    match remote {
+                        true => loader.remotely_spawn(job),
+                        false => loader.gently_spawn(job),
+                    }
                 }
                 Request::Schedules { path } => {
                     let tx = tx.clone();
@@ -985,84 +1003,53 @@ pub(super) fn spawn_worker(
                     }
                 }
                 Request::Wrapped { year, hosts } => {
+                    // Each remote re-reads its own transcripts while this
+                    // machine reads its own: the work is theirs, and all this
+                    // side spends on them is the wait — on threads of their own
+                    // to the end, since the slowest of them would otherwise hold
+                    // the refreshes, and a quit, queued behind this.
+                    //
+                    // The ssh hosts, and the other cctops on the Cloudflare
+                    // account: the two ways a machine gets onto the table.
+                    let (answers, asked) = channel::<Recapped>();
+                    let tally_of = |json: String| {
+                        serde_json::from_str(&json).map_err(|e| format!("unreadable answer: {e}"))
+                    };
+                    for host in hosts {
+                        let answers = answers.clone();
+                        spawner.spawn(move || {
+                            let answer = host
+                                .run(&["--wrapped", &year.to_string()])
+                                .and_then(tally_of);
+                            let _ = answers.send((host.target, answer));
+                        });
+                    }
+                    for (machine, _) in cctop_core::peer::known() {
+                        let Some(peer) = cctop_core::peer::find(&machine) else {
+                            continue;
+                        };
+                        let answers = answers.clone();
+                        spawner.spawn(move || {
+                            let answer = peer
+                                .get("/api/wrapped", &format!("year={year}"))
+                                .and_then(tally_of);
+                            let _ = answers.send((peer.machine.clone(), answer));
+                        });
+                    }
+                    drop(answers);
                     // The same walk and the same gentle pool as `Insight`; the
                     // prompt history is one file, read beside it.
                     let sessions = loader.load(plan);
                     let store = loader.store();
-                    let arg = year.to_string();
-                    let arg = arg.as_str();
-                    let wrapped = loader.gently(|| {
+                    let tally = loader.gently(|| {
                         use cctop_core::insight::wrapped;
-                        // Each remote re-reads its own transcripts while this
-                        // machine reads its own: the work is theirs, and all
-                        // this side spends on them is the wait.
-                        let peers: Vec<_> = cctop_core::peer::known()
-                            .into_iter()
-                            .filter_map(|(machine, _)| cctop_core::peer::find(&machine))
-                            .collect();
-                        let query = format!("year={arg}");
-                        let query = query.as_str();
-                        let tally_of = |json: String| {
-                            serde_json::from_str::<wrapped::Tally>(&json)
-                                .map_err(|e| format!("unreadable answer: {e}"))
-                        };
-                        std::thread::scope(|scope| {
-                            // The ssh hosts, and the other cctops on the
-                            // Cloudflare account: the two ways a machine gets
-                            // onto the table.
-                            let mut asked: Vec<_> = hosts
-                                .iter()
-                                .map(|host| {
-                                    scope.spawn(move || {
-                                        let answer =
-                                            host.run(&["--wrapped", arg]).and_then(tally_of);
-                                        (host.target.clone(), answer)
-                                    })
-                                })
-                                .collect();
-                            asked.extend(peers.iter().map(|peer| {
-                                scope.spawn(move || {
-                                    let answer = peer.get("/api/wrapped", query).and_then(tally_of);
-                                    (peer.machine.clone(), answer)
-                                })
-                            }));
-                            let found = cctop_core::insight::from_store(&sessions, store);
-                            let mut tally =
-                                wrapped::tally(year, &sessions, &found, &wrapped::read_history());
-                            let mut machines = 1;
-                            let mut unreachable = Vec::new();
-                            for handle in asked {
-                                let Ok((target, answer)) = handle.join() else {
-                                    continue;
-                                };
-                                match answer {
-                                    Ok(theirs) => {
-                                        tally.merge(theirs);
-                                        machines += 1;
-                                    }
-                                    // A cctop from before the recap refuses the
-                                    // flag — clap's last line is only a pointer
-                                    // to `--help` — or, served, has no such
-                                    // page; say what either means.
-                                    Err(why)
-                                        if why.contains("--help")
-                                            || why.contains("no such page") =>
-                                    {
-                                        unreachable
-                                            .push((target, "its cctop predates the recap".into()))
-                                    }
-                                    Err(why) => unreachable.push((target, why)),
-                                }
-                            }
-                            let mut w = wrapped::finish(year, tally);
-                            w.machines = machines;
-                            w.unreachable = unreachable;
-                            w
-                        })
+                        let found = cctop_core::insight::from_store(&sessions, store);
+                        wrapped::tally(year, &sessions, &found, &wrapped::read_history())
                     });
-                    if tx.send(Response::Wrapped(Box::new(wrapped))).is_err() {
-                        break;
-                    }
+                    let tx = tx.clone();
+                    spawner.spawn(move || {
+                        let _ = tx.send(Response::Wrapped(Box::new(recap(year, tally, asked))));
+                    });
                 }
                 Request::Chat {
                     session,
@@ -1078,7 +1065,8 @@ pub(super) fn spawn_worker(
                     // would wait with it. The view drops an answer for a
                     // selection it has already left, so a late one is safe.
                     let tx = tx.clone();
-                    loader.gently_spawn(move || {
+                    let remote = reach.is_some();
+                    let job = move || {
                         let result = match reach {
                             // The transcript lives on the far side — ask the
                             // cctop there for the same document the local build
@@ -1088,12 +1076,12 @@ pub(super) fn spawn_worker(
                                 reach.chat(&session.session_id, before, agent.as_deref())
                             }
                             None => Ok(match agent.as_deref() {
-                                Some(agent) => cctop_core::chat::build_agent(
-                                    &session, agent, before,
-                                )
-                                .unwrap_or_else(|| {
-                                    agent_note("this session does not list that agent")
-                                }),
+                                Some(agent) => {
+                                    cctop_core::chat::build_agent(&session, agent, before)
+                                        .unwrap_or_else(|| {
+                                            agent_note("this session does not list that agent")
+                                        })
+                                }
                                 None => cctop_core::chat::build(&session, before),
                             }),
                         };
@@ -1114,7 +1102,11 @@ pub(super) fn spawn_worker(
                             before,
                             result: result.map(Box::new),
                         });
-                    });
+                    };
+                    match remote {
+                        true => loader.remotely_spawn(job),
+                        false => loader.gently_spawn(job),
+                    }
                 }
                 Request::Scan { query, targets } => {
                     let needle = query.to_ascii_lowercase();
@@ -1200,6 +1192,54 @@ pub(super) fn spawn_worker(
     })
 }
 
+/// `job`, or `None` if it panicked, which the panic hook has recorded.
+///
+/// For the table's own refreshes: the UI asks for the next one only once the last
+/// was answered, so a panic that took the worker with it stopped the table for
+/// good without a word.
+fn survive<T>(job: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
+}
+
+/// The answer to a refresh that failed: the rows are as they were.
+fn nothing_moved(rows: &[Session]) -> Response {
+    let stats = cctop_core::loader::compute_stats(rows);
+    Response::LiveRows(Box::new((Vec::new(), stats)))
+}
+
+/// What another machine said for the recap: its name, and its tally or why not.
+type Recapped = (String, Result<cctop_core::insight::wrapped::Tally, String>);
+
+/// This machine's `tally` and every answer in `asked`, which ends when the last
+/// machine has said something.
+fn recap(
+    year: i32,
+    mut tally: cctop_core::insight::wrapped::Tally,
+    asked: Receiver<Recapped>,
+) -> cctop_core::insight::wrapped::Wrapped {
+    let mut machines = 1;
+    let mut unreachable = Vec::new();
+    for (target, answer) in asked {
+        match answer {
+            Ok(theirs) => {
+                tally.merge(theirs);
+                machines += 1;
+            }
+            // A cctop from before the recap refuses the flag — clap's last line
+            // is only a pointer to `--help` — or, served, has no such page; say
+            // what either means.
+            Err(why) if why.contains("--help") || why.contains("no such page") => {
+                unreachable.push((target, "its cctop predates the recap".into()))
+            }
+            Err(why) => unreachable.push((target, why)),
+        }
+    }
+    let mut w = cctop_core::insight::wrapped::finish(year, tally);
+    w.machines = machines;
+    w.unreachable = unreachable;
+    w
+}
+
 /// A conversation that is only a note saying why there is nothing to read.
 fn agent_note(why: &str) -> cctop_core::chat::Conversation {
     cctop_core::chat::Conversation {
@@ -1221,6 +1261,29 @@ fn send_keys(pid: u32, owner: Option<&str>, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: with no rows yet this went unanswered, and the UI, which
+    /// waits for the answer before asking again, never refreshed on its own.
+    #[test]
+    fn a_refresh_of_an_empty_table_is_answered() {
+        let (tx, requests) = channel();
+        let (responses, rx) = channel();
+        let worker = spawn_worker(Plan::Retail, requests, responses);
+        tx.send(Request::RefreshLive).unwrap();
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(matches!(answer, Ok(Response::LiveRows(_))));
+        tx.send(Request::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_refresh_that_panics_still_has_an_answer() {
+        assert_eq!(survive(|| 1), Some(1));
+        assert_eq!(
+            survive(|| -> u8 { panic!("a parser bug, on purpose") }),
+            None
+        );
+    }
 
     /// A send that names an owner never reaches the injector: the pid here is
     /// this test's own, so had it been tried the error would be about the

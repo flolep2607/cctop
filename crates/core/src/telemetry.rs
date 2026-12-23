@@ -310,29 +310,35 @@ pub fn start() {
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !crate::under_test() && off_now().is_none() {
-            let payload = info.payload();
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("");
-            let location = info
-                .location()
-                .and_then(|l| own_location(l.file(), l.line()))
-                .unwrap_or_else(|| "elsewhere".into());
-            // ponytail: one crash per report, the latest; a count per location
-            // if crashes ever turn out to be common enough to rank.
-            write(
-                &CRASH_FILE,
-                &Crash {
-                    location,
-                    message: scrub(message),
-                },
-            );
-        }
+        record_panic(info);
         previous(info);
     }));
+}
+
+/// The recording half of [`install_panic_hook`], for a panic whose message must
+/// not be printed: one on a background thread while the dashboard is drawn.
+pub fn record_panic(info: &std::panic::PanicHookInfo) {
+    if !crate::under_test() && off_now().is_none() {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        let location = info
+            .location()
+            .and_then(|l| own_location(l.file(), l.line()))
+            .unwrap_or_else(|| "elsewhere".into());
+        // ponytail: one crash per report, the latest; a count per location
+        // if crashes ever turn out to be common enough to rank.
+        write(
+            &CRASH_FILE,
+            &Crash {
+                location,
+                message: scrub(message),
+            },
+        );
+    }
 }
 
 /// A panic's file as a path inside cctop's own source, or `None` for anywhere

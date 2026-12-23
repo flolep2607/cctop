@@ -202,8 +202,30 @@ pub fn run(
     // panic, but it knows nothing about the mouse capture enabled below, nor does
     // its restore path make the cursor visible again. Without this, a panic can
     // leave the user's shell receiving mouse escape sequences or with no cursor.
-    // Installed after `init` so it runs before ratatui's restore hook.
+    //
+    // Ours replaces ratatui's rather than running before it, because the hook is
+    // the whole process's and ratatui's restores the terminal whichever thread
+    // panicked: a parser tripping over one transcript on a background thread
+    // dropped the dashboard's screen while the dashboard went on drawing — and
+    // so did a panic that was caught and dealt with. Only this thread's ends
+    // cctop, so only this thread's gives the terminal back; any other is
+    // recorded, and not printed over the screen.
+    let previous_hook = std::panic::take_hook();
     let mut terminal = ratatui::init();
+    let ui_thread = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == ui_thread {
+            restore_terminal();
+            previous_hook(info);
+        } else {
+            cctop_core::telemetry::record_panic(info);
+            cctop_core::elog::event(
+                "panic",
+                "background",
+                serde_json::json!({ "said": info.to_string() }),
+            );
+        }
+    }));
     // Light mode has to own the terminal's default colours. A Reset cell
     // (Clear, unstyled help text, a column with no hue of its own) otherwise
     // punches through to whatever the emulator was — dark ink on a dark
@@ -217,11 +239,6 @@ pub fn run(
             )),
         );
     }
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        previous_hook(info);
-    }));
     quit_on_signals();
     let _ = execute!(std::io::stdout(), crossterm::style::Print(MOUSE_ON));
     // Bracketed paste, so a paste arrives as one `Event::Paste` instead of as
@@ -329,13 +346,23 @@ pub fn run(
     // Joining it matters: returning from main immediately would otherwise kill
     // the detached thread mid-save, forcing every launch to parse all sessions
     // from scratch again.
-    let _ = worker.join();
+    //
+    // Within reason: the save is a cache, and behind a slow request — a cold
+    // first walk of a big history, say — the shell's prompt would wait for all
+    // of it with nothing on screen to say why.
+    let quitting = Instant::now();
+    while !worker.is_finished() && quitting.elapsed() < WORKER_GRACE {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The ssh masters the directory field started, unless a launch tab is
     // still working over one — that one lets go of it when it ends.
     cctop_core::ssh_master::release_all();
     app.save_prefs();
     result
 }
+
+/// How long quitting waits for the worker to finish and save.
+const WORKER_GRACE: Duration = Duration::from_secs(3);
 
 /// Undo every terminal mode the TUI may have changed.
 ///
