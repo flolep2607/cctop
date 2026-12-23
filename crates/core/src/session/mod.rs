@@ -626,12 +626,10 @@ impl Session {
         if self.remote.is_none() {
             // Found among the session's transcripts rather than rebuilt from
             // the id: a workflow's agents sit a run directory further down.
-            stand_in.data_file = self.data_file.as_ref().and_then(|f| {
-                transcript_files(f)
-                    .into_iter()
-                    .skip(1)
-                    .find(|t| t.file_stem().is_some_and(|s| *s == *sub.agent_id))
-            });
+            stand_in.data_file = self
+                .data_file
+                .as_ref()
+                .and_then(|f| subagent_transcript(f, &sub.agent_id));
         }
         // Its own mtime, so the panels refresh while the subagent is working
         // and not merely when its parent writes something. A remote row's file
@@ -1652,7 +1650,7 @@ pub enum SubagentStatus {
 /// — a remote's `--json`, an older cache — where a field this build added
 /// is absent. Missing one costs that field, not the subagent and its share of
 /// the session's cost.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Subagent {
     #[serde(default)]
@@ -2450,6 +2448,16 @@ fn supersedes(a: &Session, b: &Session) -> bool {
 // Moved to `cctop-discovery`, whose Claude lister dates a row by them.
 pub use cctop_discovery::session::{subagents_dir, transcript_files, workflow_run_dirs};
 
+/// The transcript of subagent `agent_id` under the session at `main`: the file
+/// is named after the agent, or for Codex ends in its id.
+pub fn subagent_transcript(main: &std::path::Path, agent_id: &str) -> Option<PathBuf> {
+    transcript_files(main).into_iter().skip(1).find(|t| {
+        t.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+            stem == agent_id || crate::config::trailing_uuid(stem) == Some(agent_id)
+        })
+    })
+}
+
 /// Newest mtime across a session's transcripts.
 ///
 /// A running subagent's file is appended without touching the parent, so the
@@ -2459,14 +2467,12 @@ pub fn effective_mtime_ms(session: &Session) -> u64 {
         return 0;
     };
     match session.provider {
-        Provider::Claude | Provider::Cursor => transcript_files(f)
+        Provider::Claude | Provider::Codex | Provider::Cursor => transcript_files(f)
             .iter()
             .map(|p| crate::config::file_mtime_ms(p))
             .max()
             .unwrap_or(0),
-        Provider::Codex | Provider::Devin | Provider::Gemini | Provider::Pi => {
-            crate::config::file_mtime_ms(f)
-        }
+        Provider::Devin | Provider::Gemini | Provider::Pi => crate::config::file_mtime_ms(f),
         // A Vibe session is a directory written in three places.
         Provider::Vibe => vibe::mtime_ms(f),
         // Every OpenCode session shares one WAL-backed database, as every

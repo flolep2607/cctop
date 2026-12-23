@@ -467,7 +467,7 @@ pub fn find_query(session: &Target, query: &Query) -> Option<Hit> {
         // delegated to one is exactly what someone searches for. One `Progress`
         // spans them all: a session is the unit being matched, so a term named
         // in the parent and a term named in a subagent still meet.
-        Provider::Claude => {
+        Provider::Claude | Provider::Codex => {
             for path in super::transcript_files(file) {
                 if scan_file(&path, &mut progress) {
                     break;
@@ -477,8 +477,7 @@ pub fn find_query(session: &Target, query: &Query) -> Option<Hit> {
         // ponytail: an Antigravity row's subagents keep transcripts of their
         // own that this does not scan; their work is searched from their own
         // conversation, not their parent's.
-        Provider::Codex
-        | Provider::Cursor
+        Provider::Cursor
         | Provider::Devin
         | Provider::Gemini
         | Provider::Pi
