@@ -1300,6 +1300,7 @@ mod tests {
             }],
             topical: false,
             sessions_matched: 1,
+            elsewhere: 0,
         });
         app.recall = Some(recall);
         app.mode = Mode::Recall;

@@ -624,6 +624,7 @@ mod tests {
         Recall {
             query: query.into(),
             sessions_matched: passages.len(),
+            elsewhere: 0,
             passages,
             topical: false,
         }
