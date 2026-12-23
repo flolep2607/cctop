@@ -724,6 +724,13 @@ impl Session {
         Some(self.tool_errors as f64 / self.tool_count as f64)
     }
 
+    /// Whether the archive is all there is of this conversation: Claude Code
+    /// deleted it, or it was moved there. No process can be in it, so one found
+    /// in its directory is in some other session and must not make it look alive.
+    pub fn only_archived(&self) -> bool {
+        self.leftover || self.archived
+    }
+
     pub fn is_running(&self) -> bool {
         self.process.is_some() || self.inferred_running
     }
@@ -966,6 +973,16 @@ pub fn live_state(session: &Session) -> (ActivityState, Option<crate::hook::Perm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_only_the_archive_has_is_told_from_one_still_there() {
+        let mut s = Session::new(Provider::Claude, "a".into());
+        assert!(!s.only_archived());
+        s.archived = true;
+        assert!(s.only_archived());
+        (s.archived, s.leftover) = (false, true);
+        assert!(s.only_archived());
+    }
 
     /// The sums are over numbers read out of a file any process on the
     /// machine can write, so they saturate rather than overflow: a transcript

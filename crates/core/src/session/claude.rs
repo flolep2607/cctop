@@ -1622,7 +1622,7 @@ pub fn delete(session: &Session) -> std::io::Result<()> {
     let Some(file) = session.data_file.as_ref() else {
         return Ok(());
     };
-    match session.leftover || session.archived {
+    match session.only_archived() {
         true => remove_file_if_present(file)?,
         false => std::fs::remove_file(file)?,
     }

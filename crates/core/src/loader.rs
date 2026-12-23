@@ -348,7 +348,7 @@ impl Loader {
         // alive.
         let found: Vec<&session::Discovered> = sessions
             .iter()
-            .filter(|s| !s.leftover && !s.archived)
+            .filter(|s| !s.only_archived())
             .map(AsRef::as_ref)
             .collect();
         let metrics = self.collector.collect(&found);
@@ -358,7 +358,7 @@ impl Loader {
         let mut key = String::new();
 
         for s in sessions.iter_mut() {
-            let stored = s.leftover || s.archived;
+            let stored = s.only_archived();
             let key = s.key_into(&mut key);
             // A stopped session has no command line to read, but its provider
             // and surface still say where it ran; without this every row that

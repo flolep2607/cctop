@@ -249,7 +249,7 @@ fn look(collector: &mut crate::proc::Collector) -> Busy {
     collector.set_hook_claims(crate::hook::load_claims());
     let mut sessions = session::claude::list_sessions();
     // A process in the directory of a deleted conversation is not in that one.
-    sessions.retain(|s| !s.leftover && !s.archived);
+    sessions.retain(|s| !s.only_archived());
     collector.collect(&sessions);
     let mut busy = Busy::default();
     let mut unsure = |cwd: &str| match cwd.is_empty() {
