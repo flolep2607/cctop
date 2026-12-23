@@ -1363,14 +1363,23 @@ fn restore_with(dir: &Path, agent: Option<&str>, conversation: bool) -> Restored
     let main = dir.with_extension("jsonl");
     let orphan = !main.exists();
     let pack = found::pack_of(dir).filter(|p| p.is_file());
+    // A conversation's archive stays, subagents and all: Claude Code will
+    // delete what is put back again in time.
+    let stays = found::archived(&main);
     match pack.as_ref().map(|pack| agrees(dir, pack)) {
         // The conversation does without its subagents, below.
         Some(Err(why)) => done.failed.push(why.to_string()),
-        _ => restore_subagents(dir, agent, orphan, pack, &mut done),
+        _ => restore_subagents(
+            dir,
+            agent,
+            orphan,
+            pack.filter(|_| !stays),
+            stays,
+            &mut done,
+        ),
     }
     // Last, so one that is there has what could be put back of its subagents.
-    // Its archive stays: Claude Code will delete it again in time.
-    if conversation && found::archived(&main) {
+    if conversation && stays {
         match put_back(&main, true) {
             Ok(beside) => {
                 done.back += usize::from(orphan);
@@ -1387,6 +1396,7 @@ fn restore_subagents(
     agent: Option<&str>,
     orphan: bool,
     pack: Option<PathBuf>,
+    stays: bool,
     done: &mut Restored,
 ) {
     for path in archived_files(dir) {
@@ -1406,7 +1416,7 @@ fn restore_subagents(
             Ok(beside) => {
                 done.back += usize::from(!sidecar);
                 done.beside.extend(beside);
-                if let Some(single) = found::single(&path).filter(|s| s.is_file())
+                if let Some(single) = found::single(&path).filter(|s| s.is_file() && !stays)
                     && let Err(why) = remove(&single)
                 {
                     done.failed.push(format!("{}: {why}", single.display()));
@@ -3057,6 +3067,7 @@ mod tests {
         assert_eq!(home.listed(), row);
         // It will be deleted again, so what the archive has of it stays.
         assert!(found::archived(&home.main));
+        assert!(home.agents.iter().all(|a| found::archived(a)));
         let mut session = home.row();
         session.archived = false;
         session::claude::delete(&session).unwrap();
@@ -3290,7 +3301,7 @@ mod tests {
         assert_eq!((home.listed(), home.data()), (row, data));
         assert_eq!(restore_for_resume(&home.row()), Ok(None));
         assert_eq!((home.main_bytes(), home.bytes()), (main, bytes));
-        assert!(home.agents.iter().all(|a| a.exists()) && !pack.exists());
+        assert!(home.agents.iter().all(|a| a.exists()) && pack.exists());
     }
 
     #[test]
