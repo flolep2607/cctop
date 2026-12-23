@@ -67,6 +67,10 @@ fn activity_of(provider: Provider, item: &serde_json::Value) -> Option<ActivityS
     if let Some(state) = turn_ended(item) {
         return Some(state);
     }
+    // How Codex records a turn that was interrupted: over, and yours again.
+    if item.pointer("/payload/type").and_then(|t| t.as_str()) == Some("turn_aborted") {
+        return Some(ActivityState::WaitingForInput);
+    }
     if is_api_error_event(item) {
         return Some(ActivityState::ApiError);
     }
@@ -144,7 +148,7 @@ fn is_api_error_event(item: &serde_json::Value) -> bool {
     let payload = item.get("payload").unwrap_or(item);
     matches!(
         payload.get("type").and_then(serde_json::Value::as_str),
-        Some("error" | "api_error" | "stream_error" | "turn_aborted")
+        Some("error" | "api_error" | "stream_error")
     )
 }
 
@@ -274,6 +278,20 @@ mod tests {
 
         let error = json!({"type": "system", "subtype": "api_error"});
         assert!(is_api_error_event(&error));
+    }
+
+    /// An interrupted Codex turn read as an API error drew the row red, and
+    /// counted towards a provider outage nobody was having.
+    #[test]
+    fn an_interrupted_codex_turn_is_the_users_move() {
+        let aborted = json!({
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted", "reason": "interrupted"}
+        });
+        assert_eq!(
+            activity_of(Provider::Codex, &aborted),
+            Some(ActivityState::WaitingForInput)
+        );
     }
 
     #[test]

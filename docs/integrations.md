@@ -31,7 +31,7 @@ One install covers five agents, each asked in its own dialect:
 | **Claude Code** | `~/.claude/settings.json`, or `<project>/.claude/` | every event it raises but one — thirty of them, from `SessionStart` to `SessionEnd`. The exception is `WorktreeCreate`; see below |
 | **Gemini CLI** | `~/.gemini/settings.json`, or `<project>/.gemini/` | eight — `BeforeAgent`, `AfterAgent`, `BeforeTool`, `AfterTool`, `Notification`, `SessionStart`, `SessionEnd`, `PreCompress` |
 | **Cursor** | `~/.cursor/hooks.json`, or `<project>/.cursor/` | seven — `stop`, `beforeSubmitPrompt`, `beforeShellExecution`, `sessionStart`, `sessionEnd`, `preCompact`, `subagentStop` |
-| **Codex** | `~/.codex/hooks.json`, or `<project>/.codex/`, and `~/.codex/config.toml` | ten hooks — `Stop`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStop` — and `notify = ["cctop", "hook", "codex"]` |
+| **Codex** | `~/.codex/hooks.json`, or `<project>/.codex/`, and `~/.codex/config.toml` | twelve hooks — `Stop`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `SessionStart`, `SessionEnd`, `PreCompact`, `PostCompact`, `SubagentStart`, `SubagentStop`, `Interrupt` — and `notify = ["cctop", "hook", "codex"]` |
 | **OpenCode** | `~/.config/opencode/plugins/cctop.ts`, or `<project>/.opencode/` | a plugin, since OpenCode extends by code rather than by command — written for whichever OpenCode is installed, see below |
 
 OpenCode's plugin is the one file cctop cannot register with a command, and the
@@ -199,7 +199,8 @@ one exception: "I am working" has a shelf life of fifteen minutes. An agent
 mid-turn says something again well inside that — the next tool starts, the tool
 comes back, the turn ends — so silence that long means the event that would
 have closed it never came, which is what a killed session, a closed terminal
-and an interrupted turn all look like. "I am waiting on you" never expires,
+and an interrupted turn all look like (Codex alone reports the last, with
+`Interrupt`). "I am waiting on you" never expires,
 because nothing else was going to say it again and you may be away for the
 afternoon.
 
