@@ -603,6 +603,7 @@ fn recap(
     use cctop_core::insight::wrapped;
     let peers: Vec<_> = cctop_core::peer::known()
         .into_iter()
+        .filter(|(machine, _)| !hosts.iter().any(|h| h.is_sibling(machine)))
         .filter_map(|(machine, _)| cctop_core::peer::find(&machine))
         .collect();
     let arg = year.to_string();

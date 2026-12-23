@@ -123,6 +123,18 @@ impl Host {
         out
     }
 
+    /// Whether this is the sibling the Cloudflare account calls `machine`: read
+    /// both ways, every session of it is listed and billed twice. The ssh host
+    /// wins, as it does in [`crate::reach`].
+    ///
+    /// ponytail: by name, less the `user@`. An ssh_config alias or an address
+    /// is a name of its own and is not recognised; telling those apart takes
+    /// the far cctop saying which machine it is.
+    pub fn is_sibling(&self, machine: &str) -> bool {
+        let name = self.target.rsplit_once('@').map_or(&*self.target, |(_, n)| n);
+        name.eq_ignore_ascii_case(machine)
+    }
+
     /// Read this host once.
     pub fn poll(&self) -> Snapshot {
         match self.run(&["--json"]) {
@@ -719,6 +731,15 @@ mod tests {
             })
         );
         assert_eq!(Host::parse("   "), None);
+    }
+
+    #[test]
+    fn a_host_is_the_sibling_of_its_name_whoever_logs_in() {
+        let host = |spec| Host::parse(spec).expect("a host");
+        assert!(host("me@Box").is_sibling("box"));
+        assert!(host("box:/opt/cctop").is_sibling("box"));
+        assert!(!host("me@box").is_sibling("me"));
+        assert!(!host("box2").is_sibling("box"));
     }
 
     /// A far side in Auckland and one in UTC, ten minutes apart: compared as

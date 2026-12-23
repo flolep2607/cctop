@@ -107,7 +107,12 @@ pub fn run(
     {
         let tx = res_tx.clone();
         let mut told: HashMap<String, String> = HashMap::new();
+        let hosts = hosts.clone();
         cctop_core::peer::spawn(move |machine, snapshot| {
+            // Its rows are already coming over ssh.
+            if hosts.iter().any(|h| h.is_sibling(machine)) {
+                return true;
+            }
             let Some(snapshot) = snapshot else {
                 told.remove(machine);
                 let host = machine.to_string();
