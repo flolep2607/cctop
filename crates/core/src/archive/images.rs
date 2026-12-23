@@ -350,13 +350,15 @@ pub mod tests {
         let turned = [&jpeg[..2], exif, &jpeg[2..]].concat();
         assert!(webp(&jpeg).is_some() && webp(&turned).is_none());
 
-        // One pixel: a WebP of it is larger than the PNG.
-        let mut dot = Cursor::new(Vec::new());
-        image::RgbImage::new(1, 1)
-            .write_to(&mut dot, ImageFormat::Png)
-            .unwrap();
-        let tiny = line(dot.get_ref(), "image/png");
-        let got = converted(tiny.as_bytes()).map(|(new, _)| new.len() < tiny.len());
-        assert_ne!(got, Some(false));
+        // Black and white dots, which a PNG is good at and a WebP is not.
+        let mut dots = Cursor::new(Vec::new());
+        image::GrayImage::from_fn(96, 64, |x, y| {
+            image::Luma([255 * (((x * x + 7 * y * y + x * y) / 5) % 2) as u8])
+        })
+        .write_to(&mut dots, ImageFormat::Png)
+        .unwrap();
+        let dots = dots.into_inner();
+        assert!(webp(&dots).unwrap().len() > dots.len());
+        assert!(converted(line(&dots, "image/png").as_bytes()).is_none());
     }
 }

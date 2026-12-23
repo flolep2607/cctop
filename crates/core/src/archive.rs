@@ -2068,17 +2068,18 @@ mod tests {
         };
         assert_eq!(why(home.run_as(9, &mut || beside.clone()).unwrap().0).0, 0);
 
-        // Resumed between the plan and the delete.
-        let mut looks = 0;
-        let mut resumed = || {
-            looks += 1;
-            if looks == 1 {
-                Busy::default()
-            } else {
-                running()
-            }
-        };
-        assert_eq!(home.run_as(2, &mut resumed).unwrap().0.files, 0);
+        // Resumed between the plan and the delete, or perhaps resumed.
+        for then in [running(), beside] {
+            let mut looks = 0;
+            let mut resumed = || {
+                looks += 1;
+                match looks {
+                    1 => Busy::default(),
+                    _ => then.clone(),
+                }
+            };
+            assert_eq!(home.run_as(2, &mut resumed).unwrap().0.files, 0);
+        }
         assert_eq!(
             home.archived(),
             Vec::<PathBuf>::new(),
@@ -2183,9 +2184,10 @@ mod tests {
     fn a_power_cut_at_any_step_loses_nothing_and_the_next_run_finishes() {
         for at in ["renamed", "leased", "deleted"] {
             let home = home();
-            let bytes = home.bytes();
+            let (bytes, data) = (home.bytes(), home.data());
             cut(at, || home.run(2));
             assert_eq!(home.bytes(), bytes, "{at}");
+            assert_eq!(home.data(), data, "{at}: nothing is counted twice");
             // Killed while writing, it leaves this as well.
             let half = home.root().join(".cctop-x.tmp");
             std::fs::write(&half, "half").unwrap();
@@ -2444,6 +2446,12 @@ mod tests {
         });
         refused("the conversation came back");
         std::fs::remove_file(&home.main).unwrap();
+        let one = kept[0].clone();
+        when("pack verified", move || {
+            // The same bytes, put there by somebody else.
+            std::fs::write(&one, std::fs::read(&one).unwrap()).unwrap()
+        });
+        refused("a single archive was written again");
 
         // One archived again that is not what was packed under its name.
         assert!(home.run(31).1[0].1.is_ok());
