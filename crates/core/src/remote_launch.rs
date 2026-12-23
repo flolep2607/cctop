@@ -179,7 +179,7 @@ fn ssh_argv(host: &str) -> Vec<String> {
             "ControlMaster=auto".to_string(),
         ]);
     }
-    argv.push(host.to_string());
+    argv.push(crate::ssh_master::ssh_dest(host).to_string());
     argv.push("--".to_string());
     argv
 }

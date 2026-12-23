@@ -81,7 +81,7 @@ const ENV_MOUNT: &str = "CCTOP_SANDBOX_MOUNT";
 /// `statfs`'s answer for any FUSE filesystem, `fuse` and `fuseblk` alike.
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
-use crate::ssh_master::{SOCKET_PATH_MAX, mux_args};
+use crate::ssh_master::{SOCKET_PATH_MAX, is_up, mux_args, ssh_dest};
 
 /// How an agent's commands are made to run on the host, or that they cannot.
 ///
@@ -303,9 +303,7 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
     };
     // The launcher's connection, when it made one for this host: already
     // authenticated, so this launch asks nothing.
-    match crate::ssh_master::socket_for(&spec.host)
-        .filter(|shared| crate::ssh_master::is_up(shared, &spec.host))
-    {
+    match crate::ssh_master::socket_for(&spec.host).filter(|shared| is_up(shared, &spec.host)) {
         Some(shared) => {
             crate::ssh_master::take_lease(&shared, std::process::id());
             sandbox.socket = shared;
@@ -603,7 +601,7 @@ impl Sandbox {
                 "-o",
                 "ConnectTimeout=15",
             ])
-            .arg(&self.host)
+            .arg(ssh_dest(&self.host))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
@@ -618,17 +616,7 @@ impl Sandbox {
                     tail_of(&log)
                 );
             }
-            let up = Command::new("ssh")
-                .arg("-S")
-                .arg(&self.socket)
-                .args(["-O", "check"])
-                .arg(&self.host)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if up {
+            if is_up(&self.socket, &self.host) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -639,7 +627,7 @@ impl Sandbox {
     fn probe(&self, path: &str) -> anyhow::Result<Probe> {
         let out = Command::new("ssh")
             .args(mux_args(&self.socket))
-            .arg(&self.host)
+            .arg(ssh_dest(&self.host))
             .arg("--")
             .arg(probe_command(path))
             .stdin(Stdio::null())
@@ -773,7 +761,7 @@ impl Drop for Sandbox {
                 .arg("-S")
                 .arg(&self.socket)
                 .args(["-O", "exit"])
-                .arg(&self.host)
+                .arg(ssh_dest(&self.host))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1381,7 +1369,7 @@ pub fn shell(args: &[String]) -> i32 {
             // one is a terminal.
             cmd.args(mux_args(Path::new(&socket)))
                 .arg("-t")
-                .arg(host)
+                .arg(ssh_dest(host))
                 .arg("--")
                 .arg(line);
             let e = cmd.exec();
@@ -1417,7 +1405,7 @@ fn remote(
     let nonce = nonce();
     let mut cmd = Command::new("ssh");
     cmd.args(mux_args(socket))
-        .arg(host)
+        .arg(ssh_dest(host))
         .arg("--")
         .arg(remote_line(&head, &nonce, &cwd.to_string_lossy()));
     let mut stderr = std::io::stderr();
