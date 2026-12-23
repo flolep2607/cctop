@@ -977,8 +977,14 @@ fn envelope_value(name: &str, payload: &[u8], pids: &[u32]) -> Option<serde_json
         "event": match name.is_empty() {
             true => first(&["hook_event_name", "type", "hookEventName"]).unwrap_or_default(),
             // `agy` ends a subagent with the event it ends a turn with, and
-            // the turn that spawned it is still going.
-            false if agy_subagent && name == "Stop" => "SubagentStop",
+            // the turn that spawned it is still going. With work of its own
+            // still out the subagent is too, and a finish is never taken back.
+            false if agy_subagent && name == "Stop" => {
+                match body.get("fullyIdle").and_then(|v| v.as_bool()) {
+                    Some(false) => "SubagentStart",
+                    _ => "SubagentStop",
+                }
+            }
             false if agy_subagent && name == "SessionStart" => "SubagentStart",
             false => name,
         },
@@ -1221,6 +1227,13 @@ mod tests {
         let sub = read("Stop", &agy("Stop", "child", "c", extra));
         assert_eq!(sub.session_id, "c");
         assert_eq!(sub.finished_agent.as_deref(), Some("child"));
+        assert_eq!(sub.reported.signal, Signal::Busy);
+
+        // Nor is one waiting on its own background work finished at all.
+        let extra = serde_json::json!({ "fullyIdle": false });
+        let sub = read("Stop", &agy("Stop", "child", "c", extra));
+        assert_eq!(sub.finished_agent, None);
+        assert_eq!(sub.agent.as_deref(), Some("child"));
         assert_eq!(sub.reported.signal, Signal::Busy);
 
         assert!(is_agy(&agy("Stop", "c", "c", none)));
