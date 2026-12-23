@@ -7,7 +7,9 @@
 //! …), `status` and `created_at`. A `PLANNER_RESPONSE` is a model turn and
 //! carries `model`, `input_tokens`, `cache_read_tokens`, `output_tokens` and the
 //! `tool_calls` it made; each call is answered, in order, by a `GENERIC` step
-//! whose `status` is `ERROR` or `INVALID` when the call failed.
+//! whose `status` is `ERROR` or `INVALID` when the call failed, or whose
+//! `exit_code` is non-zero when a command did. A `CHECKPOINT` is the context
+//! being compacted: a model call with tokens of its own and no `model`.
 //!
 //! The transcript holds no working directory and no title. Both come from
 //! `conversation_summaries.db` beside `brain/`, which also says which
@@ -18,8 +20,9 @@
 //!
 //! The log is also written in pieces under `logs/chunks/transcript/`. Those
 //! concatenate byte for byte to `transcript.jsonl`, so only the whole file is
-//! read. `transcript_full.jsonl` is the same steps with `content` untruncated,
-//! which the figures here do not need.
+//! watched. `transcript_full.jsonl` is the same steps, written together with it,
+//! with nothing truncated: `transcript.jsonl` clips a call's arguments at about
+//! 2 KB, so the lines an edit changed can only be counted from the full log.
 //!
 //! Cost is estimated at API rates, as every harness's is: `agy` names a model
 //! as an API model plus an effort level, and
@@ -30,7 +33,7 @@
 //! schema. Unknown fields are ignored and a missing one reads as zero, so a
 //! format change costs figures, never a wrong row.
 
-use super::extract::{self, for_each_jsonl};
+use super::extract;
 use super::gemini::{self, Breakdown};
 use super::{ContextUsage, Session, SessionData, Subagent, SubagentStatus, Tokens};
 use crate::config;
@@ -42,21 +45,42 @@ use cctop_discovery::session::antigravity::{
 };
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn list_sessions() -> Vec<Session> {
     found::list().into_iter().map(Session::from_found).collect()
 }
 
-/// `agy` writes every argument value JSON-encoded inside a string —
-/// `"CommandLine": "\"git status\""` — and names them in PascalCase. Decode
-/// them and rename the ones the shared tool readers look for, so a command,
-/// a path and an edit's diff read as they do for every other harness.
-pub(crate) fn plain_args(args: Option<&Value>) -> Value {
+/// Read a conversation's steps from its untruncated log where `agy` wrote one,
+/// else from `transcript` itself. `f` is also told which it was, for
+/// [`plain_args`]. Oversized lines are parsed too: a file written whole makes
+/// one, and it also holds the turn's tokens.
+pub(crate) fn for_each_step(
+    transcript: &Path,
+    mut f: impl FnMut(&Value, bool),
+) -> std::io::Result<()> {
+    let untruncated = transcript.with_file_name("transcript_full.jsonl");
+    let full = untruncated.is_file();
+    let path = if full { &untruncated } else { transcript };
+    extract::for_each_line(path, |line, _oversized| {
+        if let Ok(step) = serde_json::from_slice(line) {
+            f(&step, full);
+        }
+    })
+}
+
+/// Rename the PascalCase arguments the shared tool readers look for, so a
+/// command, a path and an edit's diff read as they do for every other harness.
+///
+/// `transcript.jsonl` also writes every value JSON-encoded inside a string —
+/// `"CommandLine": "\"git status\""` — and those are decoded. The full log
+/// (`full`) holds plain values, and decoding one would turn a written file
+/// that happens to be JSON into something other than its text.
+pub(crate) fn plain_args(args: Option<&Value>, full: bool) -> Value {
     let mut plain = Map::new();
     for (key, value) in args.and_then(Value::as_object).into_iter().flatten() {
         let value = match value.as_str().map(serde_json::from_str::<Value>) {
-            Some(Ok(decoded)) => decoded,
+            Some(Ok(decoded)) if !full => decoded,
             _ => value.clone(),
         };
         let key = match key.as_str() {
@@ -92,6 +116,16 @@ pub(crate) fn str_of<'a>(step: &'a Value, field: &str) -> &'a str {
     step.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Whether the call a `GENERIC` step answers failed. A command that exits
+/// non-zero is still `DONE` to `agy`, with the code beside it.
+pub(crate) fn step_failed(step: &Value) -> bool {
+    matches!(str_of(step, "status"), "ERROR" | "INVALID")
+        || step
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+}
+
 /// One model turn's tokens. `cache_read_tokens` sits beside `input_tokens`
 /// rather than inside it — a turn reads 2,520 input and 11,777 cached after
 /// one that read 13,834 input and none — so the prompt is their sum.
@@ -115,8 +149,11 @@ fn read_into(
     let mut model = String::new();
     // Calls waiting for the `GENERIC` step that answers them, in order.
     let mut pending: VecDeque<String> = VecDeque::new();
-    for_each_jsonl(path, |step| match str_of(step, "type") {
+    for_each_step(path, |step, full| match str_of(step, "type") {
         "PLANNER_RESPONSE" => {
+            // A turn that failed leaves calls that never ran. The model is only
+            // asked again once every real call has its answer.
+            pending.clear();
             let ts = str_of(step, "created_at");
             if let Some(name) = step.get("model").and_then(Value::as_str) {
                 model = name.to_string();
@@ -133,7 +170,7 @@ fn read_into(
                 if name.is_empty() {
                     continue;
                 }
-                let args = plain_args(call.get("args"));
+                let args = plain_args(call.get("args"), full);
                 let (short, full) = extract::tool_detail(reader_name(name), &args);
                 extract::push_tool_detail(
                     &mut data.metrics.tool_details,
@@ -164,7 +201,7 @@ fn read_into(
             let Some(name) = pending.pop_front() else {
                 return;
             };
-            let failed = matches!(str_of(step, "status"), "ERROR" | "INVALID");
+            let failed = step_failed(step);
             data.metrics.tool_errors += u64::from(failed);
             // The call this answers is the oldest of its name still unanswered,
             // which is the last of that name pushed no later than it: answers
@@ -183,6 +220,13 @@ fn read_into(
                 data.metrics.lines_added += delta.added as u64;
                 data.metrics.lines_removed += delta.removed as u64;
             }
+        }
+        // Summarising the context is a call over all of it, billed to the model
+        // that was running: the step names none.
+        "CHECKPOINT" if !model.is_empty() => {
+            let api = pricing::antigravity_api_model(&model);
+            let ts = str_of(step, "created_at");
+            gemini::account_turn(data, breakdown, &model, &api, ts, &turn_tokens(step));
         }
         _ => {}
     })?;
@@ -260,29 +304,60 @@ pub fn extract(path: &Path) -> SessionData {
     data
 }
 
-/// The newest model turn in the transcript's tail that `f` answers for.
-fn last_turn<T>(path: &Path, mut f: impl FnMut(&Value) -> Option<T>) -> Option<T> {
+/// The transcripts of every subagent a conversation started, at any depth.
+pub(super) fn subagent_transcripts(path: &Path) -> Vec<PathBuf> {
+    let Some((app_dir, id)) = locate(path) else {
+        return Vec::new();
+    };
+    descendants(&summaries(app_dir), &id)
+        .iter()
+        .map(|child| transcript_in(app_dir, child))
+        .collect()
+}
+
+/// The newest step in the transcript's tail that `f` answers for.
+fn last_step<T>(path: &Path, mut f: impl FnMut(&Value) -> Option<T>) -> Option<T> {
     util::scan_tail_escalating(path, |text| {
         text.lines().rev().find_map(|line| {
             let step: Value = serde_json::from_str(line.trim()).ok()?;
-            (str_of(&step, "type") == "PLANNER_RESPONSE").then_some(())?;
             f(&step)
         })
     })
 }
 
-/// Context-window use: the whole prompt the newest turn was sent.
+/// The window `agy` gives a model, where its docs put it below the API's: "up
+/// to 512K tokens" for Neon and Helium (docs/harnesses/antigravity/models.md),
+/// which LiteLLM lists at 1M. A prompt can run slightly past it before `agy`
+/// compacts.
+fn context_window(model: &str) -> u64 {
+    let api = pricing::antigravity_api_model(model);
+    let window = pricing::litellm_max_input_tokens(&api).unwrap_or(gemini::GEMINI_DEFAULT_CTX);
+    match api.as_str() {
+        "gemini/gemini-4-neon" | "gemini/gemini-helium" => window.min(524_288),
+        _ => window,
+    }
+}
+
+/// Context-window use: the whole prompt the newest turn was sent, and whether
+/// the context has been compacted since.
 pub fn extract_context(session: &Session) -> Option<ContextUsage> {
     let path = session.data_file.as_deref()?;
-    let (used, model) = last_turn(path, |step| {
-        let used = turn_tokens(step).input_total;
-        (used > 0).then(|| (used, str_of(step, "model").to_string()))
+    let mut compacted = false;
+    let (used, model) = last_step(path, |step| match str_of(step, "type") {
+        "CHECKPOINT" => {
+            compacted = true;
+            None
+        }
+        "PLANNER_RESPONSE" => {
+            let used = turn_tokens(step).input_total;
+            (used > 0).then(|| (used, str_of(step, "model").to_string()))
+        }
+        _ => None,
     })?;
     Some(ContextUsage {
         used,
-        max: pricing::litellm_max_input_tokens(&pricing::antigravity_api_model(&model))
-            .unwrap_or(gemini::GEMINI_DEFAULT_CTX),
-        compacted: false,
+        max: context_window(&model),
+        compacted,
     })
 }
 
@@ -292,7 +367,7 @@ pub fn extract_last_tool(session: &Session) -> String {
         .data_file
         .as_deref()
         .and_then(|path| {
-            last_turn(path, |step| {
+            last_step(path, |step| {
                 step.get("tool_calls")?
                     .as_array()?
                     .iter()
@@ -322,7 +397,6 @@ mod tests {
     use super::*;
     use crate::pricing::Provider;
     use cctop_discovery::session::antigravity::SUMMARIES_DB;
-    use std::path::PathBuf;
 
     /// An app directory with the summaries index and the given transcripts.
     fn app(name: &str, convs: &[(&str, &str, &str)]) -> PathBuf {
@@ -414,6 +488,87 @@ mod tests {
         assert_eq!(data.metrics.lines_removed, 1);
     }
 
+    /// `transcript.jsonl` clips long arguments, so lines are counted from the
+    /// full log, whose values are plain and whose edits can come in a list.
+    #[test]
+    fn lines_are_counted_from_the_untruncated_log() {
+        let dir = app("full", &[(P, "", PARENT)]);
+        let full = concat!(
+            r#"{"type":"PLANNER_RESPONSE","created_at":"t","model":"gemini-test","tool_calls":[{"name":"edit_file","args":{"Path":"a","Edits":[{"Target":"a","Replacement":"b\nc"},{"Target":"d\ne","Replacement":"f"}]}},{"name":"write_file","args":{"Path":"b","Content":"{\n}"}}]}"#,
+            "\n",
+            r#"{"type":"GENERIC","status":"DONE"}"#,
+            "\n",
+            r#"{"type":"GENERIC","status":"DONE"}"#,
+            "\n",
+        );
+        // A file written whole makes a line past the usual size limit.
+        let full = full.replace(r"{\n}", &format!(r"{{\n}}{}", "x".repeat(600_000)));
+        let path = transcript_in(&dir, P);
+        std::fs::write(path.with_file_name("transcript_full.jsonl"), full).unwrap();
+        let data = extract(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(data.metrics.lines_added, 5);
+        assert_eq!(data.metrics.lines_removed, 3);
+    }
+
+    /// A failed turn's call never runs, so the next answer is the next turn's;
+    /// a command that exits non-zero failed though its step is `DONE`.
+    #[test]
+    fn answers_go_to_calls_that_ran_and_exit_codes_count() {
+        let body = concat!(
+            r#"{"type":"PLANNER_RESPONSE","status":"ERROR","tool_calls":[{"name":"edit_file","args":{}}]}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{}}]}"#,
+            "\n",
+            r#"{"type":"GENERIC","status":"DONE","exit_code":2}"#,
+            "\n",
+        );
+        let dir = app("failed", &[(P, "", body)]);
+        let data = extract(&transcript_in(&dir, P));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(data.metrics.tool_errors, 1);
+        assert!(data.metrics.tool_details["run_command"][0].failed);
+        assert!(!data.metrics.tool_details["edit_file"][0].failed);
+    }
+
+    /// A compaction is a billed call over the whole context, and marks the
+    /// context compacted until the next turn.
+    #[test]
+    fn a_checkpoint_is_billed_and_marks_the_context_compacted() {
+        let body = format!(
+            "{PARENT}{}\n",
+            r#"{"type":"CHECKPOINT","created_at":"2026-11-21T17:39:04Z","input_tokens":500000,"cache_read_tokens":7,"output_tokens":40}"#
+        );
+        let dir = app("checkpoint", &[(P, "", &body)]);
+        let mut session = Session::new(Provider::Antigravity, P.into());
+        session.data_file = Some(transcript_in(&dir, P));
+        let data = extract(&transcript_in(&dir, P));
+        let context = extract_context(&session).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(data.tokens.input_total, 502_207);
+        assert_eq!(data.tokens.output, 55);
+        assert_eq!(data.models, vec!["gemini-test"]);
+        assert_eq!((context.used, context.compacted), (1200, true));
+    }
+
+    #[test]
+    fn neon_and_helium_have_the_window_agy_gives_them() {
+        assert_eq!(context_window("gemini-4-neon-xhigh"), 524_288);
+        assert_eq!(context_window("gemini-pro-orchestrator-neon"), 524_288);
+        assert_eq!(context_window("gemini-helium-high"), 524_288);
+    }
+
+    #[test]
+    fn a_subagents_words_are_found_from_its_parent() {
+        let dir = app("search", &[(P, "", PARENT), (C, P, CHILD)]);
+        let mut session = Session::new(Provider::Antigravity, P.into());
+        session.data_file = Some(transcript_in(&dir, P));
+        let hit =
+            super::super::search::find(&super::super::search::Target::of(&session), "README.md");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(hit.is_some());
+    }
+
     #[test]
     fn subagents_fold_into_their_parent_and_are_not_rows() {
         let dir = app("swarm", &[(P, "", PARENT), (C, P, CHILD)]);
@@ -461,6 +616,7 @@ mod tests {
 
         let context = context.expect("a context figure");
         assert_eq!(context.used, 1200);
+        assert!(!context.compacted);
         assert_eq!(context.max, gemini::GEMINI_DEFAULT_CTX);
         assert_eq!(last_tool, "edit_file");
     }
