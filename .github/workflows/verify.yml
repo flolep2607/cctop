@@ -162,6 +162,10 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           version: v2.5.1
       - run: cargo publish --dry-run --workspace
+      # kache names the cache it saves after every Cargo.lock in the checkout, and
+      # each packaged crate has one. Left there, no run ever found its own name
+      # again: each saved another 1.4 GB or more and pushed the other jobs' out.
+      - run: rm -rf target/package
 
   # The web UI's built page is committed (crates/serve/src/assets/app/index.html) so
   # that `cargo install` needs no Node. This rebuilds it from web/ and fails if
