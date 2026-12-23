@@ -770,13 +770,8 @@ fn harness_for(provider: Provider) -> Option<hook::Harness> {
         // Devin has its own hooks.v1.json, but `cctop hook` does not speak its
         // event dialect yet — registering it would install hooks that decode
         // nothing, which is worse than installing none.
-        // `agy` has hooks, but reads a hook's stdout as a decision and names
-        // the session `conversationId`; `cctop hook` speaks neither yet.
-        Provider::Devin
-        | Provider::Pi
-        | Provider::Vibe
-        | Provider::Windsurf
-        | Provider::Antigravity => None,
+        Provider::Devin | Provider::Pi | Provider::Vibe | Provider::Windsurf => None,
+        Provider::Antigravity => Some(hook::Harness::Antigravity),
     }
 }
 

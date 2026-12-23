@@ -381,17 +381,19 @@ impl App {
             // With `read_screen` off the screen still speaks, but second: a
             // prompt it shows is stamped only on a session no current hook
             // report speaks for — an agent without hooks, or whose hooks have
-            // gone quiet — so a hooked session is exactly as it was.
+            // gone quiet — so a hooked session is exactly as it was. Except for
+            // `agy`, whose hooks say a tool call began and have no event for
+            // the prompt it is held at: only the screen can say that.
             let unhooked = || {
                 reports
                     .report(&session.session_id)
                     .is_none_or(|reported| !reported.is_current())
             };
             let screened = session.root_pid().and_then(|pid| {
-                peeked
-                    .get(&pid)
-                    .or_else(|| screens.get(&pid))
-                    .or_else(|| detected.get(&pid).filter(|_| unhooked()))
+                peeked.get(&pid).or_else(|| screens.get(&pid)).or_else(|| {
+                    let mute = session.provider == cctop_core::pricing::Provider::Antigravity;
+                    detected.get(&pid).filter(|_| mute || unhooked())
+                })
             });
             // What closed it was a screen with no prompt on it, so it goes in
             // as one: a screen reading outranks the report, and one at work
@@ -1267,6 +1269,11 @@ mod tests {
         }]);
         app.apply_reports();
         assert_ne!(app.sessions[0].activity_state, ActivityState::Asking);
+
+        // Unless its hooks have no word for a prompt, as `agy`'s do not.
+        app.sessions[0].provider = Provider::Antigravity;
+        app.apply_reports();
+        assert_eq!(app.sessions[0].activity_state, ActivityState::Asking);
     }
 
     /// With the screen read, what it shows outranks what the hook last said —

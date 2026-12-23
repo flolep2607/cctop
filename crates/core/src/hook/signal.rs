@@ -685,6 +685,9 @@ pub(super) fn signal_of(event: &str, notification: &str) -> Option<Signal> {
         "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" | "SubagentStop"
         | "UserPromptExpansion" | "PostToolBatch" | "SubagentStart"
         | "ElicitationResult" | "TaskCreated" | "TaskCompleted"
+        // Antigravity CLI: the model is about to be asked, for a prompt just
+        // sent or after a tool came back.
+        | "PreInvocation"
         // Gemini CLI: a prompt submitted, and a tool call coming back.
         | "BeforeAgent" | "AfterTool"
         // OpenCode: the same, from the plugin.
@@ -796,6 +799,7 @@ mod tests {
             .iter()
             .chain(GEMINI_EVENTS)
             .chain(CURSOR_EVENTS)
+            .chain(ANTIGRAVITY_EVENTS)
         {
             let Some(signal) = signal_of(event, "") else {
                 panic!("{event} is installed but means nothing to cctop");

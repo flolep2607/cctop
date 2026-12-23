@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Zap } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { ANSWERABLE, setYolo } from "@/lib/api";
+import { YOLO_ABLE, setYolo } from "@/lib/api";
 import { CAN_ACT } from "@/lib/config";
 import { ago } from "@/lib/format";
 import { useTick } from "@/hooks/use-live";
@@ -15,14 +15,15 @@ import type { Session } from "@/lib/types";
 
 // YOLO: cctop allowing every permission prompt a session raises, until it is
 // switched off or the agent process exits (crates/core/src/yolo.rs). Claude Code
-// is answered by `cctop yolo-hook` before its dialog goes up; other agents, and
-// a Claude whose hook did not answer, get Allow pressed by the server. This page
-// only flips the switch and shows what was waved through.
+// is answered by `cctop yolo-hook` before its dialog goes up and Antigravity by
+// `cctop agy-yolo-hook`; Codex, and a Claude whose hook did not answer, get
+// Allow pressed by the server. This page only flips the switch and shows what
+// was waved through.
 
 const TITLE = "cctop is allowing every permission prompt this session raises";
 
-/** Whether this page may switch YOLO for `s` — the same harnesses Allow is offered for. */
-const switchable = (s: Session) => CAN_ACT && s.running && ANSWERABLE.has(s.provider);
+/** Whether this page may switch YOLO for `s`. */
+const switchable = (s: Session) => CAN_ACT && s.running && YOLO_ABLE.has(s.provider);
 
 export function YoloBadge({ className }: { className?: string }) {
   return (
@@ -71,8 +72,8 @@ function Confirm({ open, onOpenChange, onConfirm }: { open: boolean; onOpenChang
             Allow everything this session asks?
           </AlertDialogTitle>
           <AlertDialogDescription>
-            Every tool call in this session will be allowed without asking you — commands, edits, fetches, all of it. Claude Code&apos;s prompts are
-            answered before they appear; other agents get Allow pressed for them.
+            Every tool call in this session will be allowed without asking you — commands, edits, fetches, all of it. Claude Code&apos;s and
+            Antigravity&apos;s prompts are answered before they appear; Codex gets Allow pressed for it.
           </AlertDialogDescription>
           <AlertDialogDescription>
             It lasts until you turn it off or this agent process exits, so a resumed session needs it turned on again. A question with choices still
@@ -183,6 +184,10 @@ export function YoloLog({ session, className }: { session: Session; className?: 
           <span>
             Auto-allowed {allowed.length === 1 ? "one prompt" : allowed.length + " prompts"} since YOLO went on {ago(session.yolo.since, now)}
           </span>
+        ) : session.provider === "antigravity" ? (
+          // Its hook sees every tool call and not which would have asked, so
+          // there is no list to keep.
+          <span>YOLO is on since {ago(session.yolo.since, now)} — it asks only where your own rules say so</span>
         ) : (
           <span>YOLO is on — nothing asked yet since {ago(session.yolo.since, now)}</span>
         )}

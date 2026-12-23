@@ -177,6 +177,7 @@ pub fn items(app: &App) -> Vec<Item> {
                         session.provider,
                         cctop_core::pricing::Provider::Claude
                             | cctop_core::pricing::Provider::Codex
+                            | cctop_core::pricing::Provider::Antigravity
                     ) =>
                     {
                         Some(format!(

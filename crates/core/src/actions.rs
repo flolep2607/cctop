@@ -204,8 +204,11 @@ pub fn answer(session: &Session, choice: &str) -> Result<Done, Failed> {
         ));
     }
     // ponytail: Claude Code and Codex only, the two whose menus were driven and
-    // checked. Gemini and OpenCode report prompts too, but pressing a guessed
-    // key at a menu that means something else by it is how "No" came to allow.
+    // checked. Antigravity documents `y` and `n`, but the person can rebind
+    // them, and its Esc and `2` do not always mean no, so it waits for its
+    // command, edit and create prompts to be driven. Gemini and OpenCode
+    // report prompts too, but pressing a guessed key at a menu that means
+    // something else by it is how "No" came to allow.
     let key = match (session.provider, allow) {
         (crate::pricing::Provider::Claude, true) => Key::Char('1'),
         (crate::pricing::Provider::Codex, true) => Key::Char('y'),
@@ -244,27 +247,39 @@ pub fn answer(session: &Session, choice: &str) -> Result<Done, Failed> {
 ///
 /// On is held to everything [`answer`] is held to, checked now rather than at
 /// the first prompt so the person is told at the switch, not left believing a
-/// session is being waved through when its prompts can never be pressed: a
-/// local row, a harness whose menu cctop knows, and an agent running to press
-/// at. Off is always allowed — it is the way out, and a way out that can be
-/// refused is not one.
+/// session is being waved through when its prompts can never be answered: a
+/// local row, a harness whose menu cctop knows — or, for `agy`, whose hook is
+/// installed — and an agent running to answer. Off is always allowed — it is
+/// the way out, and a way out that can be refused is not one.
 ///
 /// `from` is where the switch was thrown, for the lasting record in
 /// [`crate::yolo_log`].
 pub fn yolo(session: &Session, on: bool, from: crate::yolo_log::Origin) -> Result<Done, Failed> {
     if on {
         yours(session)?;
-        if !matches!(
-            session.provider,
-            crate::pricing::Provider::Claude | crate::pricing::Provider::Codex
-        ) {
-            return Err((
-                409,
-                format!(
-                    "cctop does not know how {} answers a prompt, so it cannot answer them all",
-                    session.provider.as_str()
-                ),
-            ));
+        match session.provider {
+            crate::pricing::Provider::Claude | crate::pricing::Provider::Codex => {}
+            // The hook is the only way in, so a switch without it is a
+            // promise nothing keeps.
+            crate::pricing::Provider::Antigravity => {
+                if !crate::hook::agy_yolo_installed(session.work_dir().as_deref()) {
+                    return Err((
+                        409,
+                        "YOLO for agy needs cctop's hooks — run `cctop --install-hooks`, \
+                         then restart this session"
+                            .into(),
+                    ));
+                }
+            }
+            other => {
+                return Err((
+                    409,
+                    format!(
+                        "cctop does not know how {} answers a prompt, so it cannot answer them all",
+                        other.as_str()
+                    ),
+                ));
+            }
         }
     }
     // The process is what the hook matches on, beside the id: see
@@ -284,6 +299,10 @@ pub fn yolo(session: &Session, on: bool, from: crate::yolo_log::Origin) -> Resul
     };
     match crate::yolo::set(&session.session_id, agent, &how) {
         Ok(()) => done(match on {
+            true if session.provider == crate::pricing::Provider::Antigravity => {
+                "YOLO on — agy asks only where your own rules say so; if it still asks for \
+                 everything, restart it to load cctop's hooks"
+            }
             true => "YOLO on — every prompt in this session will be allowed",
             false => "YOLO off — prompts wait for you again",
         }),
