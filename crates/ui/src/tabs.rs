@@ -1917,6 +1917,22 @@ Enter to select · ↑/↓ to navigate · Esc to cancel",
             Some("How should the deploy step (between migration 1 and the rest) happen?"),
             "the question's own words, never the agent's message above it"
         );
+        // 2.1.358, taking several answers, with words that read like a
+        // permission prompt — before and while an answer of one's own is typed.
+        for own in ["Type something else", "and mail"] {
+            let several = rows(&format!(
+                "\
+────────────────────────────
+  Ask · Feat
+  Which features do you want?
+  ❯ 1. [ ] Auth
+    2. [ ] Logs
+    3. [ ] {own}
+       Submit
+  ↑/↓ to navigate · space to toggle · esc to cancel"
+            ));
+            assert!(cctop_core::screen::screen_question("claude", &several));
+        }
         let permission = rows(
             "\
  Bash command

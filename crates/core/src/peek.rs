@@ -97,6 +97,13 @@ impl Peek {
         finish(harness, &rows)
     }
 
+    /// The rows on the screen holding `pid`'s agent, or `None` where nobody can
+    /// lend one.
+    pub(crate) fn rows(&mut self, pid: u32) -> Option<Vec<String>> {
+        self.sweep();
+        self.screen(pid)
+    }
+
     /// The rmux pane holding `pid`, from the last sweep.
     fn pane(&self, pid: u32) -> Option<String> {
         crate::inject::pane_in(&self.sys, self.panes.as_deref()?, pid)

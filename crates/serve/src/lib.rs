@@ -136,8 +136,8 @@ mod ts_types;
 // dashboard and the command line: the conversation, the report, the export,
 // the handoff brief, and the actions.
 use api::{
-    api_access, api_act, api_chat, api_chat_markdown, api_data, api_insight, api_report,
-    api_search, api_sidebar, api_sidebar_diff, api_tab, api_wrapped, find, may_act,
+    api_access, api_act, api_chat, api_chat_markdown, api_data, api_insight, api_question,
+    api_report, api_search, api_sidebar, api_sidebar_diff, api_tab, api_wrapped, find, may_act,
     provider_status_route,
 };
 use cctop_core::actions;
@@ -1894,6 +1894,9 @@ fn serve_connection(shared: &Shared, stream: &mut TcpStream) {
                 &request,
                 &path["/api/sidebar-diff/".len()..],
             );
+        }
+        _ if path.starts_with("/api/question/") => {
+            api_question(shared, stream, &request, &path["/api/question/".len()..]);
         }
         _ if path.starts_with("/api/report/") => {
             api_report(shared, stream, &request, &path["/api/report/".len()..]);

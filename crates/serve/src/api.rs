@@ -10,7 +10,7 @@ use crate::remote::{remote_chat, remote_json, remote_markdown, remote_text};
 use crate::{Access, NO_SUCH_SESSION, Shared, current, http, markdown, search};
 use cctop_core::reach::{Unreached, reach};
 use cctop_core::session::Session;
-use cctop_core::{actions, chat, export, report};
+use cctop_core::{actions, chat, export, question, report};
 use http::{Request, json};
 use std::net::TcpStream;
 
@@ -371,7 +371,14 @@ pub(crate) fn api_act(
     }
     let outcome = match verb {
         "send" => actions::send(session, &field("text")),
-        "answer" => actions::answer(session, &field("choice")),
+        "answer" => match body.get("answers") {
+            Some(answers) => match serde_json::from_value::<Vec<question::Answer>>(answers.clone())
+            {
+                Ok(answers) => question::answer(session, &answers),
+                Err(e) => Err((400, format!("those are not answers: {e}"))),
+            },
+            None => actions::answer(session, &field("choice")),
+        },
         "yolo" => match body.get("on").and_then(serde_json::Value::as_bool) {
             Some(on) => actions::yolo(session, on, cctop_core::yolo_log::Origin::Web),
             None => Err((400, "YOLO is `{\"on\": true}` or `{\"on\": false}`".into())),
@@ -425,6 +432,16 @@ pub(crate) fn api_wrapped(shared: &Shared, stream: &mut TcpStream, request: &Req
     let found = from_store(&own, &shared.store);
     let tally = wrapped::tally(year, &own, &found, &wrapped::read_history());
     json(stream, request, &tally);
+}
+
+/// The question a session is holding, with its choices: `/api/question/<id>`.
+/// An empty list for one that holds none cctop can read, a remote row read
+/// over ssh included.
+pub(crate) fn api_question(shared: &Shared, stream: &mut TcpStream, request: &Request, id: &str) {
+    match find(&current(shared).sessions, id) {
+        Some(session) => json(stream, request, &question::pending(session)),
+        None => http::respond_error(stream, Some(request), 404, NO_SUCH_SESSION),
+    }
 }
 
 /// Build and send one session's report.

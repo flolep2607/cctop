@@ -24,6 +24,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn peer_of(shared: &Shared, path: &str) -> Option<Arc<cctop_core::peer::Peer>> {
     let id = [
         "/api/chat/",
+        "/api/question/",
         "/api/report/",
         "/api/data/",
         "/api/changes/",

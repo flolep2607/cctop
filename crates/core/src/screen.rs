@@ -322,6 +322,11 @@ fn claude_waiting(rows: &[String]) -> bool {
 /// footer says `Enter to select`; a permission prompt asks "Do you want …" and
 /// offers `Tab to amend`. Both captured off real Claude Code screens.
 ///
+/// Those escape hatches settle it, whatever else is on screen: a question may
+/// itself say "do you want". By 2.1.358 its footer changes with what the cursor
+/// is on and words typed take the hatch's place, but it always starts with how
+/// to navigate, which a permission prompt's never does.
+///
 /// ponytail: claude only, the one harness whose questions were seen.
 pub fn screen_question(harness: &str, rows: &[String]) -> bool {
     if harness != "claude" {
@@ -336,13 +341,23 @@ pub fn screen_question(harness: &str, rows: &[String]) -> bool {
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join("\n");
-    let question = ["chat about this", "type something.", "enter to select"]
-        .iter()
-        .any(|p| text.contains(p));
+    let hatch = text.lines().any(|row| {
+        ["chat about this", "type something.", "type something else"]
+            .iter()
+            .any(|p| {
+                row.strip_suffix(p)
+                    .is_some_and(|before| before.contains(|c: char| c.is_ascii_digit()))
+            })
+    });
     let permission = ["do you want", "tab to amend"]
         .iter()
         .any(|p| text.contains(p));
-    question && !permission
+    // Newest row first: the footer.
+    let navigates = text
+        .lines()
+        .take(2)
+        .any(|row| row.contains("↑/↓ to navigate"));
+    hatch || navigates || (text.contains("enter to select") && !permission)
 }
 
 /// What a prompt on `harness`'s screen is asking for, when the prompt draws
