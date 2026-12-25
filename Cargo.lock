@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "cctop"
-version = "0.42.6"
+version = "0.42.7"
 dependencies = [
  "anyhow",
  "cctop-core",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "cctop-core"
-version = "0.53.0"
+version = "0.53.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "cctop-serve"
-version = "0.33.19"
+version = "0.33.20"
 dependencies = [
  "anyhow",
  "brotli",
