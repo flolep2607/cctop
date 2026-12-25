@@ -551,9 +551,12 @@ handed no token, since a token would outlive the invite.
 - **Access goes on the page's hostname only**, never on the `-share` one. A
   shared terminal opens its socket from rmux's page on another site, Access's
   cookie does not go with it, and the terminal would never connect.
-- **When the Access session expires** (after a day), the page's requests get
-  Access's login page instead of cctop's answers, and the page says it cannot
-  reach cctop. Reload it to log in again.
+- **When the Access session expires** (after 30 days, the longest Cloudflare
+  allows), the page's requests get Access's login page instead of cctop's
+  answers, and the page says it cannot reach cctop. Reload it to log in again.
+  If Access was turned on by an older cctop, logins still last a day: run
+  `cctop tunnel access on --owner <EMAIL>` again, with the same email, to
+  lengthen them. Invites and hostnames stay as they are.
 
 ponytail: renaming the dashboard while Access is on moves neither the Access
 application nor the token hostname; turn Access off and on again after a
