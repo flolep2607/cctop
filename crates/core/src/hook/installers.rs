@@ -968,7 +968,9 @@ pub(super) fn deciding_command(shape: Shape, exe: &str, event: &str) -> String {
 /// there — with no key press behind it, a switch without it does nothing.
 pub fn agy_yolo_installed(cwd: Option<&Path>) -> bool {
     let project = cwd.map(|dir| Scope::Project(dir.to_path_buf()));
-    std::iter::once(Scope::User)
+    // Not the machine's own file in a test, whose answer it would change.
+    let user = (!crate::under_test()).then_some(Scope::User);
+    user.into_iter()
         .chain(project)
         .flat_map(|scope| Harness::Antigravity.configs(&scope))
         .any(|config| {
