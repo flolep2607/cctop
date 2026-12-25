@@ -50,10 +50,11 @@ pub const PERMISSIONS: [&str; 2] = [
     "Account · Access: Organizations, Identity Providers, and Groups · Edit",
 ];
 
-/// How long a login lasts before Access asks again. A working day and then
-/// some: the page is opened every morning, and a code by email each time it
-/// is opened would be the reason nobody uses it.
-const SESSION: &str = "24h";
+/// How long a login lasts before Access asks again: 30 days, the longest
+/// Cloudflare allows. A day meant a code by email every morning on every
+/// device. A long login does not outlive an invite, since the server checks
+/// its own list at every request.
+const SESSION: &str = "720h";
 
 /// The sentence for an account whose Zero Trust has never been opened.
 pub const NO_TEAM: &str = "Cloudflare Access is not set up on this account yet. Open \
@@ -673,6 +674,7 @@ mod tests {
         );
         let policy = body_of(&seen, "POST /accounts/acct1/access/policies");
         assert_eq!(policy["decision"], "allow");
+        assert_eq!(policy["session_duration"], "720h");
         assert_eq!(
             policy["include"],
             json!([
@@ -683,6 +685,7 @@ mod tests {
         let app = body_of(&seen, "POST /accounts/acct1/access/apps");
         assert_eq!(app["domain"], "cctop.example.test");
         assert_eq!(app["type"], "self_hosted");
+        assert_eq!(app["session_duration"], "720h");
         assert_eq!(app["policies"], json!([{"id": "pol1", "precedence": 1}]));
 
         seen.lock().unwrap().clear();
