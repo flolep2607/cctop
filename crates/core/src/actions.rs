@@ -199,7 +199,7 @@ pub fn answer(session: &Session, choice: &str) -> Result<Done, Failed> {
     if session.asking_question {
         return Err((
             409,
-            "this is a question with choices, not a permission prompt — answer it in its terminal"
+            "this is a question with choices, not a permission prompt — pick one of its answers"
                 .into(),
         ));
     }
@@ -973,7 +973,7 @@ pub fn local(session: &Session) -> Result<(), Failed> {
 /// this, and so does every one that starts an agent on their transcript, a
 /// resume or a handoff. Root is shown every user's sessions, and its keys would reach theirs
 /// as their own; see [`crate::inject::not_theirs`].
-fn yours(session: &Session) -> Result<(), Failed> {
+pub(crate) fn yours(session: &Session) -> Result<(), Failed> {
     local(session)?;
     match &session.owner {
         Some(owner) => Err((403, crate::inject::not_theirs(owner))),

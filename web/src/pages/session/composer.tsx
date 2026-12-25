@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { AttachButton } from "@/components/attach";
 import { PromptBar } from "@/components/prompt-bar";
+import { QuestionForm } from "@/components/question-form";
+import { useQuestions } from "@/hooks/use-questions";
 import { useAttach, useDraft } from "@/hooks/use-reply";
 import type { Session } from "@/lib/types";
 
@@ -28,6 +30,7 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
     // The buttons beside it differ by whether it runs, and so does its width.
   }, [text, live?.running]);
   const [busy, setBusy] = useState(false);
+  const questions = useQuestions(live);
   if (!CAN_ACT)
     return (
       <div className="text-muted-foreground shrink-0 border-t px-4 py-2.5 text-xs">
@@ -63,6 +66,12 @@ export function Composer({ id, live }: { id: string; live: Session | null }) {
       setBusy(false);
     }
   };
+  if (live && questions)
+    return (
+      <div data-composer="" className="bg-background flex min-h-0 flex-col overflow-y-auto border-t px-4 py-2.5 max-sm:px-3">
+        <QuestionForm key={JSON.stringify(questions)} session={live} questions={questions} />
+      </div>
+    );
   return (
     // Never taller than the page has room for: the prompt's text gives way, not
     // the answers or the box.

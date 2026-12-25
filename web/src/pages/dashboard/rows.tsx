@@ -14,6 +14,8 @@ import { StateDot } from "@/components/status";
 import { dotOf } from "@/lib/status";
 import { stripAnsi } from "@/lib/ansi";
 import { AttachButton } from "@/components/attach";
+import { QuestionForm } from "@/components/question-form";
+import { useQuestions } from "@/hooks/use-questions";
 import { YoloBadge } from "@/components/yolo";
 import { useAttach, useDraft } from "@/hooks/use-reply";
 import { useHosts } from "@/hooks/use-hosts";
@@ -174,25 +176,27 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
     }
   };
   const asking = s.running && s.state === "asking";
+  const questions = useQuestions(s);
   return (
     <div className="relative border-t first:border-t-0">
       <SessionRow s={s} now={now} selected={false} picked={picked} pinned={false} fresh={false} onPick={onPick} className="pr-10 sm:pr-10 pointer-coarse:pr-12" />
       <Button variant="ghost" size="icon-xs" className="text-muted-foreground absolute top-2 right-2 z-10 pointer-coarse:top-0 pointer-coarse:right-0 pointer-coarse:size-11" onClick={onDismiss} title="Dismiss until its state changes" aria-label="Dismiss until its state changes">
         <X />
       </Button>
-      {asking && s.asking_for && (
+      {questions && <QuestionForm key={JSON.stringify(questions)} session={s} questions={questions} className="px-4 pb-3 sm:pl-12" />}
+      {asking && s.asking_for && !questions && (
         <div className="px-4 pb-2 sm:pl-12">
           {s.asking_question ? (
             <p className="bg-warning/5 border-warning/30 rounded-md border px-2.5 py-1.5 text-sm">
               {s.asking_for}
-              <span className="text-muted-foreground block text-xs">A question with choices — pick an answer in its terminal or session page.</span>
+              <span className="text-muted-foreground block text-xs">A question with choices — pick an answer in its terminal.</span>
             </p>
           ) : (
             <code className="scroll-cue block max-h-64 rounded-md border px-2.5 py-1.5 font-mono text-xs break-words whitespace-pre-wrap">{s.asking_for}</code>
           )}
         </div>
       )}
-      {canAct(s) && s.running && (
+      {canAct(s) && s.running && !questions && (
         <form
           className="touch-targets flex flex-wrap gap-1.5 px-3 pb-3 sm:pl-12 pointer-coarse:gap-3"
           onSubmit={async (e) => {

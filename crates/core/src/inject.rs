@@ -49,6 +49,8 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
 pub enum Key {
     Char(char),
     Escape,
+    Tab,
+    Enter,
 }
 
 impl Key {
@@ -57,14 +59,18 @@ impl Key {
         match self {
             Key::Char(c) => c.to_string().into_bytes(),
             Key::Escape => vec![0x1b],
+            Key::Tab => vec![b'\t'],
+            Key::Enter => vec![SUBMIT as u8],
         }
     }
 }
 
-/// What reaches the agent's keyboard: a line to submit, or one key.
+/// What reaches the agent's keyboard: a line to submit, words left unsent, or
+/// one key.
 #[derive(Debug, Clone, Copy)]
 enum Input<'a> {
     Line(&'a str),
+    Text(&'a str),
     Key(Key),
 }
 
@@ -74,6 +80,7 @@ impl Input<'_> {
     fn writes(self) -> Vec<Vec<u8>> {
         match self {
             Input::Line(text) => vec![text.as_bytes().to_vec(), vec![SUBMIT as u8]],
+            Input::Text(text) => vec![text.as_bytes().to_vec()],
             Input::Key(key) => vec![key.bytes()],
         }
     }
@@ -155,9 +162,14 @@ pub fn press(pid: u32, key: Key) -> Result<(), String> {
     deliver(pid, Input::Key(key))
 }
 
+/// Type `text` in the terminal running the agent at `pid` without submitting it.
+pub(crate) fn type_text(pid: u32, text: &str) -> Result<(), String> {
+    deliver(pid, Input::Text(text))
+}
+
 fn deliver(pid: u32, input: Input) -> Result<(), String> {
     let what = match input {
-        Input::Line(_) => "send",
+        Input::Line(_) | Input::Text(_) => "send",
         Input::Key(_) => "press",
     };
     for (backend, send) in [
@@ -218,7 +230,10 @@ fn rmux_send(pid: u32, input: Input) -> Option<Result<(), String>> {
     Some(match input {
         Input::Line(text) => send(&pane, text),
         Input::Key(Key::Char(c)) => keys(&pane, &c.to_string(), true),
+        Input::Text(text) => keys(&pane, text, true),
         Input::Key(Key::Escape) => keys(&pane, "Escape", false),
+        Input::Key(Key::Tab) => keys(&pane, "Tab", false),
+        Input::Key(Key::Enter) => keys(&pane, "Enter", false),
     })
 }
 

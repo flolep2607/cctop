@@ -34,6 +34,7 @@ fn export(dir: &Path) {
     let out = |result: Result<(), ts_rs::ExportError>| result.expect("ts-rs export");
     out(json::JsonSession::export_all(&cfg));
     out(chat::Conversation::export_all(&cfg));
+    out(cctop_core::question::Question::export_all(&cfg));
     out(report::Report::export_all(&cfg));
     out(cctop_core::access::Access::export_all(&cfg));
     out(provider_status::Document::export_all(&cfg));

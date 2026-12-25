@@ -38,6 +38,13 @@ settings file — read off the agent's screen, which is how a session no hooks
 cover still puts the buttons on the page. See
 [Reading the agents' screens](integrations.md#reading-the-agents-screens-instead).
 
+A question with choices — Claude Code's own multiple-choice menu — is shown with
+its choices: pick one, tick several, or write an answer of your own, then *Send
+answer*. cctop presses the menu's keys one at a time and reads the agent's
+screen after each. If the menu does something else, it stops there and says to
+finish in the terminal. That works for an agent in a cctop tab or started with
+`cctop run`, whose screen cctop can read.
+
 The whole authorisation for that is the token in the URL, so it is worth stating
 plainly: **whoever holds the link can drive the agents on this machine.** Hence
 the defaults — loopback, a token, and `--no-actions` to serve the pages without
