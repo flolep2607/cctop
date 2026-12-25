@@ -1,9 +1,9 @@
 import { memo, useState } from "react";
 import { Link } from "wouter";
-import { Check, ImageUp, SendHorizontal, Star, X } from "lucide-react";
+import { Check, SendHorizontal, Star, X } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { act, ANSWERABLE, ask, isNotAsking } from "@/lib/api";
+import { act, ANSWERABLE, isNotAsking } from "@/lib/api";
 import { dropPrompt } from "@/hooks/use-live";
 import { canAct } from "@/lib/config";
 import { ago, costLabel, shortModel, shortPath, tokens } from "@/lib/format";
@@ -13,7 +13,9 @@ import { Input } from "@/components/ui/input";
 import { StateDot } from "@/components/status";
 import { dotOf } from "@/lib/status";
 import { stripAnsi } from "@/lib/ansi";
+import { AttachButton } from "@/components/attach";
 import { YoloBadge } from "@/components/yolo";
+import { useAttach, useDraft } from "@/hooks/use-reply";
 import { useHosts } from "@/hooks/use-hosts";
 import type { Session } from "@/lib/types";
 
@@ -63,7 +65,7 @@ export const SessionRow = memo(function SessionRow({
       {canAct(s) && onPick && (
         // Over the row's link, and on a touch screen 44px of it: a finger that
         // misses the box by a little marks the row rather than opening it.
-        <label className="relative z-10 mt-1.5 flex shrink-0 cursor-pointer pointer-coarse:-mt-[9px] pointer-coarse:-mr-[18px] pointer-coarse:-mb-[15px] pointer-coarse:-ml-3 pointer-coarse:py-[15px] pointer-coarse:pr-[18px] pointer-coarse:pl-3">
+        <label data-edit="" className="relative z-10 mt-1.5 flex shrink-0 cursor-pointer pointer-coarse:-mt-[9px] pointer-coarse:-mr-[18px] pointer-coarse:-mb-[15px] pointer-coarse:-ml-3 pointer-coarse:py-[15px] pointer-coarse:pr-[18px] pointer-coarse:pl-3">
           <input
             type="checkbox"
             checked={picked}
@@ -76,20 +78,23 @@ export const SessionRow = memo(function SessionRow({
       <StateDot state={state} className="mt-2" />
       <Link href={href ?? "/session/" + encodeURIComponent(s.session_id)} className="min-w-0 flex-1 outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset">
         <div className="flex min-w-0 items-baseline gap-1.5" title={s.project ?? undefined}>
-          {pinned && <Star className="text-warning size-3 shrink-0 fill-current self-center pointer-coarse:hidden" />}
+          {pinned && <Star data-pin-mark="" className="text-warning size-3 shrink-0 fill-current self-center pointer-coarse:hidden" />}
           {picked && <Check className="text-primary size-3.5 shrink-0 self-center" />}
           {/* The title gives way first: the project is what names the row, and
               the two shrinking together left "…/code/…" on every one. */}
-          <span className={cn("truncate font-medium", s.title && "max-w-[70%] shrink-0")}>{s.project ? shortPath(s.project) : s.session_id.slice(0, 8)}</span>
-          {s.title && <span className="text-muted-foreground truncate">· {s.title}</span>}
+          <span className={cn("truncate font-medium", s.title && "sm:max-w-[70%] sm:shrink-0")}>{s.project ? shortPath(s.project) : s.session_id.slice(0, 8)}</span>
+          {s.title && <span className="text-muted-foreground truncate max-sm:hidden">· {s.title}</span>}
           {fresh && <span className="bg-primary size-1.5 shrink-0 self-center rounded-full" title="Activity since you last opened this session" />}
+          <span className="text-muted-foreground ml-auto shrink-0 pl-2 text-xs sm:hidden">{ago(s.last_active, now)}</span>
         </div>
+        {/* A line of its own on a phone: beside the project it was three words. */}
+        {s.title && <div className="text-muted-foreground truncate text-sm sm:hidden">{s.title}</div>}
         <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
           {s.host && <HostTag host={s.host} />}
           <span>{s.provider}</span>
           {s.model && <span>{shortModel(s.model)}</span>}
-          {s.branch && <span className="font-mono text-[11px]">{s.branch}</span>}
-          <span>{ago(s.last_active, now)}</span>
+          {s.branch && <span className="font-mono text-[11px] max-sm:hidden">{s.branch}</span>}
+          <span className="max-sm:hidden">{ago(s.last_active, now)}</span>
           {/* The figures column is gone at phone width; the cost is the one
               figure worth keeping, so it moves into this line there. */}
           <span className="text-foreground font-mono sm:hidden">{costLabel(s.cost)}</span>
@@ -116,7 +121,7 @@ export const SessionRow = memo(function SessionRow({
           )}
           {s.user && <span>{s.user}</span>}
           {s.profile && s.profile !== "default" && <span>{s.profile}</span>}
-          {s.context?.max ? <ContextBar used={s.context.used} max={s.context.max} /> : null}
+          {s.context?.max ? <ContextBar used={s.context.used} max={s.context.max} className={cn(s.running && (s.state === "waiting" || s.state === "asking") && "max-sm:hidden")} /> : null}
           {snippet && <span className="basis-full truncate italic">“{stripAnsi(snippet)}”</span>}
         </div>
       </Link>
@@ -128,6 +133,7 @@ export const SessionRow = memo(function SessionRow({
       {onPin && (
         <button
           type="button"
+          data-edit=""
           className={cn("relative z-10 -my-2 -mr-3 hidden size-11 shrink-0 items-center justify-center pointer-coarse:inline-flex", pinned ? "text-warning" : "text-muted-foreground")}
           aria-pressed={pinned}
           aria-label={"Pin " + (shortPath(s.project) || s.session_id.slice(0, 8))}
@@ -145,7 +151,8 @@ export const SessionRow = memo(function SessionRow({
 // answers are the commonest replies: Allow/Deny for a permission menu (pressing
 // the key the harness's own menu names), Continue for a turn that ended.
 export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; now: number; picked: boolean; onPick: (id: string) => void; onDismiss: () => void }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useDraft(s.session_id);
+  const { attach, onPaste } = useAttach(s.session_id, setText);
   const [busy, setBusy] = useState(false);
   const post = async (verb: string, body: object, label?: string) => {
     setBusy(true);
@@ -165,35 +172,6 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
     } finally {
       setBusy(false);
     }
-  };
-  // A picture pasted or picked into the box reaches an agent on a machine you are only
-  // sshed into: the bytes land in a file over there and the box gets its path,
-  // which is how every one of these agents reads an image.
-  const attach = (file: File) => {
-    const reader = new FileReader();
-    reader.onerror = () => toast.error("Could not read that image");
-    reader.onload = async () => {
-      try {
-        const res = await ask("/api/act/image/" + encodeURIComponent(s.session_id), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ data: String(reader.result) }),
-        });
-        const filed = await res.json();
-        setText((t) => t + (t && !t.endsWith(" ") ? " " : "") + filed.path + " ");
-        toast.success("Image filed on that machine");
-      } catch (err) {
-        toast.error(String((err as Error).message || err));
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-  const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    const picture = Array.from(e.clipboardData?.items ?? []).find((i) => i.type?.startsWith("image/"));
-    const file = picture?.getAsFile();
-    if (!file) return;
-    e.preventDefault();
-    attach(file);
   };
   const asking = s.running && s.state === "asking";
   return (
@@ -233,32 +211,15 @@ export function WantingRow({ s, now, picked, onPick, onDismiss }: { s: Session; 
             </>
           )}
           {s.state === "waiting" && (
-            <Button type="button" size="sm" variant="outline" className="max-sm:flex-1" disabled={busy} onClick={() => post("send", { text: "continue" })}>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => post("send", { text: "continue" })}>
               Continue
             </Button>
           )}
           {/* Together, so a phone never wraps Send away from the box it sends. */}
-          <div className="flex min-w-40 flex-1 gap-1.5 max-sm:basis-full">
+          <div className={cn("flex min-w-40 flex-1 gap-1.5", asking && "max-sm:basis-full")}>
             <div className="relative min-w-0 flex-1">
               <Input value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste} maxLength={4000} placeholder="Answer this session…" className="h-7 pr-7 text-[13px] pointer-coarse:pr-11" />
-              <label
-                className="text-muted-foreground hover:text-foreground focus-within:ring-ring absolute inset-y-0 right-0 grid w-7 cursor-pointer place-items-center rounded-lg focus-within:ring-2 pointer-coarse:w-11"
-                title="Attach a picture, or paste one into the box"
-              >
-                <ImageUp className="size-3.5 pointer-coarse:size-4" aria-hidden />
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="sr-only"
-                  aria-label="Attach a picture"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    // Cleared, so picking the same picture again is a change.
-                    e.target.value = "";
-                    if (file) attach(file);
-                  }}
-                />
-              </label>
+              <AttachButton onFile={attach} />
             </div>
             <Button type="submit" size="sm" disabled={busy}>
               <SendHorizontal /> <span className="max-sm:sr-only">Send</span>

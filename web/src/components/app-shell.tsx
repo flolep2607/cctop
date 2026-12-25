@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
-import { Eye, Search } from "lucide-react";
+import { ChevronLeft, Eye, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CAN_ACT, config } from "@/lib/config";
 import { Button } from "@/components/ui/button";
@@ -15,19 +15,33 @@ import { go, PAGES } from "./nav";
 
 const mac = /Mac|iPhone|iPad/.test(navigator.platform || "");
 
+const PHONE_NAV = "text-muted-foreground flex h-14 flex-1 flex-col items-center justify-center gap-0.5 text-[11px]";
+
 // The frame every page sits in: one row of header — name, pages, the palette,
 // the theme — and the page below it filling the rest of the window. Pages
 // decide for themselves what scrolls; the header never does.
 //
+// A phone has the pages along the bottom, where a thumb is. A page opened from
+// another gives `phoneTitle` instead: the header becomes a way back and what
+// the page is, and the bottom belongs to the page.
+//
 // `live` is what a page already holds of the session table and the tabs, for
 // the palette to list rather than fetch again — see `CommandPalette`.
-export function AppShell({ children, right, live }: { children: ReactNode; right?: ReactNode; live?: Shared }) {
+export function AppShell({ children, right, live, phoneTitle }: { children: ReactNode; right?: ReactNode; live?: Shared; phoneTitle?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [pathname, navigate] = useLocation();
   const current = (p: string) => (p === "/" ? pathname === "/" : pathname.startsWith(p));
   return (
     <div className="flex h-[var(--app-h,100dvh)] flex-col">
-      <header className="touch-targets bg-background/80 supports-backdrop-filter:backdrop-blur flex h-12 shrink-0 items-center gap-1 border-b px-3 sm:gap-3 sm:px-4">
+      {phoneTitle && (
+        <header className="touch-targets flex h-12 shrink-0 items-center gap-1 border-b pr-3 sm:hidden">
+          <Button variant="ghost" size="icon" onClick={() => navigate("/")} aria-label="Back to the sessions">
+            <ChevronLeft className="size-5" />
+          </Button>
+          {phoneTitle}
+        </header>
+      )}
+      <header className={cn("touch-targets bg-background/80 supports-backdrop-filter:backdrop-blur flex h-12 shrink-0 items-center gap-1 border-b px-3 sm:gap-3 sm:px-4", phoneTitle && "max-sm:hidden")}>
         <Link
           href="/"
           onClick={(e) => {
@@ -39,7 +53,7 @@ export function AppShell({ children, right, live }: { children: ReactNode; right
           cctop
           <span className="text-muted-foreground hidden font-mono text-[11px] font-normal sm:inline">{config.version}</span>
         </Link>
-        <nav className="flex items-center gap-0.5" aria-label="Pages">
+        <nav className="flex items-center gap-0.5 max-sm:hidden" aria-label="Pages">
           {PAGES.map((p) => (
             <a
               key={p.path}
@@ -94,12 +108,32 @@ export function AppShell({ children, right, live }: { children: ReactNode; right
           Go to…
           <Kbd>{mac ? "⌘K" : "Ctrl K"}</Kbd>
         </Button>
-        <Button variant="ghost" size="icon" className="sm:hidden" onClick={() => setOpen(true)} aria-label="Go to">
-          <Search />
-        </Button>
         <ThemeToggle />
       </header>
       <main className="flex min-h-0 flex-1 flex-col">{children}</main>
+      {!phoneTitle && (
+        <nav data-phone-nav="" className="bg-background flex shrink-0 border-t pb-[env(safe-area-inset-bottom)] sm:hidden" aria-label="Pages">
+          {PAGES.map((p) => (
+            <a
+              key={p.path}
+              href={p.path}
+              onClick={(e) => {
+                e.preventDefault();
+                go(navigate, p.path);
+              }}
+              aria-current={current(p.path) ? "page" : undefined}
+              className={cn(PHONE_NAV, current(p.path) && "text-primary font-medium")}
+            >
+              <p.icon className="size-5" />
+              {p.label}
+            </a>
+          ))}
+          <button type="button" onClick={() => setOpen(true)} className={PHONE_NAV}>
+            <Search className="size-5" />
+            Go to
+          </button>
+        </nav>
+      )}
       <CommandPalette open={open} setOpen={setOpen} shared={live} />
     </div>
   );

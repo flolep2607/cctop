@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "wouter";
-import { ExternalLink, SquareTerminal, X } from "lucide-react";
+import { ExternalLink, Search, SquareTerminal, X } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { act } from "@/lib/api";
-import { CAN_ACT, canAct } from "@/lib/config";
+import { CAN_ACT, canAct, OPENING_QUERY } from "@/lib/config";
 import { ago, clock, copyText, costLabel, shortModel, shortPath } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -44,6 +44,8 @@ export function SessionPage() {
   // switching back must not repeat it.
   const [seen, setSeen] = useState<Set<View>>(() => new Set([viewFromHash()]));
   const [term, setTerm] = useState<Terminal | "opening" | null>(null);
+  // A phone's find bar, which takes a row from the conversation while it is up.
+  const [finding, setFinding] = useState(OPENING_QUERY.has("find"));
   const now = useTick();
 
   // The page's one blocking read, retried on its own until it lands: a
@@ -109,7 +111,7 @@ export function SessionPage() {
 
   if (!r) {
     return (
-      <AppShell>
+      <AppShell phoneTitle={<span className="text-muted-foreground truncate text-sm">Session</span>}>
         <div className="text-muted-foreground m-auto p-10 text-center text-sm" data-rendered={error ? "" : undefined}>
           {error ? error + " Trying again…" : "Reading the transcript…"}
         </div>
@@ -122,39 +124,51 @@ export function SessionPage() {
   const changes = diffFiles(r).length;
 
   return (
-    <AppShell>
+    <AppShell
+      phoneTitle={
+        <>
+          <StateDot state={state} className="mr-1.5" />
+          <h1 className="min-w-0 flex-1 truncate font-semibold tracking-tight">{r.title || shortPath(r.project) || r.session_id}</h1>
+          <StateBadge state={state} running={running} question={!!live?.asking_question} />
+        </>
+      }
+    >
       {/* Everything above the views stays put; only the view below scrolls. */}
-      <div className="shrink-0 px-4 pt-3 short:flex short:flex-wrap short:items-center short:gap-x-4 short:pt-1" data-rendered="">
+      <div className="shrink-0 px-4 pt-3 max-sm:px-3 max-sm:pt-1.5 short:flex short:flex-wrap short:items-center short:gap-x-4 short:pt-1" data-rendered="">
         <div className="flex flex-wrap items-start gap-x-4 gap-y-2 short:min-w-0 short:flex-1 short:flex-nowrap short:items-center">
           <div className="min-w-0 flex-1 short:min-w-32 max-sm:contents">
-            <h1 className="flex max-sm:w-full items-center gap-2 text-lg font-semibold tracking-tight">
-              <StateDot state={state} />
-              <span className="truncate">{r.title || shortPath(r.project) || r.session_id}</span>
-              <StateBadge state={state} running={running} question={!!live?.asking_question} />
+            {/* On a phone the title is in the header, and what is left joins the
+                line below. */}
+            <h1 className="flex items-center gap-2 text-lg font-semibold tracking-tight max-sm:contents [&>.titled]:max-sm:hidden">
+              <span className="titled contents">
+                <StateDot state={state} />
+                <span className="truncate">{r.title || shortPath(r.project) || r.session_id}</span>
+                <StateBadge state={state} running={running} question={!!live?.asking_question} />
+              </span>
               {live && <YoloSwitch session={live} className="shrink-0" />}
               {/* The state beside it is the last the stream said; say when that may be old. */}
               {feed === "polling" && (
                 <span
-                  className="text-muted-foreground shrink-0 text-xs font-normal"
+                  className="text-muted-foreground shrink-0 text-xs font-normal max-sm:self-center"
                   title={`The live stream is not getting through, so the state is fetched every ${POLL_EVERY / 1000} seconds instead`}
                 >
                   polling
                 </span>
               )}
               {sessions && feed === "down" && (
-                <span className="text-muted-foreground shrink-0 text-xs font-normal" title="The live connection dropped; the state shown may be out of date">
+                <span className="text-muted-foreground shrink-0 text-xs font-normal max-sm:self-center" title="The live connection dropped; the state shown may be out of date">
                   reconnecting…
                 </span>
               )}
             </h1>
             {/* A phone gets the three facts that fit on the actions' own line;
                 the Report tab has the rest. */}
-            <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs short:hidden max-sm:mt-0 max-sm:min-w-0 max-sm:flex-1 max-sm:flex-nowrap max-sm:self-center max-sm:[&>*]:hidden max-sm:[&>.phone]:block">
+            <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs short:hidden max-sm:mt-0 max-sm:min-w-0 max-sm:flex-1 max-sm:flex-nowrap max-sm:self-center max-sm:overflow-hidden max-sm:[&>*]:hidden max-sm:[&>.phone]:block">
               {r.cost && <span className="phone hidden shrink-0 font-mono">{costLabel(r.cost)}</span>}
               {r.title && r.project && <span title={r.project}>{shortPath(r.project)}</span>}
               {r.branch && <span className="phone font-mono max-sm:order-last max-sm:truncate">{r.branch}</span>}
               <span>{r.provider}</span>
-              {r.model && <span className="phone whitespace-nowrap">{shortModel(r.model)}</span>}
+              {r.model && <span className="phone truncate whitespace-nowrap">{shortModel(r.model)}</span>}
               {r.profile && r.profile !== "default" && <span>profile: {r.profile}</span>}
               {r.plan && r.plan !== "retail" && <span>plan: {r.plan}</span>}
               <span>{when}</span>
@@ -177,9 +191,10 @@ export function SessionPage() {
             This transcript could not be fully read: {r.error}
           </div>
         )}
-        <Tabs data-yields="" value={view} onValueChange={(v) => show(v as View)} className="mt-3 short:mt-0">
-          <TabsList>
-            <TabsTrigger value="chat">Conversation</TabsTrigger>
+        <Tabs data-yields="" value={view} onValueChange={(v) => show(v as View)} className="mt-3 max-sm:mt-1.5 short:mt-0">
+          <div className="flex items-center gap-1">
+          <TabsList className="max-sm:flex-1">
+            <TabsTrigger value="chat"><span className="max-sm:hidden">Conversation</span><span className="sm:hidden">Chat</span></TabsTrigger>
             <TabsTrigger value="changes">
               Changes
               {changes > 0 && <span className="text-muted-foreground font-mono text-[11px]">{changes}</span>}
@@ -187,17 +202,23 @@ export function SessionPage() {
             <TabsTrigger value="access">Access</TabsTrigger>
             <TabsTrigger value="report">Report</TabsTrigger>
           </TabsList>
+          {view === "chat" && (
+            <Button variant={finding ? "secondary" : "ghost"} size="icon" className="size-11 sm:hidden" onClick={() => setFinding(!finding)} aria-pressed={finding} aria-label="Find in the conversation, and what it shows">
+              <Search />
+            </Button>
+          )}
+          </div>
         </Tabs>
       </div>
 
-      <div className={cn("grid min-h-0 flex-1 gap-3 pt-3 short:pt-1", term ? "lg:grid-cols-2 lg:grid-rows-1" : "grid-cols-1")}>
+      <div className={cn("grid min-h-0 flex-1 gap-3 pt-3 max-sm:pt-1.5 short:pt-1", term ? "lg:grid-cols-2 lg:grid-rows-1" : "grid-cols-1")}>
         <div className="flex min-h-0 min-w-0 flex-col">
           {/* Conversation stays mounted while hidden: it holds a poll, a
               scroll position and whatever is half typed in the composer. */}
           <div className={cn("min-h-0 flex-1 flex-col", view === "chat" ? "flex" : "hidden")}>
             {seen.has("chat") && (
               <ChatSignal.Provider value={chatSignal}>
-                <Conversation id={id} live={live} active={view === "chat"} />
+                <Conversation id={id} live={live} active={view === "chat"} finding={finding} />
               </ChatSignal.Provider>
             )}
           </div>
@@ -214,7 +235,7 @@ export function SessionPage() {
           // the whole page where there is not: half a phone is ten rows, and
           // the agent's real pty is resized to them. Laid over with CSS, so
           // the frame keeps its place in the DOM when the window is turned.
-          <div className="flex min-h-0 flex-col px-4 pb-3 max-lg:bg-background max-lg:fixed max-lg:inset-x-0 max-lg:top-0 max-lg:z-40 max-lg:h-[var(--app-h,100dvh)] max-lg:p-0 lg:pl-0">
+          <div className="flex min-h-0 flex-col px-4 pb-3 max-lg:bg-background max-lg:fixed max-lg:inset-x-0 max-lg:top-0 max-lg:z-40 max-lg:h-[var(--app-h,100dvh)] max-lg:p-0 max-lg:pb-[env(safe-area-inset-bottom)] lg:pl-0">
             <div className="text-muted-foreground mb-1.5 flex items-center gap-2 text-xs max-lg:mb-0 max-lg:min-h-11 max-lg:shrink-0 max-lg:pl-3">
               <SquareTerminal className="size-3.5 max-lg:hidden" />
               <span className="max-lg:hidden">This session's terminal</span>

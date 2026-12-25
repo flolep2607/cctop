@@ -23,7 +23,7 @@ export function Quota() {
       const who = provider + (e.profile && e.profile !== "default" ? "·" + e.profile : "");
       if (e.status === "ok") {
         items.push(
-          <span key={who} className="inline-flex flex-wrap items-baseline gap-2.5">
+          <span key={who} className="inline-flex flex-wrap items-baseline gap-2.5 max-sm:shrink-0 max-sm:flex-nowrap">
             <span className="text-[10px] tracking-wider uppercase">{who}</span>
             {(e.windows ?? []).map((w) => {
               const pct = Math.max(0, Math.min(100, Number(w.pct) || 0));
@@ -45,10 +45,10 @@ export function Quota() {
           : e.status === "not_signed_in" ? "not signed in"
           : e.status === "rate_limited" ? "rate-limited" + (resets ? " until " + hhmm(resets) : "")
           : "";
-        if (note) items.push(<span key={who} title={e.detail}>{who}: {note}</span>);
+        if (note) items.push(<span key={who} className="max-sm:shrink-0" title={e.detail}>{who}: {note}</span>);
       }
     }
   }
   if (!items.length) return null;
-  return <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">{items}</div>;
+  return <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] max-sm:-mx-3 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:px-3 max-sm:[scrollbar-width:none]">{items}</div>;
 }

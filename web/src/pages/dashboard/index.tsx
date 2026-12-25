@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
-import { Bell, BellOff, FileSearch, Play, Search } from "lucide-react";
+import { Bell, BellOff, FileSearch, ListChecks, Play, Search, SlidersHorizontal } from "lucide-react";
 import { CAN_ACT, canAct, withToken } from "@/lib/config";
 import { money } from "@/lib/format";
 import { readSeen } from "@/lib/seen";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Kbd } from "@/components/ui/kbd";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AppShell } from "@/components/app-shell";
@@ -28,6 +31,7 @@ import { useWantingNotifications } from "./use-wanting-notifications";
 const CHUNK = 100;
 
 type Sort = "recent" | "cost" | "tokens" | "context";
+const SORTS: [Sort, string][] = [["recent", "Recent"], ["cost", "Cost"], ["tokens", "Tokens"], ["context", "Context"]];
 // Every order is descending: each is a "which is the most" question.
 const share = (s: Session) => (s.context?.max ? s.context.used / s.context.max : -1);
 const ORDER: Record<Sort, (a: Session, b: Session) => number> = {
@@ -69,6 +73,8 @@ export function DashboardPage() {
   const [pickedRaw, setPicked] = useState<Set<string>>(new Set());
   const [selId, setSelId] = useState<string | null>(null);
   const [drawn, setDrawn] = useState(CHUNK);
+  // A phone's rows are for opening; marking and pinning them is a mode.
+  const [editing, setEditing] = useState(false);
   const { notify, pushing, toggle: toggleNotify } = useWantingNotifications(sessions);
   const filterRef = useRef<HTMLInputElement>(null);
   const [, navigate] = useLocation();
@@ -175,6 +181,8 @@ export function DashboardPage() {
   // Rolling, as the TUI's $/1H is: the clock hour reads $0 a minute past :00.
   const hour = all.reduce((sum, s) => sum + (s.cost?.last_hour || 0), 0);
   const running = all.filter((s) => s.running).length;
+  const dot = feed === "live" ? "working" : feed === "polling" ? "waiting" : sessions ? "error" : "idle";
+  const word = feed === "live" ? "live" : feed === "polling" ? "polling" : sessions ? "reconnecting…" : "connecting…";
   const isFresh = (s: Session) => {
     const at = seen[s.session_id]?.at;
     return at !== undefined && at > 0 && Date.parse(s.last_active ?? "") > at;
@@ -195,15 +203,19 @@ export function DashboardPage() {
       <div className="flex min-h-0 flex-1 flex-col compact:overflow-y-auto">
       <div className="shrink-0 space-y-2.5 px-3 pt-3 sm:px-4">
         {/* The header has no room for these below md. */}
-        <div className="text-muted-foreground text-xs md:hidden">
+        <div className="text-muted-foreground flex flex-wrap items-center gap-x-1 text-xs md:hidden">
+          <StateDot state={dot} className="mr-1 sm:hidden" />
+          {feed !== "live" && <span className="sm:hidden">{word} ·</span>}
           <b className="text-foreground font-mono font-semibold">{money(today)}</b> today · <b className="text-foreground font-mono font-semibold">{money(hour)}</b> last 60 min
+          <span className="sm:hidden">· {running} running</span>
         </div>
         <Quota />
         <HostBanners />
         <ProviderStatus />
-        <Tabs tabs={tabs} />
-        <div className="touch-targets flex flex-wrap items-center gap-2">
-          <div className="relative min-w-52 flex-1 max-sm:basis-full">
+        {/* A phone has these tabs under Workspace, a full screen each. */}
+        <div className="space-y-2.5 max-sm:hidden"><Tabs tabs={tabs} /></div>
+        <div className="touch-targets flex flex-wrap items-center gap-2 max-sm:flex-nowrap">
+          <div className="relative min-w-52 flex-1 max-sm:min-w-0">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
             <Input
               ref={filterRef}
@@ -223,36 +235,61 @@ export function DashboardPage() {
                 }
               }}
               placeholder="Filter on project, model, branch, title…"
+              enterKeyHint="search"
               className="h-8 pl-8"
               spellCheck={false}
               title="Type to filter · Enter to search every transcript"
             />
           </div>
-          <Button variant="outline" size="sm" onClick={openFind} title="Search every transcript for the filter text">
+          <Button variant="outline" size="sm" className="max-sm:hidden" onClick={openFind} title="Search every transcript for the filter text">
             <FileSearch /> Search transcripts
           </Button>
-          <Button variant={p.running ? "secondary" : "outline"} size="sm" aria-pressed={p.running} onClick={() => update({ running: !p.running })}>
+          <Button variant={p.running ? "secondary" : "outline"} size="sm" className="max-sm:hidden" aria-pressed={p.running} onClick={() => update({ running: !p.running })}>
             <Play /> Running
           </Button>
-          <Button variant={notify ? "secondary" : "outline"} size="sm" aria-pressed={notify} onClick={toggleNotify} title={pushing ? "This device is notified even with the page closed" : "Notify when a session starts waiting on you"}>
+          <Button variant={notify ? "secondary" : "outline"} size="sm" className="max-sm:hidden" aria-pressed={notify} onClick={toggleNotify} title={pushing ? "This device is notified even with the page closed" : "Notify when a session starts waiting on you"}>
             {notify ? <Bell /> : <BellOff />} Notify
           </Button>
           <Select value={p.sort} onValueChange={(v) => update({ sort: v as Sort })}>
-            <SelectTrigger size="sm" className="w-28" aria-label="Order the table">
+            <SelectTrigger size="sm" className="w-28 max-sm:hidden" aria-label="Order the table">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="recent">Recent</SelectItem>
-              <SelectItem value="cost">Cost</SelectItem>
-              <SelectItem value="tokens">Tokens</SelectItem>
-              <SelectItem value="context">Context</SelectItem>
+              {SORTS.map(([v, label]) => <SelectItem key={v} value={v}>{label}</SelectItem>)}
             </SelectContent>
           </Select>
+          {/* The same controls behind one button, where they were two rows. */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant={p.running || editing ? "secondary" : "outline"} size="icon" className="sm:hidden" aria-label="Filter, order and notifications">
+                <SlidersHorizontal />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-60">
+              <DropdownMenuCheckboxItem checked={p.running} onCheckedChange={() => update({ running: !p.running })}>Running only</DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={notify} onCheckedChange={toggleNotify}>Notify me</DropdownMenuCheckboxItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel className="text-muted-foreground text-xs font-normal">Order</DropdownMenuLabel>
+              <DropdownMenuRadioGroup value={p.sort} onValueChange={(v) => update({ sort: v as Sort })}>
+                {SORTS.map(([v, label]) => <DropdownMenuRadioItem key={v} value={v}>{label}</DropdownMenuRadioItem>)}
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem disabled={!filter} onSelect={openFind}><FileSearch /> Search transcripts for the filter</DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => {
+                  if (editing) setPicked(new Set());
+                  setEditing(!editing);
+                }}
+              >
+                <ListChecks /> {editing ? "Done selecting" : "Select and pin…"}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Launcher sessions={all} />
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4 sm:px-4 compact:flex-none compact:overflow-visible">
+      <div data-rows="" data-editing={editing || undefined} className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4 sm:px-4 compact:flex-none compact:overflow-visible">
         {find ? (
           <FindResults find={find} byId={byId} now={now} onClose={() => setFind(null)} />
         ) : (
@@ -310,7 +347,7 @@ export function DashboardPage() {
 
       {CAN_ACT && picked.size > 0 && <BulkBar picked={picked} byId={byId} onClear={() => setPicked(new Set())} />}
 
-      <footer className="touch-targets text-muted-foreground flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-1.5 text-xs sm:px-4 pointer-coarse:py-0">
+      <footer className="touch-targets text-muted-foreground flex max-sm:hidden shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 py-1.5 text-xs sm:px-4 pointer-coarse:py-0">
         <span
           className="flex items-center gap-1.5"
           title={
@@ -319,8 +356,8 @@ export function DashboardPage() {
               : undefined
           }
         >
-          <StateDot state={feed === "live" ? "working" : feed === "polling" ? "waiting" : sessions ? "error" : "idle"} />
-          {feed === "live" ? "live" : feed === "polling" ? "polling" : sessions ? "reconnecting…" : "connecting…"}
+          <StateDot state={dot} />
+          {word}
         </span>
         <span>
           {all.length} sessions · {running} running{shown.length !== all.length ? ` · ${shown.length} shown` : ""}

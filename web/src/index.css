@@ -212,9 +212,20 @@
     linear-gradient(transparent, var(--shade)) bottom / 100% 0.5rem no-repeat,
     var(--background);
 }
-/* Toasts stand above the reply box rather than over it and its Send. With no
-   box on screen, or a browser without anchors, they keep their corner. */
-[data-composer] { anchor-name: --composer; }
+/* A phone's session rows open on a tap. Marking and pinning them are a mode,
+   chosen from the filter menu, so a row is not a third buttons. */
+@media (width < 40rem) {
+  [data-rows]:not([data-editing]) [data-edit] { display: none; }
+  [data-rows]:not([data-editing]) [data-pin-mark] { display: block; }
+}
+/* An iPhone's home bar lies over the last of the page, and a notch over one
+   side of it on its side: `viewport-fit=cover` leaves both to us. With the
+   keyboard up there is no home bar, whatever the inset still says. */
+#root { padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); }
+[data-composer]:not(:focus-within) { padding-bottom: calc(0.625rem + env(safe-area-inset-bottom)); }
+/* Toasts stand above the reply box rather than over it and its Send, or above
+   whatever else is along the bottom. With nothing there, or a browser without anchors, they keep their corner. */
+[data-composer], [data-bulk], body:not(:has([data-bulk])) [data-phone-nav] { anchor-name: --composer; }
 [data-sonner-toaster][data-y-position="bottom"] {
   bottom: calc(anchor(--composer top, 0.5rem) + 0.5rem) !important;
 }
@@ -266,6 +277,7 @@
    under the finger. */
 @media (width < 40rem) and (pointer: coarse) {
   main:has([data-composer]:focus-within) [data-yields] { display: none; }
+  body:has(main :is(input:not([type="checkbox"]), textarea):focus) [data-phone-nav] { display: none; }
 }
 
 /* A tile whose agent is waiting on you breathes, so it is seen across the grid. */
