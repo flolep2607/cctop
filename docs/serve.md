@@ -153,6 +153,8 @@ the in-page notifications, which work while the page is open.
   use the in-page notifications.
 - **On an iPhone or iPad**, Safari only offers Web Push to a page added to the
   home screen: Share → Add to Home Screen, open it from there, then Notify.
+  At phone width Notify is in the menu beside the filter, with the order,
+  *Running only* and *Select and pin*.
   The manifest at `/manifest.webmanifest` is what makes it installable.
 - **An installed app keeps the link's token** in its start address, because it
   does not share the browser's cookies. Chrome on Android builds the app on

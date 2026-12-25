@@ -36,7 +36,7 @@ const turnText = (t: Turn) =>
 const typing = (t: EventTarget | null) =>
   t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName));
 
-export function Conversation({ id, live, active }: { id: string; live: Session | null; active: boolean }) {
+export function Conversation({ id, live, active, finding }: { id: string; live: Session | null; active: boolean; finding: boolean }) {
   const running = !!live?.running;
   const { turns, meta, error, earlier, loadEarlier, held } = useChat(id, running);
   const [shown, setShown] = useState(CHUNK);
@@ -50,6 +50,7 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
   // block. Nothing becomes unreachable — the hand-backs are what is hidden.
   const [scope, setScope] = useStored<"everything" | "main">("cctop-chat-scope", "everything", (v): v is "everything" | "main" => v === "everything" || v === "main");
   const [more, setMore] = useState(false);
+  const [away, setAway] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const findRef = useRef<HTMLInputElement>(null);
   const near = useRef(true);
@@ -84,6 +85,7 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
     if (!el) return;
     near.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 80;
     if (near.current) setMore(false);
+    setAway(!near.current);
   };
   const toBottom = () => {
     const el = scrollRef.current;
@@ -259,7 +261,7 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* The find bar and the conversation-wide toggles. */}
-      <div data-yields="" className="flex flex-wrap items-center gap-2 px-4 pb-2">
+      <div data-yields="" className={cn("flex flex-wrap items-center gap-2 px-4 pb-2 max-sm:px-3", !finding && "max-sm:hidden")}>
         <div className="relative min-w-40 flex-1">
           <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
           <Input
@@ -363,8 +365,8 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
       {/* Clipped, or its padding would be drawn over the prompt once a phone's
           keyboard has taken all of its height. */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <div ref={scrollRef} onScroll={onScroll} className="absolute inset-0 overflow-y-auto overscroll-contain px-4 pb-4" data-density={density}>
-          <div className="bg-card overflow-hidden rounded-xl border shadow-xs">
+        <div ref={scrollRef} onScroll={onScroll} className="absolute inset-0 overflow-y-auto overscroll-contain px-4 pb-4 max-sm:px-0 max-sm:pb-0" data-density={density}>
+          <div className="bg-card overflow-hidden rounded-xl border shadow-xs max-sm:rounded-none max-sm:border-x-0">
             {(hidden > 0 || earlier > 0) && (
               <button type="button" onClick={showEarlier} className="text-muted-foreground hover:text-primary w-full border-b px-4 py-2.5 text-left text-xs">
                 Show {Math.min(CHUNK, hidden + earlier)} earlier turns — {hidden + earlier} in all not drawn
@@ -401,15 +403,22 @@ export function Conversation({ id, live, active }: { id: string; live: Session |
           </div>
           {error && turns.length > 0 && <div className="text-destructive mt-2 text-xs">{error} Still trying.</div>}
         </div>
-        {more && (
-          <Button size="sm" variant="secondary" className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-md" onClick={toBottom}>
+        {more ? (
+          <Button size="sm" variant="secondary" className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-md pointer-coarse:h-11" onClick={toBottom}>
             <ArrowDown />
             New activity
           </Button>
+        ) : (
+          // A long conversation has no End key on a phone.
+          away && (
+            <Button size="icon" variant="secondary" className="absolute right-3 bottom-3 hidden size-11 rounded-full shadow-md pointer-coarse:inline-flex" onClick={toBottom} aria-label="To the newest turn">
+              <ArrowDown />
+            </Button>
+          )
         )}
       </div>
 
-      <Composer id={id} live={live} />
+      <Composer key={id} id={id} live={live} />
     </div>
   );
 }

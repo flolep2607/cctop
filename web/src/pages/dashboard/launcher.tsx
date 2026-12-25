@@ -346,7 +346,7 @@ export function Launcher({ sessions }: { sessions: Session[] }) {
   return (
     <>
       <Button size="sm" onClick={() => setOpen(true)}>
-        <Plus /> New agent
+        <Plus /> <span className="max-sm:sr-only">New agent</span>
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-md">
